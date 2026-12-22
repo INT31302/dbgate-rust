@@ -6,6 +6,7 @@
     initialRedisValues,
     preservedRedisDraftEntries,
     redisChanges,
+    switchInlineRedisEdit,
   } from './workspaceChanges.js';
   import { loadAce } from './aceLoader.js';
   import { locale, t } from './i18n.js';
@@ -489,7 +490,7 @@
     keyTypeLower === 'string' && !isStringReadOnly && values.stringDraft !== (keyPreview?.stringValue ?? '');
   $: preservedDraftEntries = !keyPreview && tab.redisDraft ? preservedRedisDraftEntries(tab.redisDraft) : [];
   $: hasPreservedDraft = preservedDraftEntries.length > 0;
-  $: detachedDraftEntries = keyPreview?.exists && tab.redisDraft ? detachedRedisDraftEntries(tab.redisDraft) : [];
+  $: detachedDraftEntries = keyPreview?.exists ? detachedRedisDraftEntries(values) : [];
   $: hasDetachedDraft = detachedDraftEntries.length > 0;
   $: isStaleDbTab =
     isKeyTab &&
@@ -745,6 +746,10 @@
     values.zsetEditScore = '';
   }
 
+  function discardDetachedEdits() {
+    values = { ...values, detachedEdits: [] };
+  }
+
   function resetDraft() {
     values = initialRedisValues(keyPreview);
     if (!keyPreview) {
@@ -808,9 +813,7 @@
   }
 
   function startEditHashRow(field, value) {
-    values.editingHashField = field;
-    values.hashEditField = field;
-    values.hashEditValue = value ?? '';
+    values = switchInlineRedisEdit(values, keyPreview, { kind: 'hash', field, value });
   }
 
   async function saveEditHashRow() {
@@ -862,9 +865,7 @@
   }
 
   function startEditListRow(index, value) {
-    values.editingListIndex = index;
-    values.editingListOriginalValue = value ?? '';
-    values.listEditValue = value ?? '';
+    values = switchInlineRedisEdit(values, keyPreview, { kind: 'list', index, value });
   }
 
   function cancelEditListRow() {
@@ -945,8 +946,7 @@
   }
 
   function startEditZsetRow(member, score) {
-    values.editingZsetMember = member;
-    values.zsetEditScore = score ?? '';
+    values = switchInlineRedisEdit(values, keyPreview, { kind: 'zset', member, score });
   }
 
   async function saveEditZsetRow() {
@@ -1053,7 +1053,7 @@
             {formatPreviewStats(keyPreview, elapsed, lang)}
           {/if}
         </span>
-        {#if tab.redisDraft && (!isStringDirty || hasDetachedDraft)}
+        {#if (tab.redisDraft || hasDetachedDraft) && (!isStringDirty || hasDetachedDraft)}
           <button
             type="button"
             disabled={Boolean(activeBusy)}
@@ -1333,6 +1333,15 @@
               <div class="detached-draft-panel" role="status" data-testid="RedisWorkbench_detachedDraftPanel">
                 <div class="detached-draft-notice" data-testid="RedisWorkbench_detachedDraftNotice">
                   <span>{t(lang, 'redis.detachedDraftNotice')}</span>
+                  <button
+                    type="button"
+                    class="compact-btn"
+                    data-testid="RedisWorkbench_discardDetachedEdits"
+                    disabled={Boolean(activeBusy)}
+                    on:click={discardDetachedEdits}
+                  >
+                    {t(lang, 'redis.discardDetachedEdits')}
+                  </button>
                 </div>
                 <div class="detached-draft-fields">
                   {#each detachedDraftEntries as entry (entry.key)}
@@ -2712,6 +2721,12 @@
     border-bottom: 1px solid #2e3844;
     max-height: 220px;
     overflow: auto;
+  }
+  .detached-draft-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
   }
   .detached-draft-notice span {
     font-size: 12px;

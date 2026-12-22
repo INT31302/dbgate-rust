@@ -238,6 +238,125 @@ function findListRowValue(index, preview) {
   };
 }
 
+function findHashRowValue(field, preview) {
+  if (
+    field === null ||
+    field === undefined ||
+    preview?.exists === false ||
+    String(preview?.keyType || '').toLowerCase() !== 'hash' ||
+    !Array.isArray(preview?.rows)
+  ) {
+    return { found: false };
+  }
+  const row = preview.rows.find(entry => (entry?.[0] ?? '') === field);
+  if (!row) return { found: false };
+  return {
+    found: true,
+    value: row[1] === undefined || row[1] === null ? '' : String(row[1]),
+  };
+}
+
+function findZsetRowScore(member, preview) {
+  if (
+    member === null ||
+    member === undefined ||
+    preview?.exists === false ||
+    String(preview?.keyType || '').toLowerCase() !== 'zset' ||
+    !Array.isArray(preview?.rows)
+  ) {
+    return { found: false };
+  }
+  const row = preview.rows.find(entry => (entry?.[0] ?? '') === member);
+  if (!row) return { found: false };
+  return {
+    found: true,
+    score: row[1] === undefined || row[1] === null ? '' : String(row[1]),
+  };
+}
+
+export function switchInlineRedisEdit(values, preview, target) {
+  const next = {
+    ...values,
+    detachedEdits: cloneDetachedEdits(values?.detachedEdits),
+  };
+  if (!target || typeof target !== 'object') return next;
+
+  if (target.kind === 'list') {
+    const activeIdx = values?.editingListIndex;
+    const hasActive = activeIdx !== null && activeIdx !== undefined;
+    if (hasActive && activeIdx === target.index) {
+      return next;
+    }
+    if (hasActive) {
+      const origVal =
+        values.editingListOriginalValue !== null && values.editingListOriginalValue !== undefined
+          ? String(values.editingListOriginalValue)
+          : (findListRowValue(activeIdx, preview).value ?? '');
+      const currentVal = String(values.listEditValue ?? '');
+      if (currentVal !== origVal) {
+        next.detachedEdits.push({ kind: 'list', value: currentVal });
+      }
+    }
+    const nextVal = target.value === undefined || target.value === null ? '' : String(target.value);
+    next.editingListIndex = target.index;
+    next.editingListOriginalValue = nextVal;
+    next.listEditValue = nextVal;
+    return next;
+  }
+
+  if (target.kind === 'hash') {
+    const activeField = values?.editingHashField;
+    const hasActive = activeField !== null && activeField !== undefined;
+    if (hasActive && activeField === target.field) {
+      return next;
+    }
+    if (hasActive) {
+      const origVal = findHashRowValue(activeField, preview).value;
+      const currentField = String(values.hashEditField ?? '');
+      const currentVal = String(values.hashEditValue ?? '');
+      if (currentField !== String(activeField) || currentVal !== String(origVal ?? '')) {
+        next.detachedEdits.push({
+          kind: 'hash',
+          field: String(values.hashEditField || activeField),
+          value: currentVal,
+        });
+      }
+    }
+    const nextField = target.field === undefined || target.field === null ? '' : String(target.field);
+    const nextVal = target.value === undefined || target.value === null ? '' : String(target.value);
+    next.editingHashField = nextField;
+    next.hashEditField = nextField;
+    next.hashEditValue = nextVal;
+    return next;
+  }
+
+  if (target.kind === 'zset') {
+    const activeMember = values?.editingZsetMember;
+    const hasActive = activeMember !== null && activeMember !== undefined;
+    if (hasActive && activeMember === target.member) {
+      return next;
+    }
+    if (hasActive) {
+      const origScore = findZsetRowScore(activeMember, preview).score;
+      const currentScore = String(values.zsetEditScore ?? '');
+      if (currentScore !== String(origScore ?? '')) {
+        next.detachedEdits.push({
+          kind: 'zset',
+          member: String(activeMember),
+          score: currentScore,
+        });
+      }
+    }
+    const nextMember = target.member === undefined || target.member === null ? '' : String(target.member);
+    const nextScore = target.score === undefined || target.score === null ? '' : String(target.score);
+    next.editingZsetMember = nextMember;
+    next.zsetEditScore = nextScore;
+    return next;
+  }
+
+  return next;
+}
+
 export function hasActiveInlineEditTargetInPreview(draft, preview) {
   if (!draft || typeof draft !== 'object') return true;
   const hasHash = draft.editingHashField !== null && draft.editingHashField !== undefined;

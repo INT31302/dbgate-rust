@@ -267,21 +267,26 @@ pub struct RedisSession {
     configured_db_count: Option<i64>,
     db_size: AtomicU64,
     db_size_known: AtomicBool,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     query_timeout: Duration,
 }
 
-struct WatchTxAbortGuard<'a> {
-    closed: &'a AtomicBool,
+struct WatchTxAbortGuard {
+    closed: Arc<AtomicBool>,
     armed: bool,
 }
 
-impl Drop for WatchTxAbortGuard<'_> {
+impl Drop for WatchTxAbortGuard {
     fn drop(&mut self) {
         if self.armed {
             self.closed.store(true, Ordering::Release);
         }
     }
+}
+
+fn is_redis_ok(val: &Value) -> bool {
+    matches!(val, Value::Okay)
+        || matches!(val, Value::SimpleString(s) if s.eq_ignore_ascii_case("OK"))
 }
 
 fn percent_decode_str(raw: &str) -> String {
@@ -1010,7 +1015,7 @@ async fn open_with_spec(
         configured_db_count,
         db_size: AtomicU64::new(0),
         db_size_known: AtomicBool::new(false),
-        closed: AtomicBool::new(false),
+        closed: Arc::new(AtomicBool::new(false)),
         query_timeout: Duration::from_secs(QUERY_TIMEOUT_SECS),
     };
 
@@ -2254,7 +2259,7 @@ impl RedisSession {
         }
 
         let mut abort_guard = WatchTxAbortGuard {
-            closed: &self.closed,
+            closed: Arc::clone(&self.closed),
             armed: true,
         };
 
@@ -2517,14 +2522,40 @@ impl RedisSession {
         }
     }
 
+    async fn unwatch_open_watch(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded(false, async move {
+                redis::cmd("UNWATCH").query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            Ok(val) if is_redis_ok(&val) => true,
+            _ => {
+                self.closed.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
+
     async fn discard_open_multi(&mut self) -> Result<(), CommandError> {
         let mut conn = self.conn.clone();
-        let _: Value = self
+        let val: Value = self
             .run_bounded(false, async move {
                 redis::cmd("DISCARD").query_async(&mut conn).await
             })
             .await?;
-        Ok(())
+        if is_redis_ok(&val) {
+            Ok(())
+        } else {
+            Err(CommandError::connection_closed(
+                None,
+                "Redis 트랜잭션 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+            ))
+        }
     }
 
     async fn resync_current_db(&mut self) -> Result<i64, CommandError> {
@@ -2578,6 +2609,11 @@ impl RedisSession {
         let command_count = commands.len();
         let mut last_value = Value::Nil;
         let mut in_multi = false;
+        let mut has_active_watch = false;
+        let mut abort_guard = WatchTxAbortGuard {
+            closed: Arc::clone(&self.closed),
+            armed: false,
+        };
         let mut queued_cmd_idx = 0usize;
         let mut queued_db_changes: Vec<(usize, i64)> = Vec::new();
         let mut queued_uncertain_db = false;
@@ -2591,6 +2627,10 @@ impl RedisSession {
                 None
             };
             let is_reset = cmd_name == "RESET" && tokens.len() == 1;
+
+            if matches!(cmd_name.as_str(), "WATCH" | "MULTI") {
+                abort_guard.armed = true;
+            }
 
             let mut conn = self.conn.clone();
             let step_res: Result<Value, CommandError> = self
@@ -2606,39 +2646,125 @@ impl RedisSession {
             let val = match step_res {
                 Ok(val) => val,
                 Err(mut err) => {
-                    if in_multi {
-                        let had_db_change = !queued_db_changes.is_empty() || queued_uncertain_db;
-                        if cmd_name == "EXEC" {
-                            if had_db_change && !err.disconnected && !self.is_closed() {
-                                if let Err(resync_err) = self.resync_current_db().await {
-                                    err.disconnected = true;
-                                    if err.message.is_empty() {
-                                        return Err(resync_err);
+                    if !err.disconnected && !self.is_closed() {
+                        if in_multi {
+                            let had_db_change =
+                                !queued_db_changes.is_empty() || queued_uncertain_db;
+                            if cmd_name == "EXEC" {
+                                let (exec_cleaned, resync_needed) = if err
+                                    .code
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("EXECABORT"))
+                                {
+                                    (true, had_db_change)
+                                } else {
+                                    let mut conn = self.conn.clone();
+                                    match self
+                                        .run_bounded(false, async move {
+                                            redis::cmd("UNWATCH")
+                                                .query_async::<Value>(&mut conn)
+                                                .await
+                                        })
+                                        .await
+                                    {
+                                        Ok(v) if is_redis_ok(&v) => (true, had_db_change),
+                                        Ok(Value::SimpleString(s))
+                                            if s.eq_ignore_ascii_case("QUEUED") =>
+                                        {
+                                            (self.discard_open_multi().await.is_ok(), false)
+                                        }
+                                        _ => (false, false),
                                     }
+                                };
+
+                                if !exec_cleaned {
+                                    self.closed.store(true, Ordering::Release);
+                                    err.disconnected = true;
+                                } else if resync_needed {
+                                    if let Err(resync_err) = self.resync_current_db().await {
+                                        err.disconnected = true;
+                                        if err.message.is_empty() {
+                                            return Err(resync_err);
+                                        }
+                                    } else {
+                                        abort_guard.armed = false;
+                                    }
+                                } else {
+                                    abort_guard.armed = false;
                                 }
+                            } else if cmd_name == "DISCARD"
+                                || self.discard_open_multi().await.is_err()
+                            {
+                                self.closed.store(true, Ordering::Release);
+                                err.disconnected = true;
+                            } else {
+                                abort_guard.armed = false;
                             }
-                        } else if !err.disconnected
-                            && !self.is_closed()
-                            && self.discard_open_multi().await.is_err()
-                        {
-                            self.closed.store(true, Ordering::Release);
-                            err.disconnected = true;
+                        } else if has_active_watch {
+                            if cmd_name == "UNWATCH" || !self.unwatch_open_watch().await {
+                                self.closed.store(true, Ordering::Release);
+                                err.disconnected = true;
+                            } else {
+                                abort_guard.armed = false;
+                            }
+                        } else {
+                            abort_guard.armed = false;
                         }
                     }
                     return Err(err);
                 }
             };
 
-            if cmd_name == "MULTI"
-                && (matches!(val, Value::Okay)
-                    || matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("OK")))
-            {
+            if matches!(val, Value::ServerError(_)) {
+                let cleanup_ok = if in_multi {
+                    if cmd_name == "EXEC" {
+                        let mut conn = self.conn.clone();
+                        match self
+                            .run_bounded(false, async move {
+                                redis::cmd("UNWATCH")
+                                    .query_async::<Value>(&mut conn)
+                                    .await
+                            })
+                            .await
+                        {
+                            Ok(v) if is_redis_ok(&v) => true,
+                            Ok(Value::SimpleString(s)) if s.eq_ignore_ascii_case("QUEUED") => {
+                                self.discard_open_multi().await.is_ok()
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        cmd_name != "DISCARD" && self.discard_open_multi().await.is_ok()
+                    }
+                } else if has_active_watch {
+                    cmd_name != "UNWATCH" && self.unwatch_open_watch().await
+                } else {
+                    true
+                };
+
+                if !cleanup_ok {
+                    self.closed.store(true, Ordering::Release);
+                    return Err(CommandError::connection_closed(
+                        None,
+                        "Redis 트랜잭션 또는 WATCH 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                    ));
+                }
+                abort_guard.armed = false;
+                return format_redis_value(val, command_count, self.info.db);
+            }
+
+            if cmd_name == "WATCH" && !in_multi && is_redis_ok(&val) {
+                has_active_watch = true;
+            } else if cmd_name == "UNWATCH" && !in_multi && is_redis_ok(&val) {
+                has_active_watch = false;
+            } else if cmd_name == "MULTI" && is_redis_ok(&val) {
                 in_multi = true;
                 queued_cmd_idx = 0;
                 queued_db_changes.clear();
                 queued_uncertain_db = false;
-            } else if cmd_name == "DISCARD" && !matches!(val, Value::ServerError(_)) {
+            } else if cmd_name == "DISCARD" && is_redis_ok(&val) {
                 in_multi = false;
+                has_active_watch = false;
                 queued_cmd_idx = 0;
                 queued_db_changes.clear();
                 queued_uncertain_db = false;
@@ -2672,6 +2798,7 @@ impl RedisSession {
                     }
                 }
                 in_multi = false;
+                has_active_watch = false;
                 queued_cmd_idx = 0;
                 queued_db_changes.clear();
                 queued_uncertain_db = false;
@@ -2689,35 +2816,35 @@ impl RedisSession {
                         queued_uncertain_db = true;
                     }
                     queued_cmd_idx += 1;
-                } else if is_reset && !matches!(val, Value::ServerError(_)) {
+                } else if is_reset {
                     in_multi = false;
+                    has_active_watch = false;
                     queued_cmd_idx = 0;
                     queued_db_changes.clear();
                     queued_uncertain_db = false;
                     self.set_active_db(0);
                 }
             } else if is_reset {
-                if !matches!(val, Value::ServerError(_)) {
-                    self.set_active_db(0);
-                }
+                has_active_watch = false;
+                self.set_active_db(0);
             } else if let Some(db_num) = maybe_select_db {
-                if matches!(val, Value::Okay)
-                    || matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("OK"))
-                {
+                if is_redis_ok(&val) {
                     self.set_active_db(db_num);
                 }
-            } else if cmd_name == "SELECT"
-                && (matches!(val, Value::Okay)
-                    || matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("OK")))
-            {
+            } else if cmd_name == "SELECT" && is_redis_ok(&val) {
                 self.resync_current_db().await?;
             }
 
-            if matches!(val, Value::ServerError(_)) {
-                return format_redis_value(val, command_count, self.info.db);
-            }
-
+            abort_guard.armed = in_multi || has_active_watch;
             last_value = val;
+        }
+
+        if in_multi || has_active_watch {
+            self.closed.store(true, Ordering::Release);
+            return Err(CommandError::connection_closed(
+                None,
+                "Redis 트랜잭션 또는 WATCH 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+            ));
         }
 
         format_redis_value(last_value, command_count, self.info.db)
@@ -3234,9 +3361,22 @@ fn parse_redis_client_info_db(info: &str) -> Option<i64> {
 
 fn validate_redis_transaction_balance(commands: &[Vec<String>]) -> Result<(), CommandError> {
     let mut in_multi = false;
+    let mut has_watch = false;
     for tokens in commands {
         let cmd = tokens[0].to_ascii_uppercase();
         match cmd.as_str() {
+            "WATCH" => {
+                if in_multi {
+                    return Err(CommandError::validation(
+                        "WATCH 명령은 MULTI 트랜잭션 블록 안에서 실행할 수 없습니다.",
+                        false,
+                    ));
+                }
+                has_watch = true;
+            }
+            "UNWATCH" if !in_multi => {
+                has_watch = false;
+            }
             "MULTI" => {
                 if in_multi {
                     return Err(CommandError::validation(
@@ -3254,6 +3394,7 @@ fn validate_redis_transaction_balance(commands: &[Vec<String>]) -> Result<(), Co
                     ));
                 }
                 in_multi = false;
+                has_watch = false;
             }
             "DISCARD" => {
                 if !in_multi {
@@ -3263,6 +3404,10 @@ fn validate_redis_transaction_balance(commands: &[Vec<String>]) -> Result<(), Co
                     ));
                 }
                 in_multi = false;
+                has_watch = false;
+            }
+            "RESET" if !in_multi && tokens.len() == 1 => {
+                has_watch = false;
             }
             _ => {}
         }
@@ -3270,6 +3415,12 @@ fn validate_redis_transaction_balance(commands: &[Vec<String>]) -> Result<(), Co
     if in_multi {
         return Err(CommandError::validation(
             "MULTI 트랜잭션이 스크립트 끝에서 닫히지 않았습니다. 같은 스크립트 내에서 EXEC 또는 DISCARD로 종료하세요.",
+            false,
+        ));
+    }
+    if has_watch {
+        return Err(CommandError::validation(
+            "WATCH 상태는 스크립트 끝에서 유지할 수 없습니다. 같은 스크립트 내에서 MULTI/EXEC, DISCARD 또는 UNWATCH로 종료하세요.",
             false,
         ));
     }
@@ -3883,9 +4034,15 @@ mod tests {
     fn redis_transaction_balance_validation_and_client_info_db_parser() {
         for valid in [
             "PING",
+            "UNWATCH",
             "MULTI\nSELECT 1\nEXEC",
             "MULTI\nSELECT 1\nDISCARD",
             "MULTI\nSELECT 1\nEXEC\nMULTI\nSELECT 2\nDISCARD",
+            "WATCH k\nMULTI\nSET k 1\nEXEC",
+            "WATCH k\nGET k\nUNWATCH",
+            "WATCH k\nMULTI\nSET k 1\nDISCARD",
+            "WATCH k\nRESET",
+            "WATCH k\nMULTI\nUNWATCH\nEXEC",
         ] {
             let cmds = parse_redis_commands(valid).unwrap();
             assert!(
@@ -3903,6 +4060,13 @@ mod tests {
             "MULTI\nMULTI\nEXEC",
             "MULTI\nSELECT 1\nEXEC\nEXEC",
             "MULTI\nSELECT 1\nEXEC\nMULTI\nSET a b",
+            "WATCH k",
+            "WATCH k\nGET k",
+            "MULTI\nWATCH k\nEXEC",
+            "MULTI\nWATCH k\nDISCARD",
+            "WATCH k\nUNWATCH\nWATCH k2",
+            "WATCH k\nRESET extra",
+            "MULTI\nSET k 1\nEXEC\nWATCH k2",
         ] {
             let cmds = parse_redis_commands(invalid).unwrap();
             let err = validate_redis_transaction_balance(&cmds).unwrap_err();
@@ -6950,5 +7114,521 @@ mod tests {
             drop(session);
         });
         let _ = server.join();
+    }
+
+    #[test]
+    fn redis_execute_watch_cleanup_on_mid_script_error_and_followup_cas() {
+        use std::io::{BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let watch_calls = Arc::new(AtomicUsize::new(0));
+        let unwatch_calls = Arc::new(AtomicUsize::new(0));
+        let discard_calls = Arc::new(AtomicUsize::new(0));
+        let stale_watch_detected = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let watch_srv = Arc::clone(&watch_calls);
+        let unwatch_srv = Arc::clone(&unwatch_calls);
+        let discard_srv = Arc::clone(&discard_calls);
+        let stale_srv = Arc::clone(&stale_watch_detected);
+
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut watched_keys: Vec<String> = Vec::new();
+            let mut in_multi = false;
+            let mut deny_exec_once = false;
+            let mut list_val = "A".to_owned();
+            let mut pending_lset: Option<String> = None;
+
+            while let Some(args) = read_mock_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                let key = args.get(1).map(String::as_str).unwrap_or("");
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":1\r\n");
+                    }
+                    "EVAL" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM this user has no permissions to run the 'eval' command\r\n",
+                        );
+                    }
+                    "WATCH" => {
+                        watch_srv.fetch_add(1, Ordering::SeqCst);
+                        if key == "cas_list" && !watched_keys.is_empty() {
+                            stale_srv.lock().unwrap().push(format!(
+                                "stale watched keys still active before CAS: {watched_keys:?}"
+                            ));
+                        }
+                        if key == "noperm_exec_key" {
+                            deny_exec_once = true;
+                        }
+                        watched_keys.push(key.to_owned());
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "UNWATCH" => {
+                        unwatch_srv.fetch_add(1, Ordering::SeqCst);
+                        if in_multi {
+                            let _ = writer.write_all(b"+QUEUED\r\n");
+                        } else {
+                            watched_keys.clear();
+                            let _ = writer.write_all(b"+OK\r\n");
+                        }
+                    }
+                    "MULTI" => {
+                        in_multi = true;
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "DISCARD" => {
+                        discard_srv.fetch_add(1, Ordering::SeqCst);
+                        in_multi = false;
+                        watched_keys.clear();
+                        pending_lset = None;
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "BADCMD" => {
+                        let _ = writer.write_all(b"-ERR unknown command 'BADCMD'\r\n");
+                    }
+                    "TYPE" => {
+                        let _ = writer.write_all(b"+list\r\n");
+                    }
+                    "TTL" => {
+                        let _ = writer.write_all(b":-1\r\n");
+                    }
+                    "LINDEX" => {
+                        let _ = write!(writer, "${}\r\n{}\r\n", list_val.len(), list_val);
+                    }
+                    "LSET" if in_multi => {
+                        pending_lset = Some(args.get(3).cloned().unwrap_or_default());
+                        let _ = writer.write_all(b"+QUEUED\r\n");
+                    }
+                    "SET" if in_multi => {
+                        let _ = writer.write_all(b"+QUEUED\r\n");
+                    }
+                    "EXEC" => {
+                        if deny_exec_once {
+                            deny_exec_once = false;
+                            // Simulate ACL denying EXEC while connection remains inside MULTI.
+                            let _ = writer.write_all(
+                                b"-NOPERM this user has no permissions to run the 'exec' command\r\n",
+                            );
+                        } else {
+                            if let Some(new_val) = pending_lset.take() {
+                                list_val = new_val;
+                            }
+                            in_multi = false;
+                            watched_keys.clear();
+                            let _ = writer.write_all(b"*1\r\n+OK\r\n");
+                        }
+                    }
+                    "LLEN" => {
+                        let _ = writer.write_all(b":1\r\n");
+                    }
+                    "LRANGE" => {
+                        let _ = write!(writer, "*1\r\n${}\r\n{}\r\n", list_val.len(), list_val);
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (mut session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+
+            // Standalone WATCH is rejected locally before sending anything on the wire.
+            let standalone_err = session.execute("WATCH account").await.unwrap_err();
+            assert_eq!(standalone_err.kind, ErrorKind::Validation);
+            assert!(!standalone_err.disconnected);
+            assert_eq!(watch_calls.load(Ordering::SeqCst), 0);
+
+            // Mid-script error after WATCH triggers automatic UNWATCH cleanup.
+            let mid_err = session
+                .execute("WATCH account\nBADCMD\nMULTI\nSET account 1\nEXEC")
+                .await
+                .unwrap_err();
+            assert_eq!(mid_err.kind, ErrorKind::RedisCommand);
+            assert!(!mid_err.disconnected);
+            assert!(!session.is_closed());
+            assert_eq!(watch_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(unwatch_calls.load(Ordering::SeqCst), 1);
+
+            // Follow-up list_set_cas_watch runs cleanly with zero stale WATCH state.
+            let updated = session
+                .list_set_cas_watch("cas_list", 0, "A", "A-updated")
+                .await
+                .unwrap();
+            assert!(updated);
+            assert!(!session.is_closed());
+
+            // EXEC failing with NOPERM leaves server in MULTI -> UNWATCH returns QUEUED -> DISCARD cleans up.
+            let exec_noperm_err = session
+                .execute("WATCH noperm_exec_key\nMULTI\nSET noperm_exec_key 1\nEXEC")
+                .await
+                .unwrap_err();
+            assert_eq!(exec_noperm_err.kind, ErrorKind::RedisCommand);
+            assert!(!exec_noperm_err.disconnected);
+            assert!(!session.is_closed());
+            assert_eq!(discard_calls.load(Ordering::SeqCst), 1);
+
+            // Follow-up list_set_cas_watch still sees a clean connection with no stale WATCH.
+            let updated2 = session
+                .list_set_cas_watch("cas_list", 0, "A-updated", "A-final")
+                .await
+                .unwrap();
+            assert!(updated2);
+            assert!(!session.is_closed());
+
+            drop(session);
+        });
+        let _ = server.join();
+
+        let stale = stale_watch_detected.lock().unwrap();
+        assert!(stale.is_empty(), "unexpected stale WATCH state: {stale:?}");
+    }
+
+    #[test]
+    fn redis_execute_watch_unwatch_failure_and_cancellation_close_session() {
+        use std::io::{BufReader, Write};
+        use std::net::TcpListener;
+
+        // Scenario 1: BADCMD fails after WATCH AND cleanup UNWATCH also fails -> session closed.
+        let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let server1 = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener1.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+
+            while let Some(args) = read_mock_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":0\r\n");
+                    }
+                    "WATCH" => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "BADCMD" => {
+                        let _ = writer.write_all(b"-ERR unknown command 'BADCMD'\r\n");
+                    }
+                    "UNWATCH" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM this user has no permissions to run the 'unwatch' command\r\n",
+                        );
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (mut session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port1),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+
+            let err = session
+                .execute("WATCH account\nBADCMD\nUNWATCH")
+                .await
+                .unwrap_err();
+            assert!(err.disconnected);
+            assert!(session.is_closed());
+
+            let next_err = session.execute("PING").await.unwrap_err();
+            assert_eq!(next_err.kind, ErrorKind::ConnectionClosed);
+            assert!(next_err.disconnected);
+
+            drop(session);
+        });
+        let _ = server1.join();
+
+        // Scenario 2: Cancelling/dropping execute() mid-WATCH marks session closed via abort guard.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let (get_tx, get_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let server2 = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener2.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut get_tx = Some(get_tx);
+
+            while let Some(args) = read_mock_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":0\r\n");
+                    }
+                    "WATCH" => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "GET" => {
+                        if let Some(tx) = get_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        let _ = writer.write_all(b"$1\r\n1\r\n");
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port2),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+            let session = Arc::new(tokio::sync::Mutex::new(session));
+
+            let task_session = Arc::clone(&session);
+            let handle = tokio::spawn(async move {
+                let mut guard = task_session.lock().await;
+                guard.execute("WATCH account\nGET account\nUNWATCH").await
+            });
+
+            get_rx.await.unwrap();
+            handle.abort();
+            assert!(handle.await.unwrap_err().is_cancelled());
+
+            let mut guard = session.lock().await;
+            assert!(guard.is_closed());
+            let next_err = guard.execute("PING").await.unwrap_err();
+            assert_eq!(next_err.kind, ErrorKind::ConnectionClosed);
+            assert!(next_err.disconnected);
+            drop(guard);
+
+            let _ = release_tx.send(());
+            drop(session);
+        });
+        let _ = server2.join();
+    }
+
+    #[test]
+    fn redis_list_set_cas_watch_cancel_after_multi_after_lset_and_discard_failure() {
+        use std::io::{BufReader, Write};
+        use std::net::TcpListener;
+
+        #[derive(Clone, Copy)]
+        enum CasStageScenario {
+            PauseAtLset,
+            PauseAtExec,
+            LsetErrorAndDiscardFail,
+        }
+
+        fn run_stage(scenario: CasStageScenario) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (stage_tx, stage_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+            let server = std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut stage_tx = Some(stage_tx);
+
+                while let Some(args) = read_mock_resp_command(&mut reader) {
+                    let cmd = args[0].to_ascii_uppercase();
+                    match cmd.as_str() {
+                        "INFO" => {
+                            let body = "redis_version:7.4.0\r\n";
+                            let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                        }
+                        "CONFIG" => {
+                            let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                        }
+                        "SCAN" => {
+                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                        }
+                        "DBSIZE" => {
+                            let _ = writer.write_all(b":1\r\n");
+                        }
+                        "EVAL" => {
+                            let _ = writer.write_all(
+                                b"-NOPERM this user has no permissions to run the 'eval' command\r\n",
+                            );
+                        }
+                        "WATCH" | "MULTI" => {
+                            let _ = writer.write_all(b"+OK\r\n");
+                        }
+                        "TYPE" => {
+                            let _ = writer.write_all(b"+list\r\n");
+                        }
+                        "LINDEX" => {
+                            let _ = writer.write_all(b"$1\r\nA\r\n");
+                        }
+                        "LSET" => match scenario {
+                            CasStageScenario::PauseAtLset => {
+                                if let Some(tx) = stage_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                                let _ = writer.write_all(b"+QUEUED\r\n");
+                            }
+                            CasStageScenario::PauseAtExec => {
+                                let _ = writer.write_all(b"+QUEUED\r\n");
+                            }
+                            CasStageScenario::LsetErrorAndDiscardFail => {
+                                let _ = writer.write_all(
+                                    b"-NOPERM this user has no permissions to run the 'lset' command\r\n",
+                                );
+                            }
+                        },
+                        "EXEC" => {
+                            if matches!(scenario, CasStageScenario::PauseAtExec) {
+                                if let Some(tx) = stage_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                            }
+                            let _ = writer.write_all(b"*1\r\n+OK\r\n");
+                        }
+                        "DISCARD" => {
+                            let _ = writer.write_all(
+                                b"-NOPERM this user has no permissions to run the 'discard' command\r\n",
+                            );
+                        }
+                        _ => {
+                            let _ = writer.write_all(b"+OK\r\n");
+                        }
+                    }
+                    let _ = writer.flush();
+                }
+            });
+
+            crate::block_on(async {
+                let (session, _) = open(&RedisConnectInput::Params {
+                    host: "127.0.0.1".into(),
+                    port: Some(port),
+                    db: Some(0),
+                    username: None,
+                    password: None,
+                    tls: Some(false),
+                    tls_verify: None,
+                    ssl_certs: None,
+                    ssh_tunnel: None,
+                })
+                .await
+                .unwrap();
+                let session = Arc::new(session);
+
+                match scenario {
+                    CasStageScenario::PauseAtLset | CasStageScenario::PauseAtExec => {
+                        let task_session = Arc::clone(&session);
+                        let handle = tokio::spawn(async move {
+                            task_session
+                                .list_set_cas_watch("stage_list", 0, "A", "B")
+                                .await
+                        });
+                        stage_rx.await.unwrap();
+                        handle.abort();
+                        assert!(handle.await.unwrap_err().is_cancelled());
+                    }
+                    CasStageScenario::LsetErrorAndDiscardFail => {
+                        let err = session
+                            .list_set_cas_watch("stage_list", 0, "A", "B")
+                            .await
+                            .unwrap_err();
+                        assert!(err.disconnected);
+                    }
+                }
+
+                assert!(session.is_closed());
+                let get_err = session.get_key("stage_list").await.unwrap_err();
+                assert_eq!(get_err.kind, ErrorKind::ConnectionClosed);
+                assert!(get_err.disconnected);
+
+                let _ = release_tx.send(());
+                drop(session);
+            });
+            let _ = server.join();
+        }
+
+        run_stage(CasStageScenario::PauseAtLset);
+        run_stage(CasStageScenario::PauseAtExec);
+        run_stage(CasStageScenario::LsetErrorAndDiscardFail);
     }
 }

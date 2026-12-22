@@ -509,7 +509,7 @@ export const MESSAGES = {
     'redis.dbSize': '{count}개 키',
     'redis.dbSizeTitle': 'db{db}의 전체 키 수 (근사치)',
     'redis.dbSizeUnknown': '?개 키',
-    'redis.dbSizeUnknownTitle': 'db{db}의 전체 키 수를 확인할 수 없습니다 (DBSIZE 권한 없음)',
+    'redis.dbSizeUnknownTitle': 'db{db}의 전체 키 수를 아직 확인할 수 없습니다',
     'redis.serverVersionTitle': 'Redis 서버 버전 {version}',
     'redis.sessionLostTitle': '세션이 종료되었습니다.',
     'redis.sessionLostBody':
@@ -588,7 +588,8 @@ export const MESSAGES = {
     'redis.reloadDraftKeyTypeChanged':
       '변경 후 재조회한 키 타입이 {keyType}(으)로 변경되었습니다. 작성 중이던 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
     'redis.detachedDraftNotice':
-      '편집 중이던 항목의 대상이 변경되었거나 미리보기에서 사라져 인라인 편집이 해제되었습니다. 입력한 내용은 아래에 보존되어 있으며, 상단의 되돌리기를 누르기 전까지 복사할 수 있습니다.',
+      '이전에 편집 중이던 항목이 아래에 보존되어 있습니다. 필요한 값을 복사한 뒤 보존된 편집만 비우거나 상단의 되돌리기를 누르세요.',
+    'redis.discardDetachedEdits': '보존된 편집 비우기',
     'redis.preservedDraftNotice':
       '저장하지 않은 초안이 보존되어 있습니다. 아래에서 값을 복사한 뒤 상단의 되돌리기를 눌러 새로고침하세요.',
     'redis.preservedDraftField.stringDraft': '문자열 값',
@@ -1165,7 +1166,7 @@ export const MESSAGES = {
     'redis.dbSize': '{count} keys',
     'redis.dbSizeTitle': 'Approximate total keys in db{db}',
     'redis.dbSizeUnknown': '? keys',
-    'redis.dbSizeUnknownTitle': 'Total key count for db{db} is unavailable (DBSIZE permission denied)',
+    'redis.dbSizeUnknownTitle': 'Total key count for db{db} is currently unavailable',
     'redis.serverVersionTitle': 'Redis server version {version}',
     'redis.sessionLostTitle': 'Session ended.',
     'redis.sessionLostBody':
@@ -1244,7 +1245,8 @@ export const MESSAGES = {
     'redis.reloadDraftKeyTypeChanged':
       'After the update, the key type changed to {keyType}. Your unsaved draft is preserved, and saving is blocked until you discard it and refresh.',
     'redis.detachedDraftNotice':
-      'The target row for your inline edit changed or is no longer visible in the preview, so inline editing was cleared. Your typed text is preserved below for copying until you click Discard above.',
+      'Previous inline edits are preserved below for copying. Clear these preserved edits here without losing your current edit, or click Discard above to reset everything.',
+    'redis.discardDetachedEdits': 'Clear preserved edits',
     'redis.preservedDraftNotice':
       'Your unsaved draft is preserved below. Copy any values you need, then click Discard above to refresh.',
     'redis.preservedDraftField.stringDraft': 'String value',

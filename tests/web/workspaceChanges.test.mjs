@@ -11,6 +11,7 @@ import {
   redisChanges,
   redisSaveInput,
   remainingRedisDraft,
+  switchInlineRedisEdit,
 } from '../../src/workspaceChanges.js';
 import { MESSAGES, t } from '../../src/i18n.js';
 
@@ -1365,5 +1366,231 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
       ),
       true,
     );
+  });
+
+  test('switchInlineRedisEdit preserves modified List, Hash, and ZSet inline edits when switching rows', () => {
+    // 1. List row switching
+    const listPreview = {
+      exists: true,
+      keyType: 'list',
+      ttlSeconds: 300,
+      rows: [
+        ['0', 'A'],
+        ['1', 'B'],
+        ['2', ''],
+      ],
+    };
+    const baseList = initialRedisValues(listPreview);
+
+    // Start editing row 0
+    const editingRow0 = switchInlineRedisEdit(baseList, listPreview, { kind: 'list', index: 0, value: 'A' });
+    assert.equal(editingRow0.editingListIndex, 0);
+    assert.equal(editingRow0.editingListOriginalValue, 'A');
+    assert.equal(editingRow0.listEditValue, 'A');
+    assert.deepEqual(editingRow0.detachedEdits, []);
+
+    // Unmodified row 0 -> switch to row 1 does NOT pollute detachedEdits
+    const switchedUnmodified = switchInlineRedisEdit(editingRow0, listPreview, {
+      kind: 'list',
+      index: 1,
+      value: 'B',
+    });
+    assert.equal(switchedUnmodified.editingListIndex, 1);
+    assert.equal(switchedUnmodified.editingListOriginalValue, 'B');
+    assert.equal(switchedUnmodified.listEditValue, 'B');
+    assert.deepEqual(switchedUnmodified.detachedEdits, []);
+
+    // Modified row 0 -> clicking Edit on SAME row 0 preserves in-progress edit without clobbering or detaching
+    const editedRow0 = { ...editingRow0, listEditValue: 'A-edited' };
+    const reclickSameList = switchInlineRedisEdit(editedRow0, listPreview, {
+      kind: 'list',
+      index: 0,
+      value: 'A',
+    });
+    assert.equal(reclickSameList.editingListIndex, 0);
+    assert.equal(reclickSameList.editingListOriginalValue, 'A');
+    assert.equal(reclickSameList.listEditValue, 'A-edited');
+    assert.deepEqual(reclickSameList.detachedEdits, []);
+
+    // Modified row 0 -> switch to row 1 detaches row 0 edit and activates row 1
+    const switchedModified = switchInlineRedisEdit(editedRow0, listPreview, {
+      kind: 'list',
+      index: 1,
+      value: 'B',
+    });
+    assert.equal(switchedModified.editingListIndex, 1);
+    assert.equal(switchedModified.editingListOriginalValue, 'B');
+    assert.equal(switchedModified.listEditValue, 'B');
+    assert.deepEqual(switchedModified.detachedEdits, [{ kind: 'list', value: 'A-edited' }]);
+    // Original values object and array are not mutated in place
+    assert.deepEqual(editedRow0.detachedEdits, []);
+
+    // Modified row 1 to intentional '' -> switch to row 2 accumulates { kind: 'list', value: '' }
+    const clearedRow1 = { ...switchedModified, listEditValue: '' };
+    const switchedEmpty = switchInlineRedisEdit(clearedRow1, listPreview, {
+      kind: 'list',
+      index: 2,
+      value: '',
+    });
+    assert.equal(switchedEmpty.editingListIndex, 2);
+    assert.equal(switchedEmpty.editingListOriginalValue, '');
+    assert.equal(switchedEmpty.listEditValue, '');
+    assert.deepEqual(switchedEmpty.detachedEdits, [
+      { kind: 'list', value: 'A-edited' },
+      { kind: 'list', value: '' },
+    ]);
+
+    // Unmodified empty row 2 -> switch to row 0 does NOT add an extra detached entry
+    const switchedFromEmptyUnmodified = switchInlineRedisEdit(switchedEmpty, listPreview, {
+      kind: 'list',
+      index: 0,
+      value: 'A',
+    });
+    assert.equal(switchedFromEmptyUnmodified.editingListIndex, 0);
+    assert.deepEqual(switchedFromEmptyUnmodified.detachedEdits, [
+      { kind: 'list', value: 'A-edited' },
+      { kind: 'list', value: '' },
+    ]);
+
+    // Clearing only detachedEdits preserves active row edit and TTL draft
+    const withTtlAndDetached = { ...switchedFromEmptyUnmodified, ttlDraft: '600', listEditValue: 'A-v2' };
+    const afterScopedDiscard = { ...withTtlAndDetached, detachedEdits: [] };
+    assert.deepEqual(redisChanges(afterScopedDiscard, listPreview), {
+      ttlDraft: '600',
+      editingListIndex: 0,
+      editingListOriginalValue: 'A',
+      listEditValue: 'A-v2',
+    });
+
+    // 2. Hash row switching
+    const hashPreview = {
+      exists: true,
+      keyType: 'hash',
+      ttlSeconds: -1,
+      rows: [
+        ['name', 'Alice'],
+        ['role', 'admin'],
+        ['bio', 'hello'],
+      ],
+    };
+    const baseHash = initialRedisValues(hashPreview);
+    const editingHashName = switchInlineRedisEdit(baseHash, hashPreview, {
+      kind: 'hash',
+      field: 'name',
+      value: 'Alice',
+    });
+    assert.equal(editingHashName.editingHashField, 'name');
+    assert.equal(editingHashName.hashEditField, 'name');
+    assert.equal(editingHashName.hashEditValue, 'Alice');
+
+    // Unmodified hash -> switch does NOT detach
+    const hashSwitchUnmodified = switchInlineRedisEdit(editingHashName, hashPreview, {
+      kind: 'hash',
+      field: 'role',
+      value: 'admin',
+    });
+    assert.equal(hashSwitchUnmodified.editingHashField, 'role');
+    assert.deepEqual(hashSwitchUnmodified.detachedEdits, []);
+
+    // Same field re-click preserves in-progress edit
+    const editedHashRole = { ...hashSwitchUnmodified, hashEditField: 'role_v2', hashEditValue: 'owner' };
+    const reclickSameHash = switchInlineRedisEdit(editedHashRole, hashPreview, {
+      kind: 'hash',
+      field: 'role',
+      value: 'admin',
+    });
+    assert.equal(reclickSameHash.editingHashField, 'role');
+    assert.equal(reclickSameHash.hashEditField, 'role_v2');
+    assert.equal(reclickSameHash.hashEditValue, 'owner');
+    assert.deepEqual(reclickSameHash.detachedEdits, []);
+
+    // Renamed field + modified value -> switch to 'bio' detaches hash edit
+    const hashSwitchRenamed = switchInlineRedisEdit(editedHashRole, hashPreview, {
+      kind: 'hash',
+      field: 'bio',
+      value: 'hello',
+    });
+    assert.equal(hashSwitchRenamed.editingHashField, 'bio');
+    assert.equal(hashSwitchRenamed.hashEditField, 'bio');
+    assert.equal(hashSwitchRenamed.hashEditValue, 'hello');
+    assert.deepEqual(hashSwitchRenamed.detachedEdits, [
+      { kind: 'hash', field: 'role_v2', value: 'owner' },
+    ]);
+
+    // Modified value to intentional '' (and cleared field falls back to editingHashField) -> switch detaches
+    const clearedHashBio = { ...hashSwitchRenamed, hashEditField: '', hashEditValue: '' };
+    const hashSwitchEmpty = switchInlineRedisEdit(clearedHashBio, hashPreview, {
+      kind: 'hash',
+      field: 'name',
+      value: 'Alice',
+    });
+    assert.deepEqual(hashSwitchEmpty.detachedEdits, [
+      { kind: 'hash', field: 'role_v2', value: 'owner' },
+      { kind: 'hash', field: 'bio', value: '' },
+    ]);
+
+    // 3. ZSet row switching
+    const zsetPreview = {
+      exists: true,
+      keyType: 'zset',
+      ttlSeconds: -1,
+      rows: [
+        ['alice', '10'],
+        ['bob', '20'],
+      ],
+    };
+    const baseZset = initialRedisValues(zsetPreview);
+    const editingAlice = switchInlineRedisEdit(baseZset, zsetPreview, {
+      kind: 'zset',
+      member: 'alice',
+      score: '10',
+    });
+    assert.equal(editingAlice.editingZsetMember, 'alice');
+    assert.equal(editingAlice.zsetEditScore, '10');
+
+    // Numeric equal score (e.g. from <input type="number">) is treated as unmodified
+    const zsetSwitchUnmodified = switchInlineRedisEdit({ ...editingAlice, zsetEditScore: 10 }, zsetPreview, {
+      kind: 'zset',
+      member: 'bob',
+      score: '20',
+    });
+    assert.equal(zsetSwitchUnmodified.editingZsetMember, 'bob');
+    assert.equal(zsetSwitchUnmodified.zsetEditScore, '20');
+    assert.deepEqual(zsetSwitchUnmodified.detachedEdits, []);
+
+    // Same member re-click preserves in-progress score edit
+    const editedBob = { ...zsetSwitchUnmodified, zsetEditScore: '99.5' };
+    const reclickSameZset = switchInlineRedisEdit(editedBob, zsetPreview, {
+      kind: 'zset',
+      member: 'bob',
+      score: '20',
+    });
+    assert.equal(reclickSameZset.editingZsetMember, 'bob');
+    assert.equal(reclickSameZset.zsetEditScore, '99.5');
+    assert.deepEqual(reclickSameZset.detachedEdits, []);
+
+    // Modified score -> switch to 'alice' detaches bob's edited score
+    const zsetSwitchModified = switchInlineRedisEdit(editedBob, zsetPreview, {
+      kind: 'zset',
+      member: 'alice',
+      score: '10',
+    });
+    assert.equal(zsetSwitchModified.editingZsetMember, 'alice');
+    assert.equal(zsetSwitchModified.zsetEditScore, '10');
+    assert.deepEqual(zsetSwitchModified.detachedEdits, [
+      { kind: 'zset', member: 'bob', score: '99.5' },
+    ]);
+
+    // Cleared score ('' or null from number input) -> switch detaches intentional ''
+    const clearedAlice = { ...zsetSwitchModified, zsetEditScore: null };
+    const zsetSwitchCleared = switchInlineRedisEdit(clearedAlice, zsetPreview, {
+      kind: 'zset',
+      member: 'bob',
+      score: '20',
+    });
+    assert.deepEqual(zsetSwitchCleared.detachedEdits, [
+      { kind: 'zset', member: 'bob', score: '99.5' },
+      { kind: 'zset', member: 'alice', score: '' },
+    ]);
   });
 });
