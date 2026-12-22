@@ -13959,4 +13959,773 @@ mod tests {
         assert_eq!(br_header, "키 브라우저 (3)");
         assert!(br_sub.starts_with("DB 3개 중 3개 로드"));
     }
+
+    #[gpui::test]
+    fn redis_inline_edit_row_switch_detaches_modified_and_new_drafts_without_clobbering(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::{RedisKeyType, RedisValuePayload};
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::DetachedRedisCollectionEdit;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().is_empty()
+                || wb.read(cx).redis_views()[0].read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        // Seed a deterministic 2-item List key for List inline-edit row switching checks.
+        vcx.update(|_, cx| {
+            TokioBridge::global(cx).handle().block_on(async {
+                harness
+                    .inner
+                    .seed_redis_list("queue:row_switch:test", vec!["A".into(), "B".into()])
+                    .await;
+            });
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_key("queue:row_switch:test".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "queue:row_switch:test")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 1. List: unmodified row 0 -> switch to row 1 MUST NOT detach.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit_list_index(0, "A".into(), window, cx);
+                v.begin_edit_list_index(1, "B".into(), window, cx);
+            });
+        });
+        assert_eq!(vcx.update(|_, cx| view.read(cx).editing_list_index()), Some(1));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            "B"
+        );
+        assert!(vcx.update(|_, cx| view.read(cx).detached_collection_edits().is_empty()));
+
+        // 2. List: modified row 1 ("B" -> "B-edited") -> switch to row 0 detaches "B-edited".
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(None, Some("B-edited"), window, cx);
+                v.begin_edit_list_index(0, "A".into(), window, cx);
+            });
+        });
+        assert_eq!(vcx.update(|_, cx| view.read(cx).editing_list_index()), Some(0));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            "A"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().to_vec()),
+            vec![DetachedRedisCollectionEdit::List {
+                value: "B-edited".into(),
+            }]
+        );
+
+        // 3. List: modified row 0 ("A" -> "") -> switch to row 1 detaches empty-string edit.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(None, Some(""), window, cx);
+                v.begin_edit_list_index(1, "B".into(), window, cx);
+            });
+        });
+        assert_eq!(vcx.update(|_, cx| view.read(cx).editing_list_index()), Some(1));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            "B"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().to_vec()),
+            vec![
+                DetachedRedisCollectionEdit::List {
+                    value: "B-edited".into(),
+                },
+                DetachedRedisCollectionEdit::List {
+                    value: String::new(),
+                },
+            ]
+        );
+
+        // 4. List: re-clicking edit on the same row 1 preserves in-progress value without detaching.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(None, Some("B-in-progress"), window, cx);
+                v.begin_edit_list_index(1, "B".into(), window, cx);
+            });
+        });
+        assert_eq!(vcx.update(|_, cx| view.read(cx).editing_list_index()), Some(1));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            "B-in-progress"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().len()),
+            2
+        );
+
+        // 5. List: unsubmitted new List item (editing_list_index == None) detaches on row edit click.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.discard_draft(window, cx);
+                v.set_collection_draft_inputs(None, Some("new-list-draft"), window, cx);
+                v.begin_edit_list_index(0, "A".into(), window, cx);
+            });
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| view.read(cx).editing_list_index()), Some(0));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            "A"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().to_vec()),
+            vec![DetachedRedisCollectionEdit::CollectionDraft {
+                key_type: RedisKeyType::List,
+                field: String::new(),
+                value: "new-list-draft".into(),
+            }]
+        );
+
+        // Switch to a Hash key for Hash inline-edit row switching checks.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.discard_draft(window, cx);
+                v.select_key("session:user:1042".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "session:user:1042")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (field_1, val_1, field_2, val_2) =
+            vcx.update(|_, cx| match &view.read(cx).key_detail().unwrap().payload {
+                RedisValuePayload::Hash(entries) => (
+                    entries[0].0.clone(),
+                    entries[0].1.clone(),
+                    entries[1].0.clone(),
+                    entries[1].1.clone(),
+                ),
+                other => panic!("expected Hash payload, got {other:?}"),
+            });
+        assert_ne!(field_1, field_2);
+
+        // 6. Hash: unmodified field switch MUST NOT detach.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit_hash_field(field_1.clone(), val_1.clone(), window, cx);
+                v.begin_edit_hash_field(field_2.clone(), val_2.clone(), window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).editing_hash_field().map(str::to_owned)),
+            Some(field_2.clone())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            (field_2.clone(), val_2.clone())
+        );
+        assert!(vcx.update(|_, cx| view.read(cx).detached_collection_edits().is_empty()));
+
+        // 7. Hash: modified field value detaches Hash { field, value }.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(None, Some("val2-edited"), window, cx);
+                v.begin_edit_hash_field(field_1.clone(), val_1.clone(), window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).editing_hash_field().map(str::to_owned)),
+            Some(field_1.clone())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            (field_1.clone(), val_1.clone())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().to_vec()),
+            vec![DetachedRedisCollectionEdit::Hash {
+                field: field_2.clone(),
+                value: "val2-edited".into(),
+            }]
+        );
+
+        // 8. Hash: modified field value to "" detaches Hash { field, value: "" }.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(None, Some(""), window, cx);
+                v.begin_edit_hash_field(field_2.clone(), val_2.clone(), window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).editing_hash_field().map(str::to_owned)),
+            Some(field_2.clone())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().to_vec()),
+            vec![
+                DetachedRedisCollectionEdit::Hash {
+                    field: field_2.clone(),
+                    value: "val2-edited".into(),
+                },
+                DetachedRedisCollectionEdit::Hash {
+                    field: field_1.clone(),
+                    value: String::new(),
+                },
+            ]
+        );
+
+        // 9. Hash: renamed field (even with original value) detaches Hash { field: renamed, value }.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(Some("renamed_hash_field"), None, window, cx);
+                v.begin_edit_hash_field(field_1.clone(), val_1.clone(), window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).editing_hash_field().map(str::to_owned)),
+            Some(field_1.clone())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().to_vec()),
+            vec![
+                DetachedRedisCollectionEdit::Hash {
+                    field: field_2.clone(),
+                    value: "val2-edited".into(),
+                },
+                DetachedRedisCollectionEdit::Hash {
+                    field: field_1.clone(),
+                    value: String::new(),
+                },
+                DetachedRedisCollectionEdit::Hash {
+                    field: "renamed_hash_field".into(),
+                    value: val_2.clone(),
+                },
+            ]
+        );
+
+        // 10. Hash: re-clicking edit on the same field preserves both field and value inputs.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(Some("f1_wip"), Some("v1_wip"), window, cx);
+                v.begin_edit_hash_field(field_1.clone(), val_1.clone(), window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).editing_hash_field().map(str::to_owned)),
+            Some(field_1.clone())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            ("f1_wip".to_string(), "v1_wip".to_string())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().len()),
+            3
+        );
+
+        // 11. Hash: unsubmitted new Hash field/value detaches as CollectionDraft on edit click.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.discard_draft(window, cx);
+                v.set_collection_draft_inputs(
+                    Some("new_hash_field"),
+                    Some("new_hash_val"),
+                    window,
+                    cx,
+                );
+                v.begin_edit_hash_field(field_1.clone(), val_1.clone(), window, cx);
+            });
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).editing_hash_field().map(str::to_owned)),
+            Some(field_1)
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().to_vec()),
+            vec![DetachedRedisCollectionEdit::CollectionDraft {
+                key_type: RedisKeyType::Hash,
+                field: "new_hash_field".into(),
+                value: "new_hash_val".into(),
+            }]
+        );
+
+        // Value-only unsubmitted new Hash draft also detaches on edit click.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.discard_draft(window, cx);
+                v.set_collection_draft_inputs(None, Some("value_only_hash_draft"), window, cx);
+                v.begin_edit_hash_field(field_2.clone(), val_2.clone(), window, cx);
+            });
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).editing_hash_field().map(str::to_owned)),
+            Some(field_2)
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).detached_collection_edits().to_vec()),
+            vec![DetachedRedisCollectionEdit::CollectionDraft {
+                key_type: RedisKeyType::Hash,
+                field: String::new(),
+                value: "value_only_hash_draft".into(),
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn redis_filtered_db_switch_retains_known_total_and_load_more_propagates_observed_db_size(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::{ConnectSession, RedisKeyEntry, RedisKeyType, RedisScanPage};
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().is_empty()
+                || wb.read(cx).redis_views()[0].read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let tab_a = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+        let expected_small_db_total = vcx.update(|_, cx| {
+            wb.read(cx)
+                .sessions()
+                .iter()
+                .find_map(|s| match s {
+                    ConnectSession::Redis {
+                        connection_id,
+                        info,
+                        ..
+                    } if connection_id == "conn-prof-cache-redis" => Some(info.db_size),
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert!(expected_small_db_total > 0);
+
+        let read_state = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let wb_info = wb
+                    .read(cx)
+                    .sessions()
+                    .iter()
+                    .find_map(|s| match s {
+                        ConnectSession::Redis {
+                            connection_id,
+                            info,
+                            ..
+                        } if connection_id == "conn-prof-cache-redis" => {
+                            Some((info.db, info.db_size, info.db_size_known))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let sb_info = wb
+                    .read(cx)
+                    .sidebar_sessions(cx)
+                    .into_iter()
+                    .find_map(|s| match s {
+                        ConnectSession::Redis {
+                            connection_id,
+                            info,
+                            ..
+                        } if connection_id == "conn-prof-cache-redis" => {
+                            Some((info.db, info.db_size, info.db_size_known))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let sb_label = wb
+                    .read(cx)
+                    .sidebar_redis_summary_label("conn-prof-cache-redis", cx)
+                    .unwrap();
+                let a = tab_a.read(cx);
+                let visible_count = a.keys().len();
+                (
+                    wb_info,
+                    sb_info,
+                    sb_label,
+                    a.total_db_keys(),
+                    a.total_db_keys_known(),
+                    a.key_browser_header_label(),
+                    a.key_list_subtitle(visible_count),
+                )
+            })
+        };
+
+        // Establish a distinct db0 count (999) and an active search filter on tab_a before switching.
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "session:user:1042".into(),
+                        key_type: RedisKeyType::Hash,
+                        ttl_seconds: Some(300),
+                    }],
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 999,
+                    total_db_keys_known: true,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            tab_a.update(cx, |v, cx| {
+                v.set_pattern("session:*", window, cx);
+                v.scan_keys(true, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| tab_a.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| tab_a.read(cx).total_db_keys()), 999);
+
+        // 1. Filtered DB switch to a small DB where switch_database knows exact db_size
+        //    (db_size_known = true), while the follow-up filtered scan has DBSIZE denied
+        //    (total_db_keys_known = false): BOTH sidebar and filtered browser retain exact count!
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "session:user:1042".into(),
+                        key_type: RedisKeyType::Hash,
+                        ttl_seconds: Some(300),
+                    }],
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 0,
+                    total_db_keys_known: false,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|_, cx| {
+            tab_a.update(cx, |v, cx| v.request_switch_db(2, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).is_connection_switching("conn-prof-cache-redis")
+                || tab_a.read(cx).current_db() != 2
+                || tab_a.read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, br_total, br_known, br_header, br_sub) = read_state(vcx);
+        assert_eq!(wb_info, (2, expected_small_db_total, true));
+        assert_eq!(sb_info, (2, expected_small_db_total, true));
+        assert_eq!(sb_label, format!("db2 · {expected_small_db_total} keys"));
+        assert_eq!(br_total, expected_small_db_total);
+        assert!(br_known);
+        assert_eq!(br_header, format!("키 브라우저 ({expected_small_db_total})"));
+        assert!(br_sub.starts_with(&format!("DB {expected_small_db_total}개 중 1개 로드")));
+
+        // 2. Open a sibling Redis tab and switch to db3 with db_size_known = false, has_more = true.
+        let _tab_b_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_console_tab_for_connection("conn-prof-cache-redis", window, cx)
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().len() < 2
+                || wb.read(cx).redis_views()[1].read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+        let tab_b = vcx.update(|_, cx| wb.read(cx).redis_views()[1].clone());
+
+        harness.inner.set_next_redis_connect_db_size_known(false);
+        let initial_partial_page = RedisScanPage {
+            keys: vec![RedisKeyEntry {
+                key: "db3:page1".into(),
+                key_type: RedisKeyType::String,
+                ttl_seconds: None,
+            }],
+            cursor: 10,
+            has_more: true,
+            total_db_keys: 0,
+            total_db_keys_known: false,
+            elapsed_ms: 1,
+        };
+        {
+            let mut q = harness.redis_scan_queue.lock().unwrap();
+            q.push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(initial_partial_page.clone()),
+            });
+            q.push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(initial_partial_page),
+            });
+        }
+        vcx.update(|window, cx| {
+            tab_a.update(cx, |v, cx| {
+                v.set_pattern("*", window, cx);
+                v.request_switch_db(3, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).is_connection_switching("conn-prof-cache-redis")
+                || tab_a.read(cx).current_db() != 3
+                || tab_b.read(cx).current_db() != 3
+                || tab_a.read(cx).is_loading()
+                || tab_b.read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, br_total, br_known, br_header, _) = read_state(vcx);
+        assert_eq!(wb_info, (3, 0, false));
+        assert_eq!(sb_info, (3, 0, false));
+        assert_eq!(sb_label, "db3 · ? keys");
+        assert_eq!(br_total, 0);
+        assert!(!br_known);
+        assert_eq!(br_header, "키 브라우저 (?)");
+
+        // Start an OLDER slower unfiltered scan on tab_b returning total_db_keys = 50, gated in flight.
+        let gate_older_unfiltered = AsyncGate::new();
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: Some(gate_older_unfiltered.clone()),
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "db3:stale".into(),
+                        key_type: RedisKeyType::String,
+                        ttl_seconds: None,
+                    }],
+                    cursor: 1,
+                    has_more: true,
+                    total_db_keys: 50,
+                    total_db_keys_known: true,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            tab_b.update(cx, |v, cx| {
+                v.set_pattern("*", window, cx);
+                v.scan_keys(true, window, cx);
+            });
+        });
+        gate_older_unfiltered.wait_until_entered(vcx);
+
+        // Trigger load-more (scan_keys(false)) on tab_a returning total_db_keys = 77, known = true.
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "db3:page2".into(),
+                        key_type: RedisKeyType::String,
+                        ttl_seconds: None,
+                    }],
+                    cursor: 20,
+                    has_more: true,
+                    total_db_keys: 77,
+                    total_db_keys_known: true,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            tab_a.update(cx, |v, cx| v.scan_keys(false, window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| tab_a.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, br_total, br_known, br_header, br_sub) = read_state(vcx);
+        assert_eq!(wb_info, (3, 77, true));
+        assert_eq!(sb_info, (3, 77, true));
+        assert_eq!(sb_label, "db3 · 77 keys");
+        assert_eq!(br_total, 77);
+        assert!(br_known);
+        assert_eq!(br_header, "키 브라우저 (77)");
+        assert!(br_sub.starts_with("DB 77개 중 2개 로드"));
+
+        // Release tab_b's OLDER slower unfiltered scan (total_db_keys = 50):
+        // MUST NOT overwrite 77 in WorkbenchApp / Sidebar!
+        gate_older_unfiltered.release();
+        gate_older_unfiltered.wait_until_completed(vcx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| tab_b.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, _, _, _, _) = read_state(vcx);
+        assert_eq!(wb_info, (3, 77, true));
+        assert_eq!(sb_info, (3, 77, true));
+        assert_eq!(sb_label, "db3 · 77 keys");
+
+        // Also verify an older slower filtered scan (total_db_keys = 44) cannot overwrite
+        // a newer load-more scan (total_db_keys = 88).
+        let gate_older_filtered = AsyncGate::new();
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: Some(gate_older_filtered.clone()),
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "db3:filtered".into(),
+                        key_type: RedisKeyType::String,
+                        ttl_seconds: None,
+                    }],
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 44,
+                    total_db_keys_known: true,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            tab_b.update(cx, |v, cx| {
+                v.set_pattern("db3:*", window, cx);
+                v.scan_keys(true, window, cx);
+            });
+        });
+        gate_older_filtered.wait_until_entered(vcx);
+
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "db3:page3".into(),
+                        key_type: RedisKeyType::String,
+                        ttl_seconds: None,
+                    }],
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 88,
+                    total_db_keys_known: true,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            tab_a.update(cx, |v, cx| v.scan_keys(false, window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| tab_a.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, br_total, br_known, br_header, br_sub) = read_state(vcx);
+        assert_eq!(wb_info, (3, 88, true));
+        assert_eq!(sb_info, (3, 88, true));
+        assert_eq!(sb_label, "db3 · 88 keys");
+        assert_eq!(br_total, 88);
+        assert!(br_known);
+        assert_eq!(br_header, "키 브라우저 (88)");
+        assert!(br_sub.starts_with("DB 88개 중 3개 로드"));
+
+        gate_older_filtered.release();
+        gate_older_filtered.wait_until_completed(vcx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| tab_b.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, _, _, _, _) = read_state(vcx);
+        assert_eq!(wb_info, (3, 88, true));
+        assert_eq!(sb_info, (3, 88, true));
+        assert_eq!(sb_label, "db3 · 88 keys");
+    }
 }

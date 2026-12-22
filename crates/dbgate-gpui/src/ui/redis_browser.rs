@@ -90,6 +90,13 @@ pub enum RedisBrowserEvent {
         generation: u64,
         db_size_seq: u64,
     },
+    DbSizeObserved {
+        connection_id: String,
+        db: i64,
+        total_db_keys: u64,
+        generation: u64,
+        db_size_seq: u64,
+    },
     KeyMutated {
         connection_id: String,
         db: i64,
@@ -272,6 +279,7 @@ pub struct RedisBrowserView {
     add_field_input: Entity<InputState>,
     add_value_input: Entity<InputState>,
     editing_hash_field: Option<String>,
+    editing_hash_original_value: Option<String>,
     editing_list_index: Option<usize>,
     editing_list_original_value: Option<String>,
     collection_draft_origin_type: Option<RedisKeyType>,
@@ -393,7 +401,11 @@ impl RedisBrowserView {
             scan_cursor: 0,
             scan_has_more: false,
             scan_count: 200,
-            total_db_keys: initial_total_db_keys,
+            total_db_keys: if initial_total_db_keys_known {
+                initial_total_db_keys
+            } else {
+                0
+            },
             total_db_keys_known: initial_total_db_keys_known,
             scan_elapsed_ms: 0,
             selected_key: initial_key.clone(),
@@ -426,6 +438,7 @@ impl RedisBrowserView {
             add_field_input,
             add_value_input,
             editing_hash_field: None,
+            editing_hash_original_value: None,
             editing_list_index: None,
             editing_list_original_value: None,
             collection_draft_origin_type: None,
@@ -744,6 +757,7 @@ impl RedisBrowserView {
 
     fn detach_active_hash_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(orig_field) = self.editing_hash_field.take() {
+            self.editing_hash_original_value = None;
             let field = self.add_field_input.read(cx).value().to_string();
             let value = self.add_value_input.read(cx).value().to_string();
             self.detached_collection_edits
@@ -817,7 +831,43 @@ impl RedisBrowserView {
         if self.mutations_disabled() {
             return;
         }
+        if self.editing_hash_field.as_deref() == Some(field.as_str()) {
+            self.add_value_input.update(cx, |i, cx| {
+                i.focus(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        if let Some(prev_field) = self.editing_hash_field.clone() {
+            let cur_field = self.add_field_input.read(cx).value().to_string();
+            let cur_val = self.add_value_input.read(cx).value().to_string();
+            if cur_field != prev_field
+                || Some(cur_val.as_str()) != self.editing_hash_original_value.as_deref()
+            {
+                self.detach_active_hash_edit(window, cx);
+            } else {
+                self.editing_hash_field = None;
+                self.editing_hash_original_value = None;
+            }
+        } else if !self.add_field_input.read(cx).value().is_empty()
+            || !self.add_value_input.read(cx).value().is_empty()
+        {
+            self.detach_unsubmitted_collection_inputs(RedisKeyType::Hash, window, cx);
+        }
+        let original_from_detail = self.key_detail.as_ref().and_then(|detail| {
+            if !detail.exists {
+                return None;
+            }
+            match &detail.payload {
+                RedisValuePayload::Hash(entries) => entries
+                    .iter()
+                    .find(|(entry_field, _)| entry_field == &field)
+                    .map(|(_, entry_val)| entry_val.clone()),
+                _ => None,
+            }
+        });
         self.editing_hash_field = Some(field.clone());
+        self.editing_hash_original_value = original_from_detail.or_else(|| Some(value.clone()));
         self.add_field_input
             .update(cx, |i, cx| i.set_value(field, window, cx));
         self.add_value_input.update(cx, |i, cx| {
@@ -836,6 +886,24 @@ impl RedisBrowserView {
     ) {
         if self.mutations_disabled() {
             return;
+        }
+        if self.editing_list_index == Some(index) {
+            self.add_value_input.update(cx, |i, cx| {
+                i.focus(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        if self.editing_list_index.is_some() {
+            let current_val = self.add_value_input.read(cx).value().to_string();
+            if Some(current_val.as_str()) != self.editing_list_original_value.as_deref() {
+                self.detach_active_list_edit(window, cx);
+            } else {
+                self.editing_list_index = None;
+                self.editing_list_original_value = None;
+            }
+        } else if !self.add_value_input.read(cx).value().is_empty() {
+            self.detach_unsubmitted_collection_inputs(RedisKeyType::List, window, cx);
         }
         let original_from_detail = self.key_detail.as_ref().and_then(|detail| {
             if !detail.exists {
@@ -1235,6 +1303,7 @@ impl RedisBrowserView {
             self.error_message = None;
         }
         self.editing_hash_field = None;
+        self.editing_hash_original_value = None;
         self.editing_list_index = None;
         self.editing_list_original_value = None;
         self.collection_draft_origin_type = None;
@@ -1315,10 +1384,13 @@ impl RedisBrowserView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reset_state_for_db(
         &mut self,
         db: i64,
         databases: Vec<i64>,
+        total_db_keys: u64,
+        total_db_keys_known: bool,
         generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1339,6 +1411,7 @@ impl RedisBrowserView {
         self.string_draft_recovery_notice = None;
         self.status_notice = None;
         self.editing_hash_field = None;
+        self.editing_hash_original_value = None;
         self.editing_list_index = None;
         self.editing_list_original_value = None;
         self.collection_draft_origin_type = None;
@@ -1351,8 +1424,12 @@ impl RedisBrowserView {
         self.keys.clear();
         self.scan_cursor = 0;
         self.scan_has_more = false;
-        self.total_db_keys = 0;
-        self.total_db_keys_known = false;
+        self.total_db_keys = if total_db_keys_known {
+            total_db_keys
+        } else {
+            0
+        };
+        self.total_db_keys_known = total_db_keys_known;
         self.ttl_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.string_editor
@@ -1363,15 +1440,26 @@ impl RedisBrowserView {
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_db_state(
         &mut self,
         db: i64,
         databases: Vec<i64>,
+        total_db_keys: u64,
+        total_db_keys_known: bool,
         generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        self.reset_state_for_db(db, databases, generation, window, cx);
+        self.reset_state_for_db(
+            db,
+            databases,
+            total_db_keys,
+            total_db_keys_known,
+            generation,
+            window,
+            cx,
+        );
         self.scan_keys_now(true, window, cx)
     }
 
@@ -1384,7 +1472,7 @@ impl RedisBrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reset_state_for_db(db, databases, generation, window, cx);
+        self.reset_state_for_db(db, databases, 0, false, generation, window, cx);
         self.error_message = error_message;
         cx.notify();
     }
@@ -1420,6 +1508,7 @@ impl RedisBrowserView {
         self.key_detail = None;
         self.pending_local_action = None;
         self.editing_hash_field = None;
+        self.editing_hash_original_value = None;
         self.editing_list_index = None;
         self.editing_list_original_value = None;
         self.collection_draft_origin_type = None;
@@ -1637,6 +1726,7 @@ impl RedisBrowserView {
             .update(cx, |input, cx| input.set_placeholder(val_ph, window, cx));
         if clear_collection_targets {
             self.editing_hash_field = None;
+            self.editing_hash_original_value = None;
             self.editing_list_index = None;
             self.editing_list_original_value = None;
         } else {
@@ -1730,8 +1820,10 @@ impl RedisBrowserView {
         let is_filtered_reset = reset && is_filtered;
         let shared_scan_seq = is_unfiltered_reset
             .then(|| self.shared_keys_issued_seq.fetch_add(1, Ordering::SeqCst) + 1);
-        let db_size_seq = reset
-            .then(|| self.shared_keys_db_size_issued_seq.fetch_add(1, Ordering::SeqCst) + 1);
+        let db_size_seq = self
+            .shared_keys_db_size_issued_seq
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
         self.in_flight_unfiltered_scan_seq = shared_scan_seq;
         if let Some(next_seq) = shared_scan_seq {
             cx.emit(RedisBrowserEvent::UnfilteredScanStarted {
@@ -1814,7 +1906,7 @@ impl RedisBrowserView {
                                 total_db_keys_known: page.total_db_keys_known,
                                 generation: view.session_generation,
                                 shared_scan_seq,
-                                db_size_seq: db_size_seq.unwrap_or(0),
+                                db_size_seq,
                             });
                         } else if is_filtered_reset {
                             cx.emit(RedisBrowserEvent::FilteredScanSucceeded {
@@ -1823,7 +1915,15 @@ impl RedisBrowserView {
                                 total_db_keys: page.total_db_keys,
                                 total_db_keys_known: page.total_db_keys_known,
                                 generation: view.session_generation,
-                                db_size_seq: db_size_seq.unwrap_or(0),
+                                db_size_seq,
+                            });
+                        } else if !reset && page.total_db_keys_known {
+                            cx.emit(RedisBrowserEvent::DbSizeObserved {
+                                connection_id: view.connection_id.clone(),
+                                db: view.current_db,
+                                total_db_keys: page.total_db_keys,
+                                generation: view.session_generation,
+                                db_size_seq,
                             });
                         }
                         if reset
@@ -1928,7 +2028,11 @@ impl RedisBrowserView {
                             view.keys = keys.clone();
                             view.scan_cursor = cursor;
                             view.scan_has_more = has_more;
-                            view.total_db_keys = info.db_size;
+                            view.total_db_keys = if info.db_size_known {
+                                info.db_size
+                            } else {
+                                0
+                            };
                             view.total_db_keys_known = info.db_size_known;
                             view.selected_key = None;
                             view.key_detail = None;
@@ -1936,6 +2040,7 @@ impl RedisBrowserView {
                             view.loaded_ttl_value = None;
                             view.string_draft_recovery_notice = None;
                             view.editing_hash_field = None;
+                            view.editing_hash_original_value = None;
                             view.editing_list_index = None;
                             view.editing_list_original_value = None;
                             view.collection_draft_origin_type = None;
@@ -2113,6 +2218,7 @@ impl RedisBrowserView {
                                 && view.editing_hash_field == submitted.editing_hash_field
                             {
                                 view.editing_hash_field = None;
+                                view.editing_hash_original_value = None;
                             }
                             if submitted.editing_list_index.is_some()
                                 && view.editing_list_index == submitted.editing_list_index
@@ -2316,6 +2422,7 @@ impl RedisBrowserView {
         self.string_draft_recovery_notice = None;
         self.status_notice = None;
         self.editing_hash_field = None;
+        self.editing_hash_original_value = None;
         self.editing_list_index = None;
         self.editing_list_original_value = None;
         self.collection_draft_origin_type = None;

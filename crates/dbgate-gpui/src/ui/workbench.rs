@@ -1237,7 +1237,15 @@ impl WorkbenchApp {
                 && let WorkTabContent::Redis(ref view) = tab.content
             {
                 let started_seq = view.update(cx, |v, cx| {
-                    v.sync_db_state(next_db, normalized_dbs.clone(), settled_gen, window, cx)
+                    v.sync_db_state(
+                        next_db,
+                        normalized_dbs.clone(),
+                        0,
+                        false,
+                        settled_gen,
+                        window,
+                        cx,
+                    )
                 });
                 if let Some(seq) = started_seq {
                     latest_unfiltered_seq =
@@ -2409,6 +2417,8 @@ impl WorkbenchApp {
                                 info, databases, ..
                             } => {
                                 let db = info.db;
+                                let total_db_keys = info.db_size;
+                                let total_db_keys_known = info.db_size_known;
                                 let dbs = normalized_redis_databases(databases, db);
                                 app.bump_redis_shared_keys_seq(&connection_id);
                                 app.redis_shared_keys_needs_sync.remove(&connection_id);
@@ -2421,6 +2431,8 @@ impl WorkbenchApp {
                                             v.sync_db_state(
                                                 db,
                                                 dbs.clone(),
+                                                total_db_keys,
+                                                total_db_keys_known,
                                                 settled_gen,
                                                 window,
                                                 cx,
@@ -2570,12 +2582,15 @@ impl WorkbenchApp {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn propagate_redis_db_change_to_siblings(
         &mut self,
         connection_id: &str,
         source_entity: Option<EntityId>,
         db: i64,
         databases: Vec<i64>,
+        total_db_keys: u64,
+        total_db_keys_known: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2587,7 +2602,15 @@ impl WorkbenchApp {
                 && source_entity.is_none_or(|src| view.entity_id() != src)
             {
                 view.update(cx, |v, cx| {
-                    v.sync_db_state(db, normalized_dbs.clone(), settled_gen, window, cx);
+                    v.sync_db_state(
+                        db,
+                        normalized_dbs.clone(),
+                        total_db_keys,
+                        total_db_keys_known,
+                        settled_gen,
+                        window,
+                        cx,
+                    );
                 });
             }
         }
@@ -3272,6 +3295,8 @@ impl WorkbenchApp {
                             Some(source_id),
                             info.db,
                             databases.clone(),
+                            info.db_size,
+                            info.db_size_known,
                             window,
                             cx,
                         );
@@ -3465,6 +3490,38 @@ impl WorkbenchApp {
                                     generation,
                                     cx,
                                 );
+                            }
+                        }
+                    }
+                }
+                RedisBrowserEvent::DbSizeObserved {
+                    connection_id,
+                    db,
+                    total_db_keys,
+                    generation,
+                    db_size_seq,
+                } => {
+                    if this.current_session_generation(&connection_id) == generation {
+                        let applied_db_size_seq = this
+                            .redis_shared_db_size_applied_seq
+                            .get(&connection_id)
+                            .copied()
+                            .unwrap_or(0);
+                        if db_size_seq > applied_db_size_seq
+                            && let Some(ConnectSession::Redis { info, .. }) = this
+                                .sessions
+                                .iter_mut()
+                                .find(|s| s.connection_id() == connection_id)
+                            && info.db == db
+                        {
+                            let changed = info.db_size != total_db_keys || !info.db_size_known;
+                            info.db_size = total_db_keys;
+                            info.db_size_known = true;
+                            this.redis_shared_db_size_applied_seq
+                                .insert(connection_id.clone(), db_size_seq);
+                            if changed {
+                                this.sync_sidebar_sessions(cx);
+                                cx.notify();
                             }
                         }
                     }
