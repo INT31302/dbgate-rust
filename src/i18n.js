@@ -577,6 +577,9 @@ export const MESSAGES = {
       '변경은 서버에 적용되었으나 최신 키 정보를 다시 불러오지 못했습니다: {message} 새로고침해 주세요.',
     'redis.mutateReloadMissing':
       '변경은 서버에 적용되었으나 최신 키 정보를 불러오지 못했습니다. 새로고침해 주세요.',
+    'redis.preservedStringDraftNotice':
+      '저장하지 않은 문자열 초안이 보존되어 있습니다. 아래에서 값을 복사한 뒤 상단의 되돌리기를 눌러 새로고침하세요.',
+    'redis.preservedStringDraftAria': '보존된 문자열 초안 (읽기 전용)',
     'redis.statsNotFound': '키를 찾을 수 없음 · {ms} ms',
     'redis.statsItemsOf': '{shown} / {total}개 항목 · {ms} ms',
     'redis.statsItemsPlus': '{shown}+개 항목 · {ms} ms',
@@ -1205,6 +1208,9 @@ export const MESSAGES = {
       'Changes were saved on Redis, but reloading the key preview failed: {message} Please refresh.',
     'redis.mutateReloadMissing':
       'Changes were saved on Redis, but no updated key preview was returned. Please refresh.',
+    'redis.preservedStringDraftNotice':
+      'Your unsaved string draft is preserved below. Copy it if needed, then click Discard above to refresh.',
+    'redis.preservedStringDraftAria': 'Preserved string draft (read-only)',
     'redis.statsNotFound': 'Key not found · {ms} ms',
     'redis.statsItemsOf': '{shown} of {total} items · {ms} ms',
     'redis.statsItemsPlus': '{shown}+ items · {ms} ms',

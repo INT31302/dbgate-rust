@@ -458,6 +458,7 @@
   $: isStringReadOnly = keyTypeLower === 'string' && Boolean(keyPreview?.truncated || keyPreview?.isBinary);
   $: isStringDirty =
     keyTypeLower === 'string' && !isStringReadOnly && values.stringDraft !== (keyPreview?.stringValue ?? '');
+  $: hasPreservedStringDraft = !keyPreview && Boolean(tab.redisDraft && 'stringDraft' in tab.redisDraft);
   $: isStaleDbTab =
     isKeyTab &&
     tab.db !== undefined &&
@@ -1142,7 +1143,7 @@
         {#if error}
           <div
             class="error-box result-error"
-            class:inline-banner-error={Boolean(keyPreview)}
+            class:inline-banner-error={Boolean(keyPreview || hasPreservedStringDraft)}
             role="alert"
             data-testid="RedisWorkbench_error"
             data-error-kind={error.kind}
@@ -1922,6 +1923,20 @@
               </div>
             {/if}
           {/if}
+        {:else if hasPreservedStringDraft}
+          <div class="info-banner" role="status" data-testid="RedisWorkbench_preservedDraftNotice">
+            <span>{t(lang, 'redis.preservedStringDraftNotice')}</span>
+          </div>
+          <div class="string-editor-pane" data-testid="RedisWorkbench_preservedDraftPane">
+            <textarea
+              class="string-textarea"
+              data-testid="RedisWorkbench_preservedStringDraft"
+              aria-label={t(lang, 'redis.preservedStringDraftAria')}
+              readonly
+              spellcheck="false"
+              value={tab.redisDraft.stringDraft}
+            ></textarea>
+          </div>
         {:else if !activeBusy && !error}
           <p class="notice" data-testid="RedisWorkbench_previewIdle">{t(lang, 'redis.previewIdleNotice')}</p>
         {/if}
