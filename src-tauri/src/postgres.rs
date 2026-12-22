@@ -23,12 +23,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::time::{timeout, timeout_at, Instant};
+use tokio_postgres::types::Type;
 use tokio_postgres::{
     config::SslMode, error::Severity, tls::MakeTlsConnect, tls::TlsConnect, Client, Config, Error,
     NoTls, SimpleQueryMessage,
 };
 use url::Url;
 
+#[path = "pg_preview.rs"]
+mod preview;
 #[path = "pg_table.rs"]
 mod table;
 pub use table::{
@@ -1484,6 +1487,23 @@ impl Database {
         Ok(rows_to_relations(&rows))
     }
 
+    /// Volatile functions can have side effects, which must not be cut off by the preview limit.
+    /// Any function with a matching name counts, overloads and schemas are not resolved.
+    async fn calls_volatile_function(&self, names: &[String]) -> bool {
+        if names.is_empty() {
+            return false;
+        }
+        self.client
+            .query_typed_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc
+                 WHERE proname = ANY ($1) AND provolatile = 'v')",
+                &[(&names, Type::NAME_ARRAY)],
+            )
+            .await
+            // On failure the original SQL runs and reports the error itself.
+            .map_or(true, |row| row.get(0))
+    }
+
     pub async fn execute(&self, sql: &str) -> Result<QueryResult, CommandError> {
         if self.is_closed() {
             return Err(CommandError::connection_closed(
@@ -1499,9 +1519,22 @@ impl Database {
         }
 
         self.bounded(async {
+            // One row over the preview limit is enough to know that the result is truncated.
+            let limited = match preview::limit_query(sql, MAX_PREVIEW_ROWS + 1) {
+                Some(query)
+                    if preview::supports_limit(&self.info.server_version)
+                        && !self.calls_volatile_function(&query.called_names).await =>
+                {
+                    Some(query.sql)
+                }
+                _ => None,
+            };
             // Simple query text protocol preserves arbitrary Postgres types, decimal precision,
             // multi-statement scripts, and duplicate column names.
-            let stream = self.client.simple_query_raw(sql).await?;
+            let stream = self
+                .client
+                .simple_query_raw(limited.as_deref().unwrap_or(sql))
+                .await?;
             tokio::pin!(stream);
             let mut result = QueryResult::default();
             let mut remaining = MAX_PREVIEW_BYTES;
@@ -1568,6 +1601,10 @@ impl Database {
                 }
             }
             result.statement_count = statement_count;
+            if limited.is_some() {
+                // The extra row only signals truncation, the total row count is unknown.
+                result.count = result.count.min(MAX_PREVIEW_ROWS as u64);
+            }
             Ok(result)
         })
         .await
@@ -2762,6 +2799,105 @@ mod tests {
 
     #[test]
     #[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+    fn live_query_preview_stops_at_row_limit() {
+        tauri::async_runtime::block_on(async {
+            let db = open(&PostgresConnectInput::Uri {
+                uri: std::env::var("DBGATE_TEST_URL")
+                    .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:5432/postgres"),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            })
+            .await
+            .unwrap();
+            let cell = |res: &QueryResult| res.rows[0][0].clone().unwrap();
+
+            db.execute(
+                "DROP SCHEMA IF EXISTS dbgate_preview_test CASCADE;
+                 CREATE SCHEMA dbgate_preview_test;
+                 SET search_path = dbgate_preview_test;
+                 CREATE TABLE log (id int);
+                 CREATE TABLE small AS SELECT g AS id FROM generate_series(1, 600) g;
+                 CREATE FUNCTION touch(v int) RETURNS int LANGUAGE sql VOLATILE
+                   AS 'INSERT INTO log VALUES (v) RETURNING id';
+                 CREATE FUNCTION plus_one(v int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT v + 1';",
+            )
+            .await
+            .unwrap();
+
+            // Would run for hours if the server had to produce all rows.
+            let endless = "SELECT a.id, b.id, 'x' AS id, plus_one(a.id)
+                 FROM small a, small b, small c, small d; -- note";
+            let started = std::time::Instant::now();
+            let res = db.execute(endless).await.unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_eq!(res.columns, ["id", "id", "id", "plus_one"]);
+            assert_eq!(res.rows.len(), MAX_PREVIEW_ROWS);
+            assert_eq!(res.truncation_reason, Some(TruncationReason::Rows));
+            // The total is not known, so it must not be reported as 501.
+            assert_eq!(res.count, MAX_PREVIEW_ROWS as u64);
+            assert_eq!(res.statement_count, 1);
+
+            // Results which fit keep the exact count, order is preserved.
+            let exact = db
+                .execute("SELECT id FROM small WHERE id <= 500 ORDER BY id DESC")
+                .await
+                .unwrap();
+            assert_eq!((exact.rows.len(), exact.count, exact.truncated), (500, 500, false));
+            assert_eq!(cell(&exact), "500");
+            assert_eq!(exact.rows[499][0].as_deref(), Some("1"));
+
+            // Side effects are never cut off.
+            let touched = db.execute("SELECT touch(id) FROM small").await.unwrap();
+            assert_eq!((touched.rows.len(), touched.count, touched.truncated), (500, 600, true));
+            assert_eq!(cell(&db.execute("SELECT count(*) FROM log").await.unwrap()), "600");
+            let written = db
+                .execute("WITH d AS (DELETE FROM log RETURNING id) SELECT * FROM d")
+                .await
+                .unwrap();
+            assert_eq!(written.count, 600);
+            assert_eq!(cell(&db.execute("SELECT count(*) FROM log").await.unwrap()), "0");
+
+            // The user's transaction survives and errors keep their codes.
+            db.execute("BEGIN").await.unwrap();
+            db.execute("INSERT INTO log VALUES (1)").await.unwrap();
+            assert_eq!(db.execute(endless).await.unwrap().rows.len(), MAX_PREVIEW_ROWS);
+            assert_eq!(cell(&db.execute("SELECT count(*) FROM log").await.unwrap()), "1");
+            db.execute("ROLLBACK").await.unwrap();
+            assert_eq!(cell(&db.execute("SELECT count(*) FROM log").await.unwrap()), "0");
+
+            for (sql, code) in [
+                ("SELECT * FROM missing_table", "42P01"),
+                ("SELECT missing_function(1)", "42883"),
+                ("SELECT 1/0", "22012"),
+                ("SELECT 1 FROM", "42601"),
+            ] {
+                assert_eq!(db.execute(sql).await.unwrap_err().code.as_deref(), Some(code), "{sql}");
+            }
+            db.execute("BEGIN").await.unwrap();
+            db.execute("SELECT 1/0").await.unwrap_err();
+            let aborted = db.execute("SELECT plus_one(1)").await.unwrap_err();
+            assert_eq!(aborted.code.as_deref(), Some("25P02"));
+            db.execute("ROLLBACK").await.unwrap();
+
+            // Forms with special parsing rules.
+            for (sql, rows) in [
+                ("VALUES (1), (2)", 2),
+                ("TABLE small", 500),
+                ("SELECT FROM small WHERE id < 4", 3),
+                ("(SELECT 1) UNION ALL (SELECT 1) ORDER BY 1", 2),
+                ("SELECT * FROM small LIMIT 3 OFFSET 2", 3),
+                ("SELECT * FROM small LIMIT 3 FOR UPDATE", 3),
+                ("SELECT 1; SELECT id FROM small LIMIT 2", 2),
+            ] {
+                assert_eq!(db.execute(sql).await.unwrap().rows.len(), rows, "{sql}");
+            }
+
+            db.execute("DROP SCHEMA dbgate_preview_test CASCADE").await.unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
     fn live_postgres() {
         tauri::async_runtime::block_on(async {
             let base_url = std::env::var("DBGATE_TEST_URL")
@@ -3202,7 +3338,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(truncated_rows.rows.len(), 500);
-            assert_eq!(truncated_rows.count, 501);
+            assert_eq!(truncated_rows.count, 500);
             assert!(truncated_rows.truncated);
             assert_eq!(truncated_rows.truncation_reason, Some(TruncationReason::Rows));
 

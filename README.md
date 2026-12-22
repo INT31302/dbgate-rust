@@ -1,80 +1,129 @@
-# DbGate.rs (PostgreSQL & Redis)
+# DbGate.rs
 
-DbGate.rs는 [DbGate](https://github.com/dbgate/dbgate)를 Rust, Tauri 2, Svelte 4로 포팅한 비공식 macOS 클라이언트입니다. PostgreSQL과 Redis를 하나의 앱에서 관리할 수 있습니다.
+macOS용 경량 네이티브 **PostgreSQL & Redis** 데스크톱 클라이언트입니다.  
+Electron이나 Node.js 백엔드 없이 **Rust + Tauri 2** 단일 네이티브 바이너리로 동작해 실행이 빠르고 메모리 사용량이 적습니다.
 
-> DbGate.rs is an unofficial, independent Rust and Tauri port of DbGate. It is not affiliated with or endorsed by the original DbGate project.
+> Lightweight native macOS desktop client for PostgreSQL and Redis built with Rust and Tauri 2 — no Electron or Node.js runtime required.
 
-## 주요 기능 (Features)
+---
+
+## 다운로드 및 설치 (macOS)
+
+1. [GitHub Releases](https://github.com/INT31302/dbgate-rust/releases/latest)에서 최신 설치 파일(`.dmg`)을 내려받습니다.
+   - Apple Silicon Mac (M1 / M2 / M3 / M4): `Dbgate-rs_<버전>_aarch64.dmg`
+2. `.dmg` 파일을 열고 **Dbgate-rs** 앱을 **응용 프로그램(Applications)** 폴더로 드래그해 설치합니다.
+3. 앱을 실행합니다.
+
+### 처음 실행 시 macOS 보안 경고가 표시되는 경우
+
+현재 배포 패키지는 Apple 공증(Notarization) 없이 임시 서명되어 있어, 브라우저로 내려받은 직후 실행하면 **"손상되었기 때문에 열 수 없습니다"** 또는 **"확인되지 않은 개발자"** 경고가 표시될 수 있습니다.
+
+터미널에서 아래 명령어를 한 번 실행해 다운로드 격리 속성(`com.apple.quarantine`)을 해제한 뒤 실행해 주세요.
+
+```bash
+xattr -cr /Applications/Dbgate-rs.app
+```
+
+> 자동 업데이트(OTA)가 정상적으로 동작하려면 DMG 내부에서 바로 실행하지 말고 반드시 `/Applications` 폴더로 복사한 뒤 실행해 주세요.
+
+---
+
+## 자동 업데이트 (OTA)
+
+DbGate.rs는 **GitHub Releases 기반 자동 업데이트(OTA)** 를 지원합니다.
+
+- **자동 확인**: 앱 실행 시 백그라운드에서 새 버전을 자동으로 확인하며, 업데이트가 있으면 상단 바에 `↑ 업데이트 vX.Y.Z` 배지가 표시됩니다.
+- **수동 확인**: 상단 바의 버전 배지(`v0.1.0`)를 클릭하거나 macOS 메뉴 막대에서 **Dbgate-rs → Check for Updates…** 를 선택해 언제든 확인할 수 있습니다.
+- **안전한 설치**: 모든 업데이트 패키지는 다운로드 후 **Ed25519 전자 서명**을 검증한 뒤 적용되며, 저장하지 않은 테이블/키 편집 내용이 있으면 재시작 전에 저장 여부를 먼저 확인합니다.
+
+---
+
+## 주요 기능
 
 - **PostgreSQL & Redis 멀티 연결 워크벤치**
-  - PostgreSQL(`tokio-postgres`, OpenSSL TLS/mTLS) 및 Redis(`redis-rs`, `rustls`) 다중 동시 세션 관리
-  - 내장 **SSH 터널**(`russh`, 비밀번호 및 평문/암호화 개인 키 인증, `known_hosts` 검증) 지원
-  - **TLS / mTLS 커스텀 인증서**: 커스텀 CA 인증서, 클라이언트 인증서·암호화 개인 키 선택(`NSOpenPanel`), `verify-full` / `verify-ca` / `require` / `prefer` / `disable` 모드 지원 및 연결 테스트
-- **저장된 연결 & macOS Keychain**
-  - 연결 프로필을 `connections.json`(`0600`, 디스크 무비밀)으로 저장하고, 비밀번호·인증서 암호·SSH 암호는 **macOS Keychain**에 안전하게 보관
-  - 폴더 생성/이름 변경/접기/안전 삭제, 커스텀 정렬 순서, 운영(`⚠ 운영`) 배지 및 연결 색상 태그, 삭제 확인 모달
-- **DDL 뷰어 & 인라인 데이터 편집기**
-  - PostgreSQL 테이블 **DDL 뷰어**(Ace 구문 강조) 및 **인라인 데이터 편집기**(트랜잭션 원자적 `INSERT`/`UPDATE`/`DELETE`, PK/FK 메타데이터, PK 없는 테이블 `ctid` 가드, JSON/타입별 편집기)
+  - 여러 PostgreSQL·Redis 서버에 동시에 연결하고 하나의 통합 탐색기 트리에서 관리
+  - 내장 **SSH 터널**(비밀번호, 평문/암호화 개인 키, `known_hosts` 검증) 지원
+  - **TLS / mTLS 커스텀 인증서**: 커스텀 CA 인증서, 클라이언트 인증서·암호화 개인 키 지정 및 `verify-full` / `verify-ca` / `require` / `prefer` / `disable` 모드, 연결 테스트 제공
+- **안전한 연결 프로필 & 작업 공간 관리**
+  - 연결 폴더 생성·이름 변경·접기·드래그/순서 정렬, 운영 환경(`⚠ 운영`) 경고 배지 및 연결별 색상 태그
+  - 연결 정보는 로컬 설정 파일에 비밀번호 없이 저장되며, 비밀번호·SSH 암호·인증서 키 암호는 **macOS Keychain**에 안전하게 보관
+- **데이터 탐색·인라인 편집 & DDL 뷰어**
+  - PostgreSQL 테이블 **DDL 뷰어**(구문 강조) 및 **인라인 데이터 편집기**(트랜잭션 원자적 `INSERT`/`UPDATE`/`DELETE`, PK/FK 관계 탐색, PK 없는 테이블 `ctid` 안전 가드, JSON/날짜/텍스트 전용 편집기)
+  - 단일 읽기 쿼리 대용량 결과 조기 중단 보호(500행 / 약 4 MiB 표시 제한), 다중 열 정렬(Multi-Sort), 필터, 행 수 제한 제어
   - Redis 5종 자료구조(`string`, `hash`, `list`, `set`, `zset`) 조회·편집, TTL 설정/`PERSIST`, 콘솔 명령 실행
-- **결과 내보내기·복사 & 다중 정렬**
-  - CSV, TSV, JSON, SQL `INSERT`, Markdown 형식 클립보드 복사 및 파일 내보내기, 선택 셀/행 복사
-  - 테이블 데이터 **다중 열 정렬(Multi-Sort)**, 필터, 조회 행 수 제한(`limit`) 제어
-- **글꼴 크기 제어 & 키보드 단축키**
-  - 데이터 뷰어·SQL 편집기 글꼴 크기 확대/축소/초기화 제어, 한국어 / English 전환
-  - 주요 단축키: `⌘/Ctrl+Enter`(SQL/Redis 실행), `⌘P`(빠른 객체 찾기), `⌘↓`(PK/FK 관련 테이블 탐색·팝오버), `Ctrl+Tab`(MRU 탭 전환), `⌘⌫`(행 삭제), `⌘Q` 두 번/길게 눌러 안전 종료
+- **결과 복사·내보내기 & 편의 기능**
+  - CSV, TSV, JSON, SQL `INSERT`, Markdown 형식으로 클립보드 복사 및 파일 저장, 선택 셀/행 복사
+  - 데이터 뷰어·SQL 편집기 글꼴 크기 조절 및 한국어 / English 실시간 언어 전환
 
-## 요구 사항 (Prerequisites)
+---
+
+## 키보드 단축키
+
+| 단축키 | 동작 |
+| --- | --- |
+| `⌘ Enter` | SQL 쿼리 또는 Redis 명령 실행 (선택 영역 우선) |
+| `⌘ P` | 테이블·뷰·Redis 키 빠른 찾기 |
+| `⌘ ↓` | 선택한 PK/FK 셀의 관련 테이블로 이동 |
+| `Ctrl + Tab` | 최근 사용한 작업 탭 전환 (MRU) |
+| `⌘ W` | 현재 작업 탭 닫기 |
+| `⌘ R` | 현재 테이블 데이터 / DDL / Redis 키 새로고침 |
+| `⌘ +` / `⌘ -` / `⌘ 0` | 글꼴 크기 크게 / 작게 / 기본값 복원 |
+| `⌘ ⌫` | 테이블 데이터 뷰어에서 선택 행 삭제 표시 |
+| `⌘ Q` | 두 번 누르거나 1초간 길게 눌러 안전 종료 |
+
+---
+
+## 데이터 저장 위치 및 보안
+
+- **연결 프로필**: `~/Library/Application Support/org.dbgate.postgres/connections.json` (`0600` 권한, 비밀번호 미저장)
+- **자격 증명(비밀번호·SSH 암호·인증서 키 암호)**: **macOS Keychain** (`org.dbgate.tauri`)
+- 앱 내 연결 삭제 시 키체인에 저장된 관련 자격 증명도 함께 제거할 수 있습니다.
+
+---
+
+## 소스에서 직접 빌드하기 (개발자용)
+
+<details>
+<summary>개발 환경 요구 사항 및 빌드 명령어 펼치기</summary>
+
+### 요구 사항
 
 - **OS**: macOS (Apple Silicon / Intel)
 - **Node.js**: `>= 24` (`npm` 포함)
 - **Rust / Cargo**: 최신 안정판 (`rustc`, `cargo`) 및 Xcode Command Line Tools
+- **OpenSSL** (DMG / 릴리스 빌드 시 정적 링크용): `brew install openssl`
 
-## 빠른 시작 (Quick Start)
+### 실행 및 빌드
 
 ```bash
 git clone https://github.com/INT31302/dbgate-rust.git
 cd dbgate-rust
-npm ci
+npm install
 ```
-
-### 명령어 (Commands)
 
 | 명령어 | 설명 |
 | --- | --- |
-| `npm run start` | 프런트엔드(`dist/`) 빌드 후 Tauri 앱 실행 (`npm run start:tauri` 동일) |
-| `npm run build:web` | `rolldown` + Svelte 4로 프런트엔드 번들(`dist/`)만 빌드 |
-| `npm run build` | 프런트엔드 빌드 + Rust 릴리스 바이너리 빌드 (`--release`) |
-| `npm run build:dmg` | 현재 Mac의 아키텍처에 맞는 DMG 설치 이미지 생성 |
-| `npm run test:rust` | Rust 단위 테스트 실행 (`cargo test --manifest-path src-tauri/Cargo.toml`) |
+| `npm run start` | 프런트엔드(`dist/`) 빌드 후 Tauri 데스크톱 앱 실행 |
+| `npm run build:web` | `rolldown` + Svelte 4로 프런트엔드 번들(`dist/`) 빌드 |
+| `npm run build` | 프런트엔드 + Rust 릴리스 바이너리 빌드 (`--release`) |
+| `npm run build:dmg` | 로컬 테스트용 미서명(OTA 제외) macOS DMG 생성 |
+| `npm run build:release` | OTA 서명된 `.dmg`, `.app.tar.gz`, `.sig`, `latest.json` 릴리스 패키지 생성 |
+| `npm run test:rust` | Rust 단위 테스트 실행 |
 
-### macOS 설치 이미지 만들기
+### OTA 릴리스 패키지 빌드
 
-DMG를 빌드할 때는 OpenSSL을 앱에 정적으로 링크합니다. 빌드할 Mac에 OpenSSL이 없다면 `brew install openssl`로 설치합니다.
+OTA 업데이트 패키지를 서명하려면 `TAURI_SIGNING_PRIVATE_KEY` 환경 변수(또는 `~/.tauri/dbgate-rs.key`)가 필요합니다.
 
-`npm run build:dmg`를 실행하면 `src-tauri/target/release/bundle/dmg/`에 DMG 파일이 생성됩니다. 이 명령은 로컬 테스트용으로 앱에 임시 서명하며 Apple 공증은 진행하지 않습니다.
-
-## 테스트
-
-[테스트 안내](docs/tauri-postgresql-mvp-verification.md)에서 기본 테스트와 선택적 통합 테스트의 실행 방법을 확인할 수 있습니다. 통합 테스트는 데이터를 변경하므로 폐기할 수 있는 전용 서버에서만 실행하세요.
-
-## 프로젝트 구조 (Project Layout)
-
-```text
-dbgate-rust/
-├── assets/          # 앱 로고 및 PostgreSQL / Redis SVG 아이콘
-├── docs/            # 앱 검증 시나리오 및 통합 테스트 안내
-├── src/             # Svelte 4 프런트엔드 소스 (Ace Editor 지연 로딩 포함)
-├── src-tauri/       # Rust + Tauri 2 백엔드 (PG, Redis, SSH, TLS/mTLS, Keychain)
-├── build-web.mjs    # rolldown 기반 프런트엔드 번들러 스크립트
-└── package.json     # 최소 프런트엔드 의존성 및 실행 스크립트
+```bash
+TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --notes "릴리스 변경 사항"
 ```
 
-## 원작과 라이선스
+생성된 파일은 `src-tauri/target/release/bundle/release-assets/`에 모이며, 이를 GitHub Release에 업로드하면 기존 사용자 앱에서 OTA 업데이트가 감지됩니다.
 
-원작은 Jan Prochazka와 기여자들이 개발한 [DbGate](https://github.com/dbgate/dbgate)입니다. 이 포트는 원작과 동일한 [GNU General Public License v3.0](LICENSE)으로 배포합니다. 원작의 초기 코드에 적용되는 저작권 및 MIT 라이선스 고지는 [LICENSE-OLD](LICENSE-OLD)에 보존했습니다.
+</details>
 
-**변경 고지 (2026년 12월 22일)**
+---
 
-원작에서 PostgreSQL 및 Redis 기능을 중심으로 독립형 macOS 앱을 구성했습니다. Rust 백엔드와 Tauri 명령을 사용하도록 연결 관리, SQL 실행 및 Svelte 화면을 변경했습니다.
+## 라이선스 (License)
 
-데이터베이스 아이콘은 원작의 [PostgreSQL 드라이버](https://github.com/dbgate/dbgate/blob/8e140d9d2e0a70fa65520365b17cd0957f96d618/plugins/dbgate-plugin-postgres/src/frontend/drivers.js)와 [Redis 드라이버](https://github.com/dbgate/dbgate/blob/8e140d9d2e0a70fa65520365b17cd0957f96d618/plugins/dbgate-plugin-redis/src/frontend/driver.js)에 포함된 SVG를 사용합니다.
+이 프로젝트는 업스트림 [DbGate](https://github.com/dbgate/dbgate)의 [GNU General Public License v3.0](LICENSE)을 따릅니다.

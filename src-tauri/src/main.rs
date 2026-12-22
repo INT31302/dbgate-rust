@@ -8,6 +8,7 @@ mod profiles;
 mod redis_db;
 mod ssh;
 mod ssl;
+mod updater;
 
 use error::CommandError;
 use postgres::{
@@ -826,12 +827,14 @@ async fn save_text_file(
 
 fn main() {
     redis_db::ensure_rustls_crypto_provider();
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(target_os = "macos")]
     let builder = mac_shortcuts::configure(builder);
     let app = builder
         .manage(SessionRegistry::default())
         .manage(ProfileStore::new_system())
+        .manage(updater::PendingUpdateState::default())
         .invoke_handler(tauri::generate_handler![
             connect,
             test_connection,
@@ -857,6 +860,10 @@ fn main() {
             pg_load_table_data,
             pg_apply_table_changes,
             redis_mutate_key,
+            updater::get_app_version,
+            updater::check_for_update,
+            updater::install_update,
+            updater::restart_app,
             #[cfg(target_os = "macos")]
             mac_shortcuts::set_escape_target,
             #[cfg(target_os = "macos")]

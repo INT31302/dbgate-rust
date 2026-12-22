@@ -140,7 +140,11 @@ export function normalizeError(err, command, engine = 'postgres', lang = get(loc
     command === 'delete_saved_connection' ||
     command === 'save_connection_folder' ||
     command === 'delete_connection_folder' ||
-    command === 'reorder_connections';
+    command === 'reorder_connections' ||
+    command === 'get_app_version' ||
+    command === 'check_for_update' ||
+    command === 'install_update' ||
+    command === 'restart_app';
 
   let kind = isConnectCmd
     ? 'connection'

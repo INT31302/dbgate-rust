@@ -174,6 +174,13 @@ fn install_monitor(window: WebviewWindow) -> tauri::Result<()> {
 
 fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     // Neither File nor Window should bind the default performClose: to Cmd+W.
+    let check_updates = MenuItem::with_id(
+        app,
+        "check-updates",
+        "Check for Updates…",
+        true,
+        None::<&str>,
+    )?;
     let close = MenuItem::with_id(app, "close-tab", "Close Tab", true, Some("Cmd+W"))?;
     let refresh = MenuItem::with_id(app, "refresh", "Refresh Data", true, Some("Cmd+R"))?;
     Menu::with_items(
@@ -181,6 +188,7 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         &[
             &SubmenuBuilder::new(app, &app.package_info().name)
                 .about(None)
+                .item(&check_updates)
                 .separator()
                 .services()
                 .separator()
@@ -222,6 +230,7 @@ pub fn configure(builder: Builder<Wry>) -> Builder<Wry> {
         })
         .on_menu_event(|app, event| {
             let script = match event.id().as_ref() {
+                "check-updates" => "window.dispatchEvent(new Event('dbgate:check-updates'))",
                 "close-tab" => "window.dispatchEvent(new Event('dbgate:close-tab'))",
                 "refresh" => "window.dispatchEvent(new Event('dbgate:refresh'))",
                 _ => return,

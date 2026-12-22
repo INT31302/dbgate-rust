@@ -6,6 +6,7 @@
   import ConnectForm from './ConnectForm.svelte';
   import ObjectFinder from './ObjectFinder.svelte';
   import ConnectionTree from './ConnectionTree.svelte';
+  import UpdateModal from './UpdateModal.svelte';
   import { locale, t, toggleLocale } from './i18n.js';
   import {
     buildTreeGroups,
@@ -195,7 +196,7 @@
     node.addEventListener('keydown', keepFocus);
     node
       .querySelector(
-        '[data-testid="ObjectFinder_search"], [data-testid="ConnectForm_profileName"], [data-testid="WorkbenchShell_cancelChanges"], [data-testid="WorkbenchShell_confirmDeleteCancel"]'
+        '[data-testid="ObjectFinder_search"], [data-testid="ConnectForm_profileName"], [data-testid="WorkbenchShell_cancelChanges"], [data-testid="WorkbenchShell_confirmDeleteCancel"], [data-testid="UpdateModal_install"], [data-testid="UpdateModal_close"]'
       )
       ?.focus();
     return {
@@ -313,6 +314,103 @@
   let pendingDeleteProfile = null;
   let inlineWorkspaceEl = null;
   let workTabCounter = 0;
+
+  let appVersion = '';
+  let updateModalOpen = false;
+  let updateStatus = 'idle';
+  let updateInfo = null;
+  let updateProgress = { downloaded: 0, total: null };
+  let updateError = null;
+  let startupUpdateTimer = null;
+
+  $: updateLocked =
+    updateStatus === 'downloading' || updateStatus === 'installing' || updateStatus === 'restarting';
+  $: updateAvailableVersion = updateInfo?.available ? updateInfo.version : null;
+
+  async function loadAppVersion() {
+    if (!window.__TAURI__) return;
+    try {
+      const info = await invokeTauri('get_app_version');
+      if (info?.version) appVersion = info.version;
+    } catch {
+      // Ignore outside desktop runtime.
+    }
+  }
+
+  async function checkForUpdates({ silent = false } = {}) {
+    if (!window.__TAURI__ || updateLocked || updateStatus === 'checking') return;
+    if (!silent) {
+      updateStatus = 'checking';
+      updateError = null;
+    }
+    try {
+      const result = await invokeTauri('check_for_update');
+      if (result?.currentVersion) appVersion = result.currentVersion;
+      updateInfo = result;
+      updateError = null;
+      if (result?.available) {
+        updateStatus = 'available';
+      } else if (!silent || updateModalOpen) {
+        updateStatus = 'up-to-date';
+      } else {
+        updateStatus = 'idle';
+      }
+    } catch (e) {
+      if (silent) return;
+      updateError = normalizeError(e, 'check_for_update', 'postgres', get(locale));
+      updateStatus = 'error';
+    }
+  }
+
+  function openUpdateModalAndCheck() {
+    if (!window.__TAURI__) return;
+    closeSwitcher();
+    finderOpen = false;
+    updateModalOpen = true;
+    if (updateLocked || updateStatus === 'checking') return;
+    if (updateInfo?.available) {
+      updateStatus = 'available';
+      return;
+    }
+    checkForUpdates({ silent: false });
+  }
+
+  function closeUpdateModal() {
+    if (updateLocked) return;
+    updateModalOpen = false;
+  }
+
+  function handleUpdateProgress(event) {
+    const detail = event?.detail;
+    if (!detail) return;
+    if (detail.stage === 'installing') {
+      updateStatus = 'installing';
+    } else if (detail.stage === 'downloading') {
+      updateStatus = 'downloading';
+    }
+    updateProgress = {
+      downloaded: Number(detail.downloaded || 0),
+      total: typeof detail.total === 'number' && detail.total > 0 ? detail.total : null,
+    };
+  }
+
+  async function installUpdate() {
+    if (updateLocked || !updateInfo?.available) return;
+    const accepted = await protectEdits(workTabs);
+    if (!accepted) return;
+    updateStatus = 'downloading';
+    updateProgress = { downloaded: 0, total: null };
+    updateError = null;
+    try {
+      await invokeTauri('install_update');
+      updateStatus = 'restarting';
+      flushRememberWorkspace();
+      await invokeTauri('restart_app');
+    } catch (e) {
+      updateError = normalizeError(e, 'install_update', 'postgres', get(locale));
+      updateStatus = 'error';
+    }
+  }
 
   function profileHasKeychainSecrets(profile) {
     return Boolean(
@@ -439,9 +537,14 @@
 
   async function confirmQuit() {
     clearQuitHint();
+    if (updateLocked) {
+      await invokeTauri('finish_quit', { accepted: false });
+      return;
+    }
     closeSwitcher();
     finderOpen = false;
     pendingDeleteProfile = null;
+    updateModalOpen = false;
     let accepted = false;
     try {
       accepted = await protectEdits(workTabs);
@@ -454,6 +557,7 @@
     if (
       guarding ||
       pendingDeleteProfile ||
+      updateModalOpen ||
       showConnectModal ||
       finderOpen ||
       switcherOpen ||
@@ -479,12 +583,15 @@
   function dismissOverlay() {
     if (guard) choose('cancel');
     else if (pendingDeleteProfile) cancelDeleteSavedProfile();
+    else if (updateModalOpen) closeUpdateModal();
     else if (finderOpen) finderOpen = false;
     else if (showConnectModal) closeConnectModal();
     else if (switcherOpen) closeSwitcher();
   }
 
-  $: overlayOpen = Boolean(guard || pendingDeleteProfile || finderOpen || showConnectModal || switcherOpen);
+  $: overlayOpen = Boolean(
+    guard || pendingDeleteProfile || updateModalOpen || finderOpen || showConnectModal || switcherOpen
+  );
   $: if (isMac && window.__TAURI__) {
     invokeTauri('set_escape_target', { active: overlayOpen });
   }
@@ -528,7 +635,7 @@
       }
     }
 
-    if (guard || pendingDeleteProfile || showConnectModal || sessions.length === 0) return;
+    if (guard || pendingDeleteProfile || updateModalOpen || showConnectModal || sessions.length === 0) return;
 
     if (editorOverlayOpen) {
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab') {
@@ -600,7 +707,7 @@
     }
   }
 
-  $: if ((showConnectModal || Boolean(pendingDeleteProfile) || workTabs.length < 2) && switcherOpen) {
+  $: if ((showConnectModal || Boolean(pendingDeleteProfile) || updateModalOpen || workTabs.length < 2) && switcherOpen) {
     closeSwitcher();
   }
 
@@ -635,6 +742,10 @@
 
   onMount(() => {
     loadWorkspaceLayout();
+    loadAppVersion();
+    startupUpdateTimer = setTimeout(() => {
+      checkForUpdates({ silent: true });
+    }, 2500);
     window.addEventListener('keydown', handleWorkspaceKeydown, true);
     window.addEventListener('keyup', handleMruKeyup);
     window.addEventListener('blur', handleWindowBlur);
@@ -643,6 +754,10 @@
 
   onDestroy(() => {
     flushRememberWorkspace();
+    if (startupUpdateTimer !== null) {
+      clearTimeout(startupUpdateTimer);
+      startupUpdateTimer = null;
+    }
     if (explorerResizeRaf !== null) {
       cancelAnimationFrame(explorerResizeRaf);
       explorerResizeRaf = null;
@@ -2363,6 +2478,8 @@
   on:dbgate:quit-hint={showQuitHint}
   on:dbgate:confirm-quit={confirmQuit}
   on:dbgate:escape={dismissOverlay}
+  on:dbgate:check-updates={openUpdateModalAndCheck}
+  on:dbgate:update-progress={handleUpdateProgress}
 />
 
 <div class="shell" data-testid="WorkbenchShell_root">
@@ -2389,6 +2506,27 @@
         <img src="./logo.png" alt="" width="23" height="23" draggable="false" />
         <span>DbGate<span class="brand-suffix">.rs</span></span>
       </span>
+      {#if updateAvailableVersion}
+        <button
+          type="button"
+          class="version-pill has-update"
+          data-testid="WorkbenchShell_updateBtn"
+          title={t(lang, 'update.availableTitle', { version: updateAvailableVersion })}
+          on:click={openUpdateModalAndCheck}
+        >
+          ↑ {t(lang, 'update.availablePill', { version: updateAvailableVersion })}
+        </button>
+      {:else if appVersion}
+        <button
+          type="button"
+          class="version-pill"
+          data-testid="WorkbenchShell_versionBtn"
+          title={t(lang, 'update.versionTitle', { version: appVersion })}
+          on:click={openUpdateModalAndCheck}
+        >
+          v{appVersion}
+        </button>
+      {/if}
     </div>
 
     {#if sessions.length}
@@ -2705,7 +2843,11 @@
                     {editorFontSize}
                     {ddlFontSize}
                     {dataFontSize}
-                    modalOpen={showConnectModal || finderOpen || Boolean(guard) || Boolean(pendingDeleteProfile)}
+                    modalOpen={showConnectModal ||
+                      finderOpen ||
+                      updateModalOpen ||
+                      Boolean(guard) ||
+                      Boolean(pendingDeleteProfile)}
                     connectionBusy={Boolean(activeOwnerSession.busy) || busyConnectionIds.has(activeOwnerSession.id)}
                     onUpdateTab={updateWorkTab}
                     onUpdateTabSilent={updateWorkTabSilent}
@@ -2728,7 +2870,11 @@
                   tab={activeWorkTab}
                   {editorFontSize}
                   {dataFontSize}
-                  modalOpen={showConnectModal || finderOpen || Boolean(guard) || Boolean(pendingDeleteProfile)}
+                  modalOpen={showConnectModal ||
+                    finderOpen ||
+                    updateModalOpen ||
+                    Boolean(guard) ||
+                    Boolean(pendingDeleteProfile)}
                   connectionBusy={Boolean(activeOwnerSession.busy) || busyConnectionIds.has(activeOwnerSession.id)}
                   onUpdateTab={updateWorkTab}
                   onUpdateTabSilent={updateWorkTabSilent}
@@ -2939,6 +3085,35 @@
     </dialog>
   {/if}
 
+  {#if updateModalOpen}
+    <dialog
+      class="modal-overlay"
+      use:showDialog
+      aria-labelledby="update-modal-title"
+      on:cancel|preventDefault={closeUpdateModal}
+    >
+      <button
+        type="button"
+        class="modal-scrim"
+        tabindex="-1"
+        aria-label={t(lang, 'update.close')}
+        disabled={updateLocked}
+        on:click={closeUpdateModal}
+      ></button>
+      <UpdateModal
+        {lang}
+        {appVersion}
+        status={updateStatus}
+        {updateInfo}
+        progress={updateProgress}
+        error={updateError}
+        onCheck={() => checkForUpdates({ silent: false })}
+        onInstall={installUpdate}
+        onClose={closeUpdateModal}
+      />
+    </dialog>
+  {/if}
+
   {#if guard}
     <dialog
       use:showDialog
@@ -3064,6 +3239,41 @@
   }
   .brand-suffix {
     color: #ff8647;
+  }
+  .version-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--panel);
+    color: var(--muted);
+    font:
+      11px ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      monospace;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .version-pill:hover {
+    border-color: #526378;
+    background: var(--control);
+    color: var(--text);
+  }
+  .version-pill.has-update {
+    border-color: #4678b0;
+    background: #1a3049;
+    color: #a4d4ff;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .version-pill.has-update:hover {
+    background: #234062;
+    color: #ffffff;
   }
   .add-conn,
   .lang-toggle,
