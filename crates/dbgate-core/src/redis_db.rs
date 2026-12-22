@@ -5960,9 +5960,7 @@ mod tests {
                     }
                     "SCAN" => {
                         scan_calls += 1;
-                        if scan_calls == 1 {
-                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$5\r\nk:one\r\n");
-                        } else if scan_calls == 2 {
+                        if scan_calls <= 2 {
                             let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$5\r\nk:one\r\n");
                         } else {
                             let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
