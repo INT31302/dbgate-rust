@@ -2826,7 +2826,7 @@ mod tests {
         ));
         std::fs::write(&ca_path, ca_cert.to_pem().unwrap()).unwrap();
 
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             // 1. Without SSL_CERT_FILE, untrusted CA fails with tls_certificate
             {
                 let _guard = EnvVarGuard::remove("SSL_CERT_FILE");
@@ -3054,7 +3054,7 @@ mod tests {
             }
         });
 
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             // 1. Unpaired client cert -> validation error
             let unpaired = open(&RedisConnectInput::Params {
                 ssh_tunnel: None,
@@ -3241,7 +3241,7 @@ mod tests {
 
     #[test]
     fn redis_reports_denied_ssh_forward_without_direct_fallback() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let (ssh, task) = crate::ssh::tests::test_forwarder(None, false).await;
             let err = open(&RedisConnectInput::Uri {
                 ssh_tunnel: Some(ssh),
@@ -3260,7 +3260,7 @@ mod tests {
     #[test]
     #[ignore = "requires DBGATE_REDIS_TEST_URL for a Redis server with databases 0 and 1"]
     fn live_redis_ssh() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let uri = std::env::var("DBGATE_REDIS_TEST_URL").unwrap();
             let (ssh, task) = crate::ssh::tests::test_forwarder(None, true).await;
             let input = crate::ConnectInput::Redis(RedisConnectInput::Uri {
@@ -3293,7 +3293,7 @@ mod tests {
     #[test]
     #[ignore = "requires DBGATE_REDIS_TEST_URL pointing to a live Redis server"]
     fn live_redis() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let plain_url = std::env::var("DBGATE_REDIS_TEST_URL")
                 .expect("Set DBGATE_REDIS_TEST_URL=redis://:pass@127.0.0.1:56379/0");
 
@@ -3600,7 +3600,7 @@ mod tests {
     #[test]
     #[ignore = "requires DBGATE_REDIS_TEST_URL pointing to a live Redis server"]
     fn live_redis_key_mutations() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let plain_url = std::env::var("DBGATE_REDIS_TEST_URL")
                 .expect("Set DBGATE_REDIS_TEST_URL=redis://:pass@127.0.0.1:56379/0");
 

@@ -35,13 +35,10 @@ mod preview;
 #[path = "pg_table.rs"]
 mod table;
 pub use table::{
-    PgApplyChangesResult, PgDdlResponse, PgTableChangesInput, PgTableDataQueryOptions,
-    PgTableDataResponse, PgTableFilterInput, PgTableSortInput,
-};
-#[cfg(test)]
-pub use table::{
-    PgColumnMeta, PgDataRow, PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode,
-    PgRowIdentity,
+    PgApplyChangesResult, PgCellValue, PgColumnMeta, PgDataRow, PgDdlResponse, PgDeleteRowInput,
+    PgFilterOperator, PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode, PgInsertRowInput,
+    PgRowIdentity, PgSortDirection, PgTableChangesInput, PgTableDataQueryOptions,
+    PgTableDataResponse, PgTableFilterInput, PgTableSortInput, PgUpdateRowInput,
 };
 
 const CANCEL_TIMEOUT_SECS: u64 = 2;
@@ -150,7 +147,7 @@ pub struct Relation {
     pub kind: String,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResult {
     pub columns: Vec<String>,
@@ -2013,7 +2010,7 @@ mod tests {
 
     #[test]
     fn connection_refused_under_verify_full_classifies_as_connection_not_tls_certificate() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let unused_port = listener.local_addr().unwrap().port();
             drop(listener);
@@ -2056,7 +2053,7 @@ mod tests {
             }
         });
 
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             for ssl_mode in ["require", "verify-full"] {
                 let err = open(&PostgresConnectInput::Params {
                     host: "127.0.0.1".into(),
@@ -2093,7 +2090,7 @@ mod tests {
             }
         });
 
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let uri = format!(
                 "postgresql://demo:TimeoutSecret!@127.0.0.1:{port}/postgres?sslmode=disable&connect_timeout=1"
             );
@@ -2173,7 +2170,7 @@ mod tests {
             }
         });
 
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let _guard = EnvVarGuard::remove("SSL_CERT_FILE");
             let err = open(&PostgresConnectInput::Params {
                 host: "127.0.0.1".into(),
@@ -2355,7 +2352,7 @@ mod tests {
             }
         }
 
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
             let mut srv_cfg = server::Config {
                 auth_rejection_time: Duration::from_millis(10),
@@ -2631,7 +2628,7 @@ mod tests {
             }
         });
 
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let _guard = EnvVarGuard::remove("SSL_CERT_FILE");
 
             // 1. Unpaired client cert without key -> validation error before network
@@ -2800,7 +2797,7 @@ mod tests {
     #[test]
     #[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
     fn live_query_preview_stops_at_row_limit() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let db = open(&PostgresConnectInput::Uri {
                 uri: std::env::var("DBGATE_TEST_URL")
                     .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:5432/postgres"),
@@ -2899,7 +2896,7 @@ mod tests {
     #[test]
     #[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
     fn live_postgres() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let base_url = std::env::var("DBGATE_TEST_URL")
                 .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:5432/postgres");
             let parsed = Url::parse(&base_url).unwrap();

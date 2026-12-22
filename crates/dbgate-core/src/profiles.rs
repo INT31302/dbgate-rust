@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_KEYCHAIN_SERVICE: &str = "org.dbgate.tauri";
+pub const DEFAULT_KEYCHAIN_SERVICE: &str = "org.dbgate.tauri";
+pub const DEFAULT_APP_IDENTIFIER: &str = "org.dbgate.postgres";
 const PROFILES_FILE_VERSION: u32 = 1;
 static NEXT_PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -282,6 +283,12 @@ pub struct KeyringSecretStore {
     service_override: Option<String>,
 }
 
+impl Default for KeyringSecretStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KeyringSecretStore {
     pub fn new() -> Self {
         Self {
@@ -289,7 +296,6 @@ impl KeyringSecretStore {
         }
     }
 
-    #[cfg(test)]
     pub fn with_service(service: impl Into<String>) -> Self {
         Self {
             service_override: Some(service.into()),
@@ -381,6 +387,12 @@ pub struct ProfileStore {
     secrets: Arc<dyn SecretStore>,
 }
 
+impl Default for ProfileStore {
+    fn default() -> Self {
+        Self::new_system()
+    }
+}
+
 impl ProfileStore {
     pub fn new_system() -> Self {
         Self {
@@ -389,7 +401,6 @@ impl ProfileStore {
         }
     }
 
-    #[cfg(test)]
     pub fn with_secret_store(secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             lock: Arc::new(StdMutex::new(())),
@@ -1556,6 +1567,41 @@ pub fn resolve_profiles_file_path_from_dir(app_data_dir: Option<PathBuf>) -> Res
     Ok(dir.join("connections.json"))
 }
 
+/// Returns the default platform application data directory matching Tauri's `app_data_dir()`
+/// for `DEFAULT_APP_IDENTIFIER` (`org.dbgate.postgres`), so non-Tauri frontends share the
+/// exact same `connections.json` file.
+pub fn default_app_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::ssh::home_dir().map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join(DEFAULT_APP_IDENTIFIER)
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join(DEFAULT_APP_IDENTIFIER))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join(DEFAULT_APP_IDENTIFIER));
+        }
+        crate::ssh::home_dir().map(|home| {
+            home.join(".local")
+                .join("share")
+                .join(DEFAULT_APP_IDENTIFIER)
+        })
+    }
+}
+
+pub fn resolve_default_profiles_file_path() -> Result<PathBuf, CommandError> {
+    resolve_profiles_file_path_from_dir(default_app_data_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2519,7 +2565,7 @@ mod tests {
     #[test]
     #[ignore = "exercises real macOS Keychain + live PostgreSQL/Redis persistence with isolated service & cleanup"]
     fn live_saved_connections_keychain_persistence() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let pg_url = std::env::var("DBGATE_TEST_URL")
                 .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
             let ca_cert = std::env::var("DBGATE_TEST_CA_CERT").ok();

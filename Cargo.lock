@@ -803,29 +803,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "dbgate-tauri"
+name = "dbgate-core"
 version = "0.1.0"
 dependencies = [
- "block2",
  "futures-util",
  "keyring",
- "objc2-app-kit",
- "objc2-core-graphics",
  "openssl",
  "postgres-openssl",
  "rand",
  "redis",
- "rfd",
  "russh",
  "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "url",
+]
+
+[[package]]
+name = "dbgate-tauri"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "dbgate-core",
+ "objc2-app-kit",
+ "objc2-core-graphics",
+ "rfd",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
  "tokio",
- "tokio-postgres",
- "url",
 ]
 
 [[package]]

@@ -2385,7 +2385,7 @@ mod tests {
     fn live_pg_ddl_and_data_editing() {
         use crate::postgres::{open, PostgresConnectInput};
 
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let base_url = std::env::var("DBGATE_TEST_URL")
                 .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:5432/postgres");
             let mut url = url::Url::parse(&base_url).unwrap();

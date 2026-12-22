@@ -961,7 +961,7 @@ pub(crate) mod tests {
 
     #[test]
     fn in_process_ssh_server_supports_password_key_auth_and_error_classification() {
-        tauri::async_runtime::block_on(async {
+        crate::block_on(async {
             let client_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
             let client_pub = client_key.public_key().clone();
             let key_path = std::env::temp_dir().join(format!(
