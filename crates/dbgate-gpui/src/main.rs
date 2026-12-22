@@ -1178,6 +1178,7 @@ mod tests {
         redis_mutate_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
         redis_mutate_error_next: std::sync::Mutex<Option<CommandError>>,
         redis_mutate_reload_error_next: std::sync::Mutex<Option<CommandError>>,
+        redis_mutate_missing_preview_next: std::sync::atomic::AtomicBool,
         redis_truncated_key: std::sync::Mutex<Option<String>>,
         appearance_fail_once: std::sync::atomic::AtomicBool,
         delete_partial_fail_once: std::sync::atomic::AtomicBool,
@@ -1217,6 +1218,7 @@ mod tests {
                 redis_mutate_gate: std::sync::Mutex::new(None),
                 redis_mutate_error_next: std::sync::Mutex::new(None),
                 redis_mutate_reload_error_next: std::sync::Mutex::new(None),
+                redis_mutate_missing_preview_next: std::sync::atomic::AtomicBool::new(false),
                 redis_truncated_key: std::sync::Mutex::new(None),
                 appearance_fail_once: std::sync::atomic::AtomicBool::new(false),
                 delete_partial_fail_once: std::sync::atomic::AtomicBool::new(false),
@@ -1604,6 +1606,15 @@ mod tests {
                 return Ok(RedisMutationResult {
                     preview: None,
                     reload_error: Some(reload_err),
+                });
+            }
+            if self
+                .redis_mutate_missing_preview_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(RedisMutationResult {
+                    preview: None,
+                    reload_error: None,
                 });
             }
             Ok(RedisMutationResult {
@@ -6817,5 +6828,411 @@ mod tests {
             view.update(cx, |v, cx| v.discard_draft(window, cx));
         });
         assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+    }
+
+    #[gpui::test]
+    fn redis_string_draft_preserved_on_ttl_write_success_with_non_disconnecting_reload_failure(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::PendingRedisLocalAction;
+        use dbgate_gpui::ui::workbench::PendingGuardAction;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let redis_tab_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_browser_tab_for_connection(
+                    "conn-prof-cache-redis",
+                    Some("rate:api:checkout".into()),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let original_text = vcx.update(|_, cx| view.read(cx).string_editor_text(cx));
+        assert!(!original_text.is_empty());
+
+        // 1. Edit string draft, then apply TTL where write commits but detail reload fails
+        //    with a non-disconnecting error.
+        let draft_text = "unsaved-string-draft-before-ttl-reload-err";
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_string_editor_text(draft_text, window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+
+        *harness.redis_mutate_reload_error_next.lock().unwrap() = Some(CommandError::redis_command(
+            Some("NOPERM".into()),
+            "NOPERM this user has no permissions to run the 'get' command",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("rate:api:checkout".into(), 120, window, cx);
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        // TTL write committed on backend; UI clears key_detail (blocking server writes) while
+        // preserving string draft tracking and text.
+        let server_detail = vcx.update(|_, cx| {
+            TokioBridge::global(cx)
+                .handle()
+                .block_on(harness.inner.redis_get("conn-prof-cache-redis", "rate:api:checkout"))
+                .unwrap()
+        });
+        assert_eq!(server_detail.ttl_seconds, Some(120));
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+        assert!(!vcx.update(|_, cx| view.read(cx).is_disconnected()));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+            draft_text
+        );
+
+        // Server writes remain blocked until refresh, while local recovery editing works.
+        let mutate_calls_before = harness
+            .redis_mutate_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!vcx.update(|_, cx| view.read(cx).is_string_editor_readonly()));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.submit_string_save(window, cx);
+                v.apply_ttl("rate:api:checkout".into(), 240, window, cx);
+            });
+        });
+        assert_eq!(
+            harness
+                .redis_mutate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            mutate_calls_before
+        );
+
+        // Cmd+R prompts confirmation instead of silently wiping the draft.
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.refresh_active_tab(window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).pending_local_action().cloned()),
+            Some(PendingRedisLocalAction::Refresh)
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+            draft_text
+        );
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| v.cancel_pending_local_action(cx));
+        });
+
+        // Selecting another key or closing the tab also protects the draft.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_key("session:user:1042".into(), window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).pending_local_action().cloned()),
+            Some(PendingRedisLocalAction::SelectKey(
+                "session:user:1042".into()
+            ))
+        );
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| v.cancel_pending_local_action(cx));
+        });
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(app.request_close_tab(&redis_tab_id, cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::CloseTab {
+                        tab_id: redis_tab_id.clone()
+                    })
+                );
+                app.cancel_pending_guard(cx);
+            });
+        });
+
+        // Discarding the draft restores the loaded baseline and clears dirty tracking cleanly.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.discard_draft(window, cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+            original_text
+        );
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+
+        // Subsequent Cmd+R refreshes immediately without prompting and restores fresh detail.
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| app.refresh_active_tab(window, cx));
+        });
+        assert_eq!(vcx.update(|_, cx| view.read(cx).pending_local_action().cloned()), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail() || view.read(cx).key_detail().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).key_detail().and_then(|d| d.ttl_seconds)),
+            Some(120)
+        );
+
+        // 2. Same protection when write succeeds and backend returns `(preview: None, reload_error: None)`.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_string_editor_text("draft-before-missing-preview", window, cx);
+            });
+        });
+        harness
+            .redis_mutate_missing_preview_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("rate:api:checkout".into(), 180, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+            "draft-before-missing-preview"
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.discard_draft(window, cx));
+        });
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+
+        // Reload cleanly, then verify StringSet commit + reload failure updates the baseline
+        // so the committed value is not falsely dirty while further typing IS tracked as dirty.
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| app.refresh_active_tab(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail() || view.read(cx).key_detail().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let committed_value = "committed-string-before-reload-err";
+        *harness.redis_mutate_reload_error_next.lock().unwrap() = Some(CommandError::redis_command(
+            Some("NOPERM".into()),
+            "NOPERM get denied after set",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_string_editor_text(committed_value, window, cx);
+                v.submit_string_save(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+        assert!(
+            !vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)),
+            "committed StringSet value must not be falsely flagged dirty"
+        );
+
+        // Further local typing after StringSet + reload failure IS tracked as dirty.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_string_editor_text("further-edit-after-string-set", window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.discard_draft(window, cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+            committed_value
+        );
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+    }
+
+    #[gpui::test]
+    fn redis_string_draft_retained_and_tab_kept_on_ttl_write_success_with_disconnecting_reload_failure(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::workbench::PendingGuardAction;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let redis_tab_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_browser_tab_for_connection(
+                    "conn-prof-cache-redis",
+                    Some("rate:api:checkout".into()),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let original_text = vcx.update(|_, cx| view.read(cx).string_editor_text(cx));
+
+        let draft_text = "unsaved-string-draft-surviving-disconnect-on-ttl-reload";
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_string_editor_text(draft_text, window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+
+        // TTL write commits, then detail reload fails with a disconnecting network error.
+        *harness.redis_mutate_reload_error_next.lock().unwrap() = Some(
+            CommandError::connection_closed(None, "connection reset during detail reload"),
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("rate:api:checkout".into(), 90, window, cx);
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating() || !view.read(cx).is_disconnected())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        // Redis session was cleaned up, yet the dirty Redis tab is RETAINED and marked disconnected!
+        assert!(vcx.update(|_, cx| {
+            !wb.read(cx)
+                .sessions()
+                .iter()
+                .any(|s| s.connection_id() == "conn-prof-cache-redis")
+        }));
+        assert!(vcx.update(|_, cx| !wb.read(cx).redis_views().is_empty()));
+        assert!(vcx.update(|_, cx| wb.read(cx).open_tab_ids().contains(&redis_tab_id)));
+        assert!(vcx.update(|_, cx| view.read(cx).is_disconnected()));
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+            draft_text
+        );
+
+        // Closing the retained disconnected tab still triggers the unsaved guard until discarded.
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(app.request_close_tab(&redis_tab_id, cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::CloseTab {
+                        tab_id: redis_tab_id.clone()
+                    })
+                );
+                app.cancel_pending_guard(cx);
+            });
+        });
+
+        // Discarding the draft restores the baseline and allows closing cleanly without prompt.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.discard_draft(window, cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+            original_text
+        );
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(!app.request_close_tab(&redis_tab_id, cx));
+            });
+        });
+        assert!(vcx.update(|_, cx| !wb.read(cx).open_tab_ids().contains(&redis_tab_id)));
     }
 }

@@ -387,6 +387,14 @@ impl RedisBrowserView {
     }
 
     pub fn is_string_editor_readonly(&self) -> bool {
+        if self.db_switching || self.loading_detail || self.mutating {
+            return true;
+        }
+        if self.key_detail.is_none() {
+            // When detail reload fails after a string/TTL write, keep the editor locally
+            // editable for recovery while server writes stay blocked via `mutations_disabled()`.
+            return self.loaded_string_value.is_none() || self.disconnected;
+        }
         if self.mutations_disabled() {
             return true;
         }
@@ -531,6 +539,40 @@ impl RedisBrowserView {
             i.focus(window, cx);
         });
         cx.notify();
+    }
+
+    pub fn submit_string_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(detail) = self.key_detail.as_ref() else {
+            return;
+        };
+        if !detail.exists
+            || detail.truncated
+            || !matches!(
+                detail.payload,
+                RedisValuePayload::String {
+                    is_binary: false,
+                    ..
+                }
+            )
+        {
+            return;
+        }
+        let key = detail.key.clone();
+        let value = self.string_editor.read(cx).value().to_string();
+        self.run_mutation(
+            RedisKeyMutationInput::StringSet {
+                key,
+                value,
+                ttl_seconds: None,
+            },
+            "String 값을 저장했습니다 (SET).",
+            None,
+            window,
+            cx,
+        );
     }
 
     pub fn submit_hash_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -725,23 +767,10 @@ impl RedisBrowserView {
     }
 
     pub fn has_unsaved_string_draft(&self, cx: &App) -> bool {
-        let Some(ref detail) = self.key_detail else {
-            return false;
-        };
-        if !detail.exists || detail.truncated {
-            return false;
-        }
-        match detail.payload {
-            RedisValuePayload::String {
-                is_binary: false, ..
-            } => {
-                let current = self.string_editor.read(cx).value();
-                self.loaded_string_value
-                    .as_deref()
-                    .is_some_and(|loaded| current.as_str() != loaded)
-            }
-            _ => false,
-        }
+        let current = self.string_editor.read(cx).value();
+        self.loaded_string_value
+            .as_deref()
+            .is_some_and(|loaded| current.as_str() != loaded)
     }
 
     pub fn has_unsaved_collection_draft(&self, cx: &App) -> bool {
@@ -804,6 +833,9 @@ impl RedisBrowserView {
             self.string_editor.update(cx, |editor, cx| {
                 editor.set_value(loaded, window, cx);
             });
+            if self.key_detail.is_none() {
+                self.loaded_string_value = None;
+            }
         }
         self.editing_hash_field = None;
         self.editing_list_index = None;
@@ -1032,10 +1064,21 @@ impl RedisBrowserView {
             input.set_value(ttl_str, window, cx);
         });
         if detail.exists
-            && let RedisValuePayload::String { ref value, .. } = detail.payload
+            && let RedisValuePayload::String {
+                ref value,
+                is_binary,
+            } = detail.payload
         {
-            self.loaded_string_value = Some(value.clone());
-            if !keep_string_draft {
+            if !detail.truncated && !is_binary {
+                self.loaded_string_value = Some(value.clone());
+                if !keep_string_draft {
+                    let text_clone = value.clone();
+                    self.string_editor.update(cx, |editor, cx| {
+                        editor.set_value(text_clone, window, cx);
+                    });
+                }
+            } else {
+                self.loaded_string_value = None;
                 let text_clone = value.clone();
                 self.string_editor.update(cx, |editor, cx| {
                     editor.set_value(text_clone, window, cx);
@@ -1312,6 +1355,10 @@ impl RedisBrowserView {
         cx: &mut Context<Self>,
     ) {
         let is_ttl_only = matches!(mutation, RedisKeyMutationInput::SetTtl { .. });
+        let submitted_string_value = match &mutation {
+            RedisKeyMutationInput::StringSet { value, .. } => Some(value.clone()),
+            _ => None,
+        };
         let is_list_push = matches!(mutation, RedisKeyMutationInput::ListPush { .. });
         let deleted_hash_field = match &mutation {
             RedisKeyMutationInput::HashDelete { field, .. } => Some(field.clone()),
@@ -1412,11 +1459,17 @@ impl RedisBrowserView {
                             (_, Some(reload_err)) => {
                                 // Write committed on Redis but detail reload failed: clear stale
                                 // key_detail and positional targets to prevent shifted LSET/double
-                                // writes until the user refreshes.
+                                // writes until the user refreshes, while keeping string draft
+                                // tracking intact for TTL-only writes and updating the baseline
+                                // for committed StringSet writes.
                                 view.editing_list_index = None;
                                 view.editing_hash_field = None;
                                 view.key_detail = None;
-                                view.loaded_string_value = None;
+                                if let Some(submitted) = submitted_string_value {
+                                    view.loaded_string_value = Some(submitted);
+                                } else if !is_ttl_only {
+                                    view.loaded_string_value = None;
+                                }
                                 view.status_notice = None;
                                 view.error_message = Some(format!(
                                     "변경은 서버에 적용되었으나 상세 재조회에 실패했습니다: {} 새로고침해 주세요.",
@@ -1431,7 +1484,11 @@ impl RedisBrowserView {
                                 view.editing_list_index = None;
                                 view.editing_hash_field = None;
                                 view.key_detail = None;
-                                view.loaded_string_value = None;
+                                if let Some(submitted) = submitted_string_value {
+                                    view.loaded_string_value = Some(submitted);
+                                } else if !is_ttl_only {
+                                    view.loaded_string_value = None;
+                                }
                                 view.status_notice = None;
                                 view.error_message = Some(
                                     "변경은 서버에 적용되었으나 상세 재조회 결과를 받지 못했습니다. 새로고침해 주세요."
@@ -1811,6 +1868,121 @@ impl RedisBrowserView {
     fn render_key_detail(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
         let Some(detail) = self.key_detail.clone() else {
+            let has_string_draft = self.has_unsaved_string_draft(cx);
+            if !self.loading_detail
+                && (has_string_draft
+                    || (!self.disconnected && self.loaded_string_value.is_some()))
+            {
+                let key_label = self
+                    .selected_key
+                    .clone()
+                    .unwrap_or_else(|| "Redis String".to_string());
+                let (badge_fg, badge_bg) = palette.redis_type_colors("string");
+                let string_readonly = self.is_string_editor_readonly();
+                let notice_text = if self.disconnected {
+                    "상세 재조회 중 연결이 끊어졌습니다. 서버 저장은 차단되어 있으며, 아래 초안을 복사하거나 폐기할 수 있습니다."
+                } else {
+                    "상세 재조회에 실패하여 서버 저장(SET/TTL)이 차단되어 있습니다. 초안을 복사·정리한 뒤 새로고침하거나 초안을 폐기하세요."
+                };
+
+                return v_flex()
+                    .size_full()
+                    .bg(palette.canvas)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .bg(palette.panel)
+                            .border_b_1()
+                            .border_color(palette.line)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(badge_bg)
+                                            .text_color(badge_fg)
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("STR"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text)
+                                            .truncate()
+                                            .child(key_label),
+                                    )
+                                    .when(has_string_draft, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(palette.dirty_bg)
+                                                .text_color(palette.dirty_fg)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("미저장 초안"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(has_string_draft, |row| {
+                                        row.child(
+                                            Button::new("redis-reload-failed-discard-draft")
+                                                .label("초안 폐기")
+                                                .xsmall()
+                                                .ghost()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.discard_draft(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("refresh-redis-key-recovery")
+                                            .label("새로고침")
+                                            .xsmall()
+                                            .disabled(self.db_switching || self.disconnected)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.request_refresh(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .bg(palette.dirty_bg)
+                            .border_b_1()
+                            .border_color(palette.dirty_border)
+                            .text_xs()
+                            .text_color(palette.dirty_fg)
+                            .child(notice_text),
+                    )
+                    .child(
+                        div().flex_1().min_h_0().p_3().child(
+                            Editor::new(&self.string_editor)
+                                .h_full()
+                                .readonly(string_readonly),
+                        ),
+                    )
+                    .into_any_element();
+            }
             let empty_msg = if self.loading_detail {
                 "키 세부 정보를 불러오는 중..."
             } else if self.selected_key.is_some() && self.error_message.is_some() {
@@ -2127,19 +2299,8 @@ impl RedisBrowserView {
                                     .xsmall()
                                     .primary()
                                     .disabled(is_binary || detail.truncated || mutations_disabled)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let val = this.string_editor.read(cx).value().to_string();
-                                        this.run_mutation(
-                                            RedisKeyMutationInput::StringSet {
-                                                key: key.clone(),
-                                                value: val,
-                                                ttl_seconds: None,
-                                            },
-                                            "String 값을 저장했습니다 (SET).",
-                                            None,
-                                            window,
-                                            cx,
-                                        );
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_string_save(window, cx);
                                     })),
                             ),
                     )
