@@ -1117,10 +1117,14 @@ impl WorkbenchApp {
             *sess_cursor = cursor;
             *sess_has_more = has_more;
             if (total_db_keys_known || !has_more) && db_size_seq > applied_db_size_seq {
-                info.db_size = total_db_keys;
-                if total_db_keys_known {
-                    advance_db_size_seq = true;
-                }
+                let next_size = if total_db_keys_known {
+                    total_db_keys
+                } else {
+                    sess_keys.len() as u64
+                };
+                info.db_size = next_size;
+                info.db_size_known = true;
+                advance_db_size_seq = true;
             }
             *keys_stale = false;
             updated = true;
@@ -1209,6 +1213,7 @@ impl WorkbenchApp {
         {
             info.db = next_db;
             info.db_size = 0;
+            info.db_size_known = false;
             *databases = normalized_redis_databases(databases, next_db);
             keys.clear();
             *cursor = 0;
@@ -1551,6 +1556,10 @@ impl WorkbenchApp {
 
     pub fn sidebar_sessions(&self, cx: &App) -> Vec<ConnectSession> {
         self.sidebar.read(cx).sessions().to_vec()
+    }
+
+    pub fn sidebar_redis_summary_label(&self, connection_id: &str, cx: &App) -> Option<String> {
+        self.sidebar.read(cx).redis_summary_label(connection_id)
     }
 
     pub fn sidebar_primary_session_id_for_profile(
@@ -2465,6 +2474,7 @@ impl WorkbenchApp {
                                 {
                                     info.db = actual_db;
                                     info.db_size = 0;
+                                    info.db_size_known = false;
                                     *databases = normalized_redis_databases(databases, actual_db);
                                     keys.clear();
                                     *cursor = 0;
@@ -3150,7 +3160,16 @@ impl WorkbenchApp {
             return existing.id.clone();
         }
 
-        let (profile_id, is_production, accent_hex, reconnect_required, current_db, databases) = self
+        let (
+            profile_id,
+            is_production,
+            accent_hex,
+            reconnect_required,
+            current_db,
+            databases,
+            initial_total_db_keys,
+            initial_total_db_keys_known,
+        ) = self
             .sessions
             .iter()
             .find_map(|s| match s {
@@ -3170,6 +3189,8 @@ impl WorkbenchApp {
                     *reconnect_required,
                     info.db,
                     databases.clone(),
+                    info.db_size,
+                    info.db_size_known,
                 )),
                 _ => None,
             })
@@ -3181,6 +3202,8 @@ impl WorkbenchApp {
                     false,
                     0,
                     (0..16).collect(),
+                    0,
+                    false,
                 )
             });
 
@@ -3205,6 +3228,8 @@ impl WorkbenchApp {
                 accent_hex,
                 current_db,
                 databases,
+                initial_total_db_keys,
+                initial_total_db_keys_known,
                 mode,
                 key,
                 switching,
@@ -3403,8 +3428,9 @@ impl WorkbenchApp {
                                 .find(|s| s.connection_id() == connection_id)
                             && info.db == db
                         {
-                            let changed = info.db_size != total_db_keys;
+                            let changed = info.db_size != total_db_keys || !info.db_size_known;
                             info.db_size = total_db_keys;
+                            info.db_size_known = true;
                             this.redis_shared_db_size_applied_seq
                                 .insert(connection_id.clone(), db_size_seq);
                             if changed {
@@ -3494,7 +3520,7 @@ impl WorkbenchApp {
                                                 let removed =
                                                     prev_len.saturating_sub(sess_keys.len()) as u64;
                                                 if removed > 0 {
-                                                    if should_advance_db_size {
+                                                    if should_advance_db_size && info.db_size_known {
                                                         info.db_size =
                                                             info.db_size.saturating_sub(removed);
                                                     }
@@ -3661,10 +3687,14 @@ impl WorkbenchApp {
                     profile_name,
                     is_production,
                     accent_hex,
+                    keys_stale,
                     info,
                     keys,
                     ..
                 } => {
+                    if *keys_stale {
+                        continue;
+                    }
                     for key in keys.iter().take(200) {
                         if !needle.is_empty() && !key.key.to_lowercase().contains(&needle) {
                             continue;

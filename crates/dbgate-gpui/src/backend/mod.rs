@@ -1098,6 +1098,7 @@ mod tests {
             tls_verified: true,
             server_version: "7.4.1".into(),
             db_size: 42,
+            db_size_known: true,
             ssh_tunnel: None,
             ssl_certs: None,
         };

@@ -238,6 +238,7 @@ pub struct RedisBrowserView {
     scan_has_more: bool,
     scan_count: usize,
     total_db_keys: u64,
+    total_db_keys_known: bool,
     scan_elapsed_ms: u64,
     selected_key: Option<String>,
     key_detail: Option<RedisKeyDetail>,
@@ -304,6 +305,8 @@ impl RedisBrowserView {
             default_accent_for_engine(EngineKind::Redis, false),
             current_db,
             databases,
+            0,
+            false,
             initial_mode,
             initial_key,
             false,
@@ -323,6 +326,8 @@ impl RedisBrowserView {
         accent_hex: u32,
         current_db: i64,
         databases: Vec<i64>,
+        initial_total_db_keys: u64,
+        initial_total_db_keys_known: bool,
         initial_mode: RedisViewMode,
         initial_key: Option<String>,
         initial_db_switching: bool,
@@ -388,7 +393,8 @@ impl RedisBrowserView {
             scan_cursor: 0,
             scan_has_more: false,
             scan_count: 200,
-            total_db_keys: 0,
+            total_db_keys: initial_total_db_keys,
+            total_db_keys_known: initial_total_db_keys_known,
             scan_elapsed_ms: 0,
             selected_key: initial_key.clone(),
             key_detail: None,
@@ -604,6 +610,33 @@ impl RedisBrowserView {
 
     pub fn total_db_keys(&self) -> u64 {
         self.total_db_keys
+    }
+
+    pub fn total_db_keys_known(&self) -> bool {
+        self.total_db_keys_known
+    }
+
+    pub fn key_browser_header_label(&self) -> String {
+        if self.total_db_keys_known {
+            format!("키 브라우저 ({})", self.total_db_keys)
+        } else {
+            "키 브라우저 (?)".to_string()
+        }
+    }
+
+    pub fn key_list_subtitle(&self, visible_count: usize) -> String {
+        let total = if self.total_db_keys_known {
+            self.total_db_keys.to_string()
+        } else {
+            "?".to_string()
+        };
+        format!(
+            "DB {}개 중 {}개 로드 ({}개 표시) · {} ms",
+            total,
+            self.keys.len(),
+            visible_count,
+            self.scan_elapsed_ms
+        )
     }
 
     pub fn shows_non_string_draft_recovery(&self, cx: &App) -> bool {
@@ -1319,6 +1352,7 @@ impl RedisBrowserView {
         self.scan_cursor = 0;
         self.scan_has_more = false;
         self.total_db_keys = 0;
+        self.total_db_keys_known = false;
         self.ttl_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.string_editor
@@ -1756,9 +1790,16 @@ impl RedisBrowserView {
                         }
                         view.scan_cursor = page.cursor;
                         view.scan_has_more = page.has_more;
-                        if page.total_db_keys_known || (is_unfiltered_reset && !page.has_more) {
+                        if page.total_db_keys_known {
                             view.total_db_keys = page.total_db_keys;
-                        } else if !is_filtered && view.total_db_keys < view.keys.len() as u64 {
+                            view.total_db_keys_known = true;
+                        } else if is_unfiltered_reset && !page.has_more {
+                            view.total_db_keys = view.keys.len() as u64;
+                            view.total_db_keys_known = true;
+                        } else if !is_filtered
+                            && view.total_db_keys_known
+                            && view.total_db_keys < view.keys.len() as u64
+                        {
                             view.total_db_keys = view.keys.len() as u64;
                         }
                         view.scan_elapsed_ms = page.elapsed_ms;
@@ -1888,6 +1929,7 @@ impl RedisBrowserView {
                             view.scan_cursor = cursor;
                             view.scan_has_more = has_more;
                             view.total_db_keys = info.db_size;
+                            view.total_db_keys_known = info.db_size_known;
                             view.selected_key = None;
                             view.key_detail = None;
                             view.loaded_string_value = None;
@@ -2292,6 +2334,8 @@ impl RedisBrowserView {
         self.keys.clear();
         self.scan_cursor = 0;
         self.scan_has_more = false;
+        self.total_db_keys = 0;
+        self.total_db_keys_known = false;
         self.in_flight_unfiltered_scan_seq = None;
         self.scan_keys_now(true, window, cx);
         cx.emit(RedisBrowserEvent::ConsoleDbChanged {
@@ -2503,13 +2547,7 @@ impl RedisBrowserView {
                         div()
                             .text_size(px(11.))
                             .text_color(palette.text_muted)
-                            .child(format!(
-                                "DB {}개 중 {}개 로드 ({}개 표시) · {} ms",
-                                self.total_db_keys,
-                                self.keys.len(),
-                                key_count,
-                                self.scan_elapsed_ms
-                            )),
+                            .child(self.key_list_subtitle(key_count)),
                     ),
             )
             // Virtualized key list
@@ -4169,7 +4207,7 @@ impl Render for RedisBrowserView {
                             .child(
                                 Button::new("redis-mode-browser")
                                     .icon(IconName::Search)
-                                    .label(format!("키 브라우저 ({})", self.total_db_keys))
+                                    .label(self.key_browser_header_label())
                                     .xsmall()
                                     .when(self.mode == RedisViewMode::KeyBrowser, |b| b.primary())
                                     .when(self.mode != RedisViewMode::KeyBrowser, |b| b.ghost())

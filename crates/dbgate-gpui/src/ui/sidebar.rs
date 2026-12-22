@@ -125,6 +125,23 @@ impl ConnectionSidebar {
         &self.sessions
     }
 
+    pub fn redis_summary_label(&self, connection_id: &str) -> Option<String> {
+        self.sessions.iter().find_map(|s| match s {
+            ConnectSession::Redis {
+                connection_id: cid,
+                info,
+                keys_stale,
+                ..
+            } if cid == connection_id => Some(format_redis_sidebar_summary(
+                info.db,
+                info.db_size,
+                info.db_size_known,
+                *keys_stale,
+            )),
+            _ => None,
+        })
+    }
+
     pub fn set_switching_connections(
         &mut self,
         switching: HashSet<String>,
@@ -428,6 +445,7 @@ impl ConnectionSidebar {
                         connection_id,
                         info.db,
                         info.db_size,
+                        info.db_size_known,
                         *keys_stale,
                         databases,
                         keys,
@@ -726,6 +744,7 @@ impl ConnectionSidebar {
                     connection_id,
                     info.db,
                     info.db_size,
+                    info.db_size_known,
                     *keys_stale,
                     databases,
                     keys,
@@ -1012,6 +1031,7 @@ impl ConnectionSidebar {
         connection_id: &str,
         db_idx: i64,
         db_size: u64,
+        db_size_known: bool,
         keys_stale: bool,
         databases: &[i64],
         keys: &[crate::backend::RedisKeyEntry],
@@ -1102,11 +1122,12 @@ impl ConnectionSidebar {
                             } else {
                                 palette.text_muted
                             })
-                            .child(if keys_stale {
-                                format!("db{db_idx} · 조회 실패 (재시도)")
-                            } else {
-                                format!("db{db_idx} · {db_size} keys")
-                            }),
+                            .child(format_redis_sidebar_summary(
+                                db_idx,
+                                db_size,
+                                db_size_known,
+                                keys_stale,
+                            )),
                     )
                     .child(
                         div()
@@ -1503,6 +1524,21 @@ impl Render for ConnectionSidebar {
                             })),
                     ),
             )
+    }
+}
+
+pub fn format_redis_sidebar_summary(
+    db_idx: i64,
+    db_size: u64,
+    db_size_known: bool,
+    keys_stale: bool,
+) -> String {
+    if keys_stale {
+        format!("db{db_idx} · 조회 실패 (재시도)")
+    } else if db_size_known {
+        format!("db{db_idx} · {db_size} keys")
+    } else {
+        format!("db{db_idx} · ? keys")
     }
 }
 

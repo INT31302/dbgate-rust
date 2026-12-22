@@ -51,6 +51,7 @@ struct MockState {
 pub struct MockBackend {
     state: Arc<RwLock<MockState>>,
     next_redis_scan_db_size_known: std::sync::Mutex<Option<bool>>,
+    next_redis_connect_db_size_known: std::sync::Mutex<Option<bool>>,
 }
 
 impl Default for MockBackend {
@@ -306,11 +307,27 @@ impl MockBackend {
                 next_seq: 1,
             })),
             next_redis_scan_db_size_known: std::sync::Mutex::new(None),
+            next_redis_connect_db_size_known: std::sync::Mutex::new(None),
         }
     }
 
     pub fn set_next_redis_scan_db_size_known(&self, known: bool) {
         *self.next_redis_scan_db_size_known.lock().unwrap() = Some(known);
+    }
+
+    pub fn set_next_redis_connect_db_size_known(&self, known: bool) {
+        *self.next_redis_connect_db_size_known.lock().unwrap() = Some(known);
+    }
+
+    fn take_next_redis_connect_db_size(&self, total: u64) -> (u64, bool) {
+        let known = self
+            .next_redis_connect_db_size_known
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(true);
+        let db_size = if known { total } else { 0 };
+        (db_size, known)
     }
 
     pub async fn seed_redis_list(&self, key: impl Into<String>, items: Vec<String>) {
@@ -1701,6 +1718,7 @@ impl DbGateBackend for MockBackend {
                 );
                 let all_keys = Self::redis_entries(&state);
                 let total = all_keys.len() as u64;
+                let (db_size, db_size_known) = self.take_next_redis_connect_db_size(total);
                 let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
                 let has_more = (page_keys.len() as u64) < total;
                 let info = RedisConnectionInfo {
@@ -1711,7 +1729,8 @@ impl DbGateBackend for MockBackend {
                     tls_active: tls,
                     tls_verified: tls_verify,
                     server_version: "Redis 7.4.1 (Mock)".into(),
-                    db_size: total,
+                    db_size,
+                    db_size_known,
                     ssh_tunnel: ssh_tunnel.map(|s| SshTunnelInfo {
                         host: s.host,
                         port: s.port.unwrap_or(22),
@@ -1924,6 +1943,7 @@ impl DbGateBackend for MockBackend {
                     .insert(connection_id.clone(), db_idx.to_string());
                 let all_keys = Self::redis_entries(&state);
                 let total = all_keys.len() as u64;
+                let (db_size, db_size_known) = self.take_next_redis_connect_db_size(total);
                 let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
                 let has_more = (page_keys.len() as u64) < total;
                 let info = RedisConnectionInfo {
@@ -1934,7 +1954,8 @@ impl DbGateBackend for MockBackend {
                     tls_active: profile.profile.tls.unwrap_or(profile.is_production),
                     tls_verified: profile.profile.tls_verify.unwrap_or(profile.is_production),
                     server_version: "Redis 7.4.1 (Mock)".into(),
-                    db_size: total,
+                    db_size,
+                    db_size_known,
                     ssh_tunnel: profile.profile.ssh_tunnel.map(|s| SshTunnelInfo {
                         host: s.host,
                         port: s.port,
@@ -2067,6 +2088,7 @@ impl DbGateBackend for MockBackend {
                     let db_idx = database.parse::<i64>().unwrap_or(0);
                     let all_keys = Self::redis_entries(&state);
                     let total = all_keys.len() as u64;
+                    let (db_size, db_size_known) = self.take_next_redis_connect_db_size(total);
                     let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
                     let has_more = (page_keys.len() as u64) < total;
                     let info = RedisConnectionInfo {
@@ -2077,7 +2099,8 @@ impl DbGateBackend for MockBackend {
                         tls_active: is_production,
                         tls_verified: is_production,
                         server_version: "Redis 7.4.1 (Mock)".into(),
-                        db_size: total,
+                        db_size,
+                        db_size_known,
                         ssh_tunnel: None,
                         ssl_certs: None,
                     };
@@ -2208,6 +2231,7 @@ impl DbGateBackend for MockBackend {
                 let db_idx = database.parse::<i64>().unwrap_or(0);
                 let all_keys = Self::redis_entries(&state);
                 let total = all_keys.len() as u64;
+                let (db_size, db_size_known) = self.take_next_redis_connect_db_size(total);
                 let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
                 let has_more = (page_keys.len() as u64) < total;
                 let tls_active = endpoint.ssl_mode.as_deref() != Some("plain");
@@ -2220,7 +2244,8 @@ impl DbGateBackend for MockBackend {
                     tls_active,
                     tls_verified,
                     server_version: "Redis 7.4.1 (Mock)".into(),
-                    db_size: total,
+                    db_size,
+                    db_size_known,
                     ssh_tunnel,
                     ssl_certs,
                 };

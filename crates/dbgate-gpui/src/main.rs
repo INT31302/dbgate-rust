@@ -3229,6 +3229,7 @@ mod tests {
             tls_verified: false,
             server_version: "7.4.1".into(),
             db_size: 100,
+            db_size_known: true,
             ssh_tunnel: None,
             ssl_certs: None,
         };
@@ -12941,6 +12942,15 @@ mod tests {
                 .iter()
                 .any(|k| k.key == "session:reloadfail:set")
         );
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .collect_finder_items("session:reloadfail:set")
+                .iter()
+                .any(|item| {
+                    item.connection_id == "conn-prof-cache-redis"
+                        && item.name == "session:reloadfail:set"
+                })
+        }));
 
         vcx.update(|window, cx| {
             mut_tab.update(cx, |v, cx| {
@@ -13010,10 +13020,21 @@ mod tests {
         }
         vcx.run_until_parked();
 
-        // Shared session & Sidebar MUST immediately be marked keys_stale = true.
+        // Shared session & Sidebar MUST immediately be marked keys_stale = true,
+        // and Object Finder MUST immediately exclude stale keys for this Redis session.
         let (_, _, wb_stale_after_fail, sb_stale_after_fail) = read_shared_snapshot(vcx);
         assert!(wb_stale_after_fail);
         assert!(sb_stale_after_fail);
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .collect_finder_items("")
+                .iter()
+                .all(|item| item.connection_id != "conn-prof-cache-redis")
+                && wb
+                    .read(cx)
+                    .collect_finder_items("session:reloadfail:set")
+                    .is_empty()
+        }));
 
         // 3. Releasing sibling_tab's OLDER unfiltered scan MUST be ignored and MUST NOT clear keys_stale!
         stale_scan_gate.release();
@@ -13028,8 +13049,15 @@ mod tests {
         let (_, _, wb_stale_after_old_scan, sb_stale_after_old_scan) = read_shared_snapshot(vcx);
         assert!(wb_stale_after_old_scan);
         assert!(sb_stale_after_old_scan);
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .collect_finder_items("")
+                .iter()
+                .all(|item| item.connection_id != "conn-prof-cache-redis")
+        }));
 
-        // 4. A fresh unfiltered scan started AFTER the mutation clears keys_stale and syncs deletion.
+        // 4. A fresh unfiltered scan started AFTER the mutation clears keys_stale, syncs deletion,
+        //    and restores surviving keys to Object Finder without reintroducing the deleted key.
         vcx.update(|window, cx| {
             sibling_tab.update(cx, |v, cx| v.scan_keys(true, window, cx));
         });
@@ -13046,6 +13074,19 @@ mod tests {
         assert!(!sb_stale_fresh);
         assert_eq!(db_size_fresh, db_size_before - 1);
         assert!(keys_fresh.iter().all(|k| k.key != "session:reloadfail:set"));
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .collect_finder_items("session:user:1042")
+                .iter()
+                .any(|item| {
+                    item.connection_id == "conn-prof-cache-redis"
+                        && item.name == "session:user:1042"
+                })
+                && wb
+                    .read(cx)
+                    .collect_finder_items("session:reloadfail:set")
+                    .is_empty()
+        }));
 
         // 5. Missing-preview outcome (preview: None, reload_error: None) also invalidates stale
         //    sibling scans and marks keys_stale = true.
@@ -13115,6 +13156,12 @@ mod tests {
         let (_, _, wb_stale_missing, sb_stale_missing) = read_shared_snapshot(vcx);
         assert!(wb_stale_missing);
         assert!(sb_stale_missing);
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .collect_finder_items("")
+                .iter()
+                .all(|item| item.connection_id != "conn-prof-cache-redis")
+        }));
     }
 
     #[gpui::test]
@@ -13363,5 +13410,553 @@ mod tests {
         }
         vcx.run_until_parked();
         assert_eq!(read_db_sizes(vcx), (42, 42, 42));
+    }
+
+    #[gpui::test]
+    fn redis_single_page_unfiltered_scan_without_dbsize_blocks_older_filtered_scan_db_size(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::{ConnectSession, RedisKeyEntry, RedisKeyType, RedisScanPage};
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().is_empty()
+                || wb.read(cx).redis_views()[0].read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let _tab_b_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_console_tab_for_connection("conn-prof-cache-redis", window, cx)
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().len() < 2
+                || wb.read(cx).redis_views()[1].read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let views = vcx.update(|_, cx| wb.read(cx).redis_views());
+        let tab_a = views[0].clone();
+        let tab_b = views[1].clone();
+
+        let read_db_state = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let wb_state = wb
+                    .read(cx)
+                    .sessions()
+                    .iter()
+                    .find_map(|s| match s {
+                        ConnectSession::Redis {
+                            connection_id,
+                            info,
+                            ..
+                        } if connection_id == "conn-prof-cache-redis" => {
+                            Some((info.db_size, info.db_size_known))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let sb_state = wb
+                    .read(cx)
+                    .sidebar_sessions(cx)
+                    .into_iter()
+                    .find_map(|s| match s {
+                        ConnectSession::Redis {
+                            connection_id,
+                            info,
+                            ..
+                        } if connection_id == "conn-prof-cache-redis" => {
+                            Some((info.db_size, info.db_size_known))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                (wb_state, sb_state)
+            })
+        };
+
+        // 1. Tab A starts an OLDER filtered scan (DBSIZE Ok = 100), gated in flight.
+        let gate_older_filtered = AsyncGate::new();
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: Some(gate_older_filtered.clone()),
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "session:user:1042".into(),
+                        key_type: RedisKeyType::Hash,
+                        ttl_seconds: Some(300),
+                    }],
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 100,
+                    total_db_keys_known: true,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            tab_a.update(cx, |v, cx| {
+                v.set_pattern("session:*", window, cx);
+                v.scan_keys(true, window, cx);
+            });
+        });
+        gate_older_filtered.wait_until_entered(vcx);
+
+        // 2. Tab B starts a NEWER complete single-page unfiltered scan with DBSIZE denied
+        //    (has_more = false, total_db_keys_known = false) and finishes FIRST.
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![
+                        RedisKeyEntry {
+                            key: "k1".into(),
+                            key_type: RedisKeyType::String,
+                            ttl_seconds: None,
+                        },
+                        RedisKeyEntry {
+                            key: "k2".into(),
+                            key_type: RedisKeyType::String,
+                            ttl_seconds: None,
+                        },
+                        RedisKeyEntry {
+                            key: "k3".into(),
+                            key_type: RedisKeyType::String,
+                            ttl_seconds: None,
+                        },
+                    ],
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 3,
+                    total_db_keys_known: false,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            tab_b.update(cx, |v, cx| {
+                v.set_pattern("*", window, cx);
+                v.scan_keys(true, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| tab_b.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        assert_eq!(read_db_state(vcx), ((3, true), (3, true)));
+        assert_eq!(
+            vcx.update(|_, cx| {
+                let b = tab_b.read(cx);
+                (b.total_db_keys(), b.total_db_keys_known())
+            }),
+            (3, true)
+        );
+
+        // 3. Release Tab A's OLDER filtered scan (DBSIZE = 100, known = true):
+        //    MUST be ignored because Tab B already advanced redis_shared_db_size_applied_seq!
+        gate_older_filtered.release();
+        gate_older_filtered.wait_until_completed(vcx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| tab_a.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        assert_eq!(read_db_state(vcx), ((3, true), (3, true)));
+        assert_eq!(
+            vcx.update(|_, cx| {
+                wb.read(cx)
+                    .sidebar_redis_summary_label("conn-prof-cache-redis", cx)
+            }),
+            Some("db0 · 3 keys".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn redis_initial_connect_with_unknown_db_size_shows_unknown_until_resolved(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::{ConnectSession, RedisKeyEntry, RedisKeyType, RedisScanPage};
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        harness
+            .fake_live_mode
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).profiles().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Seed a deletable Set key so we can verify KeyMutated while db_size_known == false.
+        vcx.update(|_, cx| {
+            TokioBridge::global(cx).handle().block_on(async {
+                harness
+                    .inner
+                    .seed_redis_set("session:unknown:set", vec!["only_member".into()])
+                    .await;
+            });
+        });
+
+        // 1. Connect a Redis session where DBSIZE is denied and has_more == true.
+        harness.inner.set_next_redis_connect_db_size_known(false);
+        let initial_session = vcx.update(|_, cx| {
+            TokioBridge::global(cx)
+                .handle()
+                .block_on(harness.connect_saved_connection("prof-dev-redis", None, None))
+                .expect("connect_saved_connection must succeed")
+        });
+        match &initial_session {
+            ConnectSession::Redis {
+                info,
+                keys,
+                has_more,
+                ..
+            } => {
+                assert_eq!(info.db, 1);
+                assert_eq!(info.db_size, 0);
+                assert!(!info.db_size_known);
+                assert!(!keys.is_empty());
+                assert!(*has_more);
+            }
+            _ => panic!("expected Redis session"),
+        }
+
+        let initial_scan_gate = AsyncGate::new();
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: Some(initial_scan_gate.clone()),
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![
+                        RedisKeyEntry {
+                            key: "session:unknown:set".into(),
+                            key_type: RedisKeyType::Set,
+                            ttl_seconds: None,
+                        },
+                        RedisKeyEntry {
+                            key: "session:user:1042".into(),
+                            key_type: RedisKeyType::Hash,
+                            ttl_seconds: Some(300),
+                        },
+                    ],
+                    cursor: 2,
+                    has_more: true,
+                    total_db_keys: 0,
+                    total_db_keys_known: false,
+                    elapsed_ms: 1,
+                }),
+            });
+
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.on_session_connected(initial_session, window, cx);
+            });
+        });
+        initial_scan_gate.wait_until_entered(vcx);
+
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+        let read_state = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let wb_info = wb
+                    .read(cx)
+                    .sessions()
+                    .iter()
+                    .find_map(|s| match s {
+                        ConnectSession::Redis {
+                            connection_id,
+                            info,
+                            ..
+                        } if connection_id == "conn-prof-dev-redis" => {
+                            Some((info.db, info.db_size, info.db_size_known))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let sb_info = wb
+                    .read(cx)
+                    .sidebar_sessions(cx)
+                    .into_iter()
+                    .find_map(|s| match s {
+                        ConnectSession::Redis {
+                            connection_id,
+                            info,
+                            ..
+                        } if connection_id == "conn-prof-dev-redis" => {
+                            Some((info.db, info.db_size, info.db_size_known))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let sb_label = wb
+                    .read(cx)
+                    .sidebar_redis_summary_label("conn-prof-dev-redis", cx)
+                    .unwrap();
+                let v = view.read(cx);
+                let visible_count = v.keys().len();
+                (
+                    wb_info,
+                    sb_info,
+                    sb_label,
+                    v.total_db_keys(),
+                    v.total_db_keys_known(),
+                    v.key_browser_header_label(),
+                    v.key_list_subtitle(visible_count),
+                )
+            })
+        };
+
+        // Even before the initial scan finishes, session, sidebar, and browser all reflect unknown total.
+        let (wb_info, sb_info, sb_label, br_total, br_known, br_header, br_sub) = read_state(vcx);
+        assert_eq!(wb_info, (1, 0, false));
+        assert_eq!(sb_info, (1, 0, false));
+        assert_eq!(sb_label, "db1 · ? keys");
+        assert_eq!(br_total, 0);
+        assert!(!br_known);
+        assert_eq!(br_header, "키 브라우저 (?)");
+        assert!(br_sub.starts_with("DB ?개 중 "));
+
+        // Release initial partial scan (has_more = true, total_db_keys_known = false):
+        // must stay unknown and never report known 0!
+        initial_scan_gate.release();
+        initial_scan_gate.wait_until_completed(vcx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, br_total, br_known, br_header, br_sub) = read_state(vcx);
+        assert_eq!(wb_info, (1, 0, false));
+        assert_eq!(sb_info, (1, 0, false));
+        assert_eq!(sb_label, "db1 · ? keys");
+        assert_eq!(br_total, 0);
+        assert!(!br_known);
+        assert_eq!(br_header, "키 브라우저 (?)");
+        assert!(br_sub.starts_with("DB ?개 중 2개 로드"));
+
+        // 2. Deleting a key while db_size_known == false keeps db_size_known == false.
+        let post_mut_scan_gate = AsyncGate::new();
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: Some(post_mut_scan_gate.clone()),
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "session:user:1042".into(),
+                        key_type: RedisKeyType::Hash,
+                        ttl_seconds: Some(300),
+                    }],
+                    cursor: 1,
+                    has_more: true,
+                    total_db_keys: 0,
+                    total_db_keys_known: false,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.submit_set_remove("only_member".into(), window, cx);
+            });
+        });
+        post_mut_scan_gate.wait_until_entered(vcx);
+
+        let (wb_info, sb_info, sb_label, _, br_known, _, _) = read_state(vcx);
+        assert_eq!(wb_info, (1, 0, false));
+        assert_eq!(sb_info, (1, 0, false));
+        assert_eq!(sb_label, "db1 · ? keys");
+        assert!(!br_known);
+
+        post_mut_scan_gate.release();
+        post_mut_scan_gate.wait_until_completed(vcx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        // 3. Filtered scan with DBSIZE Ok (even total_db_keys == 0) flips db_size_known to true
+        //    and re-renders Sidebar + Browser cleanly!
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: Vec::new(),
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 0,
+                    total_db_keys_known: true,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_pattern("empty:*", window, cx);
+                v.scan_keys(true, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, br_total, br_known, br_header, br_sub) = read_state(vcx);
+        assert_eq!(wb_info, (1, 0, true));
+        assert_eq!(sb_info, (1, 0, true));
+        assert_eq!(sb_label, "db1 · 0 keys");
+        assert_eq!(br_total, 0);
+        assert!(br_known);
+        assert_eq!(br_header, "키 브라우저 (0)");
+        assert!(br_sub.starts_with("DB 0개 중 0개 로드"));
+
+        // 4. Switching DB with DBSIZE denied resets db_size_known to false, then a complete
+        //    single-page unfiltered scan resolves db_size_known to true with exact live key count.
+        harness.inner.set_next_redis_connect_db_size_known(false);
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "db2:partial".into(),
+                        key_type: RedisKeyType::String,
+                        ttl_seconds: None,
+                    }],
+                    cursor: 1,
+                    has_more: true,
+                    total_db_keys: 0,
+                    total_db_keys_known: false,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_pattern("*", window, cx);
+                v.request_switch_db(2, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).is_connection_switching("conn-prof-dev-redis")
+                || view.read(cx).current_db() != 2
+                || view.read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, _, br_known, br_header, _) = read_state(vcx);
+        assert_eq!(wb_info, (2, 0, false));
+        assert_eq!(sb_info, (2, 0, false));
+        assert_eq!(sb_label, "db2 · ? keys");
+        assert!(!br_known);
+        assert_eq!(br_header, "키 브라우저 (?)");
+
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![
+                        RedisKeyEntry {
+                            key: "a".into(),
+                            key_type: RedisKeyType::String,
+                            ttl_seconds: None,
+                        },
+                        RedisKeyEntry {
+                            key: "b".into(),
+                            key_type: RedisKeyType::String,
+                            ttl_seconds: None,
+                        },
+                        RedisKeyEntry {
+                            key: "c".into(),
+                            key_type: RedisKeyType::String,
+                            ttl_seconds: None,
+                        },
+                    ],
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 0,
+                    total_db_keys_known: false,
+                    elapsed_ms: 1,
+                }),
+            });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.scan_keys(true, window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (wb_info, sb_info, sb_label, br_total, br_known, br_header, br_sub) = read_state(vcx);
+        assert_eq!(wb_info, (2, 3, true));
+        assert_eq!(sb_info, (2, 3, true));
+        assert_eq!(sb_label, "db2 · 3 keys");
+        assert_eq!(br_total, 3);
+        assert!(br_known);
+        assert_eq!(br_header, "키 브라우저 (3)");
+        assert!(br_sub.starts_with("DB 3개 중 3개 로드"));
     }
 }
