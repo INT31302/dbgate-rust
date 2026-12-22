@@ -9601,4 +9601,436 @@ mod tests {
             unsaved_draft
         );
     }
+
+    #[gpui::test]
+    fn sidebar_redis_recovery_scan_disconnect_retains_ttl_only_modified_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::{RedisKeyEntry, RedisKeyType, RedisScanPage};
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::PendingRedisLocalAction;
+        use dbgate_gpui::ui::workbench::PendingGuardAction;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().is_empty()
+                || wb.read(cx).redis_views()[0].read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let filtered_tab_id = vcx.update(|_, cx| wb.read(cx).active_tab_id().unwrap().to_owned());
+        let ttl_tab_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_console_tab_for_connection("conn-prof-cache-redis", window, cx)
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().len() < 2
+                || wb.read(cx).redis_views()[1].read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let views = vcx.update(|_, cx| wb.read(cx).redis_views());
+        let filtered_tab = views[0].clone();
+        let ttl_tab = views[1].clone();
+
+        // Mark shared keys stale via a non-disconnecting unfiltered scan failure on filtered_tab.
+        harness
+            .redis_scan_queue
+            .lock()
+            .unwrap()
+            .push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Err(CommandError::redis_command(
+                    Some("NOPERM".into()),
+                    "temporary scan denial",
+                )),
+            });
+        vcx.update(|window, cx| {
+            filtered_tab.update(cx, |v, cx| v.scan_keys(true, window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            filtered_tab.read(cx).is_loading() || !read_shared_state_stale(wb.read(cx), cx)
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vcx.update(|_, cx| read_shared_state_stale(wb.read(cx), cx)));
+
+        // Load a key in ttl_tab and edit ONLY ttl_input (no string or collection edits).
+        vcx.update(|window, cx| {
+            ttl_tab.update(cx, |v, cx| {
+                v.select_key("rate:api:checkout".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            ttl_tab.read(cx).is_loading_detail()
+                || ttl_tab
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let original_ttl = vcx.update(|_, cx| ttl_tab.read(cx).ttl_input_text(cx));
+        assert!(!vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(!vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_draft(cx)));
+
+        // Whitespace padding around the loaded TTL does not falsely trigger dirty state.
+        vcx.update(|window, cx| {
+            ttl_tab.update(cx, |v, cx| {
+                v.set_ttl_input_text(format!(" {original_ttl} "), window, cx);
+            });
+        });
+        assert!(!vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(!vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_draft(cx)));
+
+        // Typing a different TTL value flags ONLY the TTL draft as unsaved.
+        let edited_ttl = if original_ttl == "777" { "888" } else { "777" };
+        vcx.update(|window, cx| {
+            ttl_tab.update(cx, |v, cx| {
+                v.set_ttl_input_text(edited_ttl, window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(!vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_string_draft(cx)));
+        assert!(!vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_collection_draft(cx)));
+        assert!(vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_draft(cx)));
+        assert_eq!(vcx.update(|_, cx| ttl_tab.read(cx).dirty_count(cx)), 1);
+
+        // Local key switching is guarded while a TTL-only draft is unsaved.
+        vcx.update(|window, cx| {
+            ttl_tab.update(cx, |v, cx| {
+                v.select_key("session:user:1042".into(), window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| ttl_tab.read(cx).pending_local_action().cloned()),
+            Some(PendingRedisLocalAction::SelectKey(
+                "session:user:1042".into()
+            ))
+        );
+        vcx.update(|_, cx| {
+            ttl_tab.update(cx, |v, cx| v.cancel_pending_local_action(cx));
+        });
+
+        // Queue: (1) filtered_tab's filtered "session:*" scan succeeds -> emits FilteredScanSucceeded
+        //        (2) sidebar recovery unfiltered scan fails with disconnected=true!
+        {
+            let mut q = harness.redis_scan_queue.lock().unwrap();
+            q.push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Page(RedisScanPage {
+                    keys: vec![RedisKeyEntry {
+                        key: "session:user:1042".into(),
+                        key_type: RedisKeyType::Hash,
+                        ttl_seconds: Some(300),
+                    }],
+                    cursor: 0,
+                    has_more: false,
+                    total_db_keys: 1,
+                    elapsed_ms: 1,
+                }),
+            });
+            q.push_back(RedisScanBehavior {
+                gate: None,
+                outcome: RedisScanOutcome::Err(CommandError::connection_closed(
+                    Some("ECONNRESET".into()),
+                    "Redis 서버 연결이 끊어졌습니다.",
+                )),
+            });
+        }
+
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| app.select_tab(&filtered_tab_id, cx));
+            filtered_tab.update(cx, |v, cx| {
+                v.set_pattern("session:*", window, cx);
+                v.scan_keys(true, window, cx);
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx)
+                .sessions()
+                .iter()
+                .any(|s| s.connection_id() == "conn-prof-cache-redis")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        // Dead Redis session is removed, clean filtered tab is closed, and TTL-only dirty tab survives!
+        assert!(vcx.update(|_, cx| {
+            !wb.read(cx)
+                .sessions()
+                .iter()
+                .any(|s| s.connection_id() == "conn-prof-cache-redis")
+        }));
+        let open_tabs = vcx.update(|_, cx| wb.read(cx).open_tab_ids());
+        assert!(!open_tabs.is_empty());
+        assert!(!open_tabs.contains(&filtered_tab_id));
+        assert!(open_tabs.contains(&ttl_tab_id));
+        assert!(vcx.update(|_, cx| ttl_tab.read(cx).is_disconnected()));
+        assert!(vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_draft(cx)));
+        assert_eq!(
+            vcx.update(|_, cx| ttl_tab.read(cx).ttl_input_text(cx)),
+            edited_ttl
+        );
+
+        // Closing the retained disconnected tab triggers the unsaved guard until discarded.
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(app.request_close_tab(&ttl_tab_id, cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::CloseTab {
+                        tab_id: ttl_tab_id.clone()
+                    })
+                );
+                app.cancel_pending_guard(cx);
+            });
+        });
+
+        // Discarding the draft restores the loaded TTL and clears dirty state cleanly.
+        vcx.update(|window, cx| {
+            ttl_tab.update(cx, |v, cx| v.discard_draft(window, cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| ttl_tab.read(cx).ttl_input_text(cx)),
+            original_ttl
+        );
+        assert!(!vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(!vcx.update(|_, cx| ttl_tab.read(cx).has_unsaved_draft(cx)));
+
+        // Closing the tab now succeeds immediately without confirmation.
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(!app.request_close_tab(&ttl_tab_id, cx));
+            });
+        });
+        assert!(vcx.update(|_, cx| !wb.read(cx).open_tab_ids().contains(&ttl_tab_id)));
+    }
+
+    #[gpui::test]
+    fn redis_ttl_draft_tracking_across_mutation_reload_failures_and_non_ttl_writes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::workbench::PendingGuardAction;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let redis_tab_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_browser_tab_for_connection(
+                    "conn-prof-cache-redis",
+                    Some("rate:api:checkout".into()),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 1. Committed TTL-only mutation with reload failure must NOT stay falsely dirty.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_ttl_input_text("420", window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        *harness.redis_mutate_reload_error_next.lock().unwrap() = Some(CommandError::redis_command(
+            Some("NOPERM".into()),
+            "NOPERM get denied after expire",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("rate:api:checkout".into(), 420, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "420");
+        assert!(
+            !vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)),
+            "already-committed TTL must not be falsely flagged unsaved on reload failure"
+        );
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+
+        // Refresh cleanly to restore key_detail (TTL 420).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.request_refresh(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail() || view.read(cx).key_detail().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "420");
+
+        // 2. PERSIST (-1) with missing preview reload failure clears ttl_input and stays clean.
+        harness
+            .redis_mutate_missing_preview_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("rate:api:checkout".into(), -1, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "");
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+
+        // Refresh cleanly to restore key_detail (persistent key, ttl_input == "").
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.request_refresh(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail() || view.read(cx).key_detail().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "");
+
+        // 3. Unsubmitted TTL edit survives a successful non-TTL mutation (StringSet).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_ttl_input_text("888", window, cx);
+                v.set_string_editor_text("updated-string-keeping-ttl-draft", window, cx);
+                v.submit_string_save(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating() || view.read(cx).is_loading())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "888");
+
+        // 4. Unsubmitted TTL edit ALSO survives a non-TTL mutation whose detail reload disconnects!
+        *harness.redis_mutate_reload_error_next.lock().unwrap() = Some(
+            CommandError::connection_closed(None, "connection dropped after StringSet"),
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_ttl_input_text("999", window, cx);
+                v.set_string_editor_text("committed-before-disconnect-reload", window, cx);
+                v.submit_string_save(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating() || !view.read(cx).is_disconnected())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        // String write committed, key_detail is cleared, yet the unsubmitted TTL draft keeps the tab open!
+        assert!(vcx.update(|_, cx| wb.read(cx).open_tab_ids().contains(&redis_tab_id)));
+        assert!(vcx.update(|_, cx| view.read(cx).is_disconnected()));
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "999");
+
+        // Close guard protects the disconnected TTL-only draft until discarded.
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(app.request_close_tab(&redis_tab_id, cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::CloseTab {
+                        tab_id: redis_tab_id.clone()
+                    })
+                );
+                app.cancel_pending_guard(cx);
+            });
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.discard_draft(window, cx));
+        });
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "");
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+    }
 }
