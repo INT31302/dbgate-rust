@@ -23,6 +23,7 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 use tokio::time::{timeout, timeout_at, Instant};
 use url::Url;
+use zeroize::Zeroize;
 
 const MAX_STRING_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_SCAN_ROUNDTRIPS: usize = 20;
@@ -223,11 +224,18 @@ struct RedisSpec {
     ssl_certs: Option<LoadedSslCerts>,
 }
 
+impl Drop for RedisSpec {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.password {
+            pw.zeroize();
+        }
+    }
+}
+
 pub struct RedisSession {
     conn: MultiplexedConnection,
     ssh_tunnel: Option<Arc<SshTunnel>>,
     info: RedisConnectionInfo,
-    spec: RedisSpec,
     configured_db_count: Option<i64>,
     db_size: AtomicU64,
     closed: AtomicBool,
@@ -284,17 +292,17 @@ pub(crate) struct ExtractedRedisProfile {
 pub(crate) fn extract_profile_parts(
     input: &RedisConnectInput,
 ) -> Result<ExtractedRedisProfile, CommandError> {
-    let (spec, normalized_ssl) = build_spec(input)?;
+    let (mut spec, normalized_ssl) = build_spec(input)?;
     let (ssl_certs, client_key_password) = match normalized_ssl {
         Some(norm) => (Some(norm.summary), norm.client_key_password),
         None => (None, None),
     };
     Ok(ExtractedRedisProfile {
-        host: spec.host,
+        host: std::mem::take(&mut spec.host),
         port: spec.port,
         db: spec.db,
-        username: spec.username,
-        password: spec.password,
+        username: spec.username.take(),
+        password: spec.password.take(),
         tls: spec.tls,
         tls_verify: spec.tls_verified,
         ssl_certs,
@@ -954,12 +962,12 @@ async fn open_with_spec(
         conn,
         ssh_tunnel,
         info,
-        spec,
         configured_db_count,
         db_size: AtomicU64::new(0),
         closed: AtomicBool::new(false),
         query_timeout: Duration::from_secs(QUERY_TIMEOUT_SECS),
     };
+    drop(spec);
 
     if probe_only {
         return Ok((session, None));
@@ -1069,7 +1077,6 @@ impl RedisSession {
             .await?;
 
         self.info.db = target_db;
-        self.spec.db = target_db;
         self.scan(None, Some(0), Some(DEFAULT_SCAN_COUNT)).await
     }
 
@@ -2087,7 +2094,6 @@ impl RedisSession {
 
         if let Some(db_num) = selected_db {
             self.info.db = db_num;
-            self.spec.db = db_num;
         }
 
         format_redis_value(last_value, command_count)

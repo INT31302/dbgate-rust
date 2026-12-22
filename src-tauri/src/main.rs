@@ -9,6 +9,7 @@ mod redis_db;
 mod ssh;
 mod ssl;
 mod updater;
+mod vault;
 
 use error::CommandError;
 use postgres::{

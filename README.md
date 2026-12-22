@@ -106,9 +106,9 @@ Manage PostgreSQL and Redis connections in one explorer tree. Edit values for fi
 ## Data storage and security
 
 - **Connection profiles** are stored in `~/Library/Application Support/org.dbgate.postgres/connections.json` with permissions set to `0600`. The file contains no passwords.
-- **Credentials** including passwords, SSH secrets, and certificate key passphrases are stored in **macOS Keychain** under `org.dbgate.tauri`.
+- **Credentials** including passwords, SSH secrets, and certificate key passphrases are stored in an AES-256-GCM encrypted vault (`secrets.enc`, `0600`) protected by a single 256-bit master key in **macOS Keychain** (`org.dbgate.tauri.vault`). Existing per-profile Keychain entries under `org.dbgate.tauri` are migrated automatically on first use.
 
-When deleting a connection in the app, you can also remove its credentials from Keychain.
+When deleting a connection in the app, its encrypted credentials are removed from the vault as well.
 
 ---
 
@@ -153,7 +153,7 @@ Upload the files from `src-tauri/target/release/bundle/release-assets/` to a Git
 
 ### GitHub Actions
 
-Pull requests to `main` run the web build and Rust tests on macOS. To prepare an Apple Silicon release, store the contents of the existing updater key in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. For an encrypted key, also set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+Pull requests to `main` run fast version checks, web builds, and core Rust tests on Linux (`ubuntu-latest`), while version tags (`v*.*.*`) and manual workflow runs (`workflow_dispatch`) also run the full macOS test suite on `macos-15`. To prepare an Apple Silicon release, store the contents of the existing updater key in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. For an encrypted key, also set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
 Push a tag matching both package versions (for example, `v0.1.1`). After tests pass, the workflow attaches the DMG, updater archive, signature and `latest.json` to a draft GitHub Release. Review the assets and publish the draft to make the update available.
 
