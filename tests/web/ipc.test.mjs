@@ -1,0 +1,457 @@
+import test, { describe, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_PG_SQL,
+  DEFAULT_REDIS_CMD,
+  ERROR_KINDS,
+  buildPgTableChangesInput,
+  buildTreeGroups,
+  computeContainerOrders,
+  countPgDirtyChanges,
+  ensurePgDatabases,
+  ensureRedisDatabases,
+  errorLabel,
+  formatErrorCode,
+  formatSslCertTag,
+  formatSslModeBadge,
+  formatTtl,
+  formatTtlShort,
+  invokeTauri,
+  isLocalHost,
+  isMacPlatform,
+  normalizeError,
+  quoteIdent,
+  resolveFkNavigationTargets,
+  sanitizeErrorMessage,
+  sortFolders,
+  sortProfiles,
+  sslCertIndicators,
+  sslCertSummaryTooltip,
+  sslModeTitle,
+  tlsStatusTooltip,
+} from '../../src/ipc.js';
+import { setLocale } from '../../src/i18n.js';
+
+const origWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+const origNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+afterEach(() => {
+  setLocale('ko');
+  if (origWindowDescriptor) {
+    Object.defineProperty(globalThis, 'window', origWindowDescriptor);
+  } else {
+    delete globalThis.window;
+  }
+  if (origNavigatorDescriptor) {
+    Object.defineProperty(globalThis, 'navigator', origNavigatorDescriptor);
+  } else {
+    delete globalThis.navigator;
+  }
+});
+
+describe('ipc.js — constants, error labels, codes, and sanitization', () => {
+  test('ERROR_KINDS contains all 12 canonical Rust ErrorKind snake_case variants', () => {
+    assert.deepEqual(
+      [...ERROR_KINDS].sort(),
+      [
+        'auth',
+        'connection',
+        'connection_closed',
+        'redis_command',
+        'sql',
+        'ssh_auth',
+        'ssh_connection',
+        'ssh_host_key',
+        'timeout',
+        'tls_certificate',
+        'tls_connection',
+        'validation',
+      ],
+    );
+    assert.ok(DEFAULT_PG_SQL.includes('SELECT'));
+    assert.equal(DEFAULT_REDIS_CMD, 'PING');
+
+    for (const kind of ERROR_KINDS) {
+      assert.ok(errorLabel(kind, 'ko').length > 0);
+      assert.ok(errorLabel(kind, 'en').length > 0);
+    }
+    assert.equal(errorLabel('unknown_kind', 'en'), 'Connection failed');
+  });
+
+  test('formatErrorCode prefixes SQLSTATE for Postgres and keeps raw code for Redis', () => {
+    assert.equal(formatErrorCode({ kind: 'sql', code: '22012' }, 'postgres'), 'SQLSTATE 22012');
+    assert.equal(formatErrorCode({ kind: 'redis_command', code: 'WRONGTYPE' }, 'postgres'), 'WRONGTYPE');
+    assert.equal(formatErrorCode({ kind: 'auth', code: 'WRONGPASS' }, 'redis'), 'WRONGPASS');
+    assert.equal(formatErrorCode({ kind: 'sql', code: null }, 'postgres'), '');
+    assert.equal(formatErrorCode(null), '');
+  });
+
+  test('isLocalHost, isMacPlatform, and quoteIdent', () => {
+    for (const local of ['', 'localhost', 'LOCALHOST.', '127.0.0.1', '::1', '[::1]']) {
+      assert.equal(isLocalHost(local), true, `expected local for ${local}`);
+    }
+    for (const remote of ['db.prod.internal', '10.0.0.12', '192.168.1.5']) {
+      assert.equal(isLocalHost(remote), false, `expected remote for ${remote}`);
+    }
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { platform: 'MacIntel', userAgent: 'Mozilla/5.0' },
+    });
+    assert.equal(isMacPlatform(), true);
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0' },
+    });
+    assert.equal(isMacPlatform(), false);
+
+    assert.equal(quoteIdent('order items'), '"order items"');
+    assert.equal(quoteIdent('a"b'), '"a""b"');
+    assert.equal(quoteIdent('한글_테이블'), '"한글_테이블"');
+  });
+
+  test('sanitizeErrorMessage redacts PG/Redis URIs and PEM private keys', () => {
+    const rawUri = 'failed connecting to postgresql://admin:SuperSecret!@db.example.com:5432/prod?sslmode=require';
+    const redEn = sanitizeErrorMessage(rawUri, 'en');
+    assert.ok(!redEn.includes('SuperSecret!'));
+    assert.ok(!redEn.includes('db.example.com'));
+    assert.ok(redEn.includes('[connection string redacted]'));
+
+    const rawRedis = 'error on rediss://:RedisPass99@redis.internal:6380/0';
+    const redKo = sanitizeErrorMessage(rawRedis, 'ko');
+    assert.ok(!redKo.includes('RedisPass99'));
+    assert.ok(redKo.includes('[연결 문자열 숨김]'));
+
+    const rawPem =
+      'parse failed:\n-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET_KEY_BODY\n-----END OPENSSH PRIVATE KEY-----\ndone';
+    const redPem = sanitizeErrorMessage(rawPem, 'en');
+    assert.ok(!redPem.includes('SECRET_KEY_BODY'));
+    assert.ok(redPem.includes('[private key redacted]'));
+
+    assert.equal(sanitizeErrorMessage('   ', 'en'), 'An unexpected error occurred.');
+  });
+});
+
+describe('ipc.js — normalizeError & invokeTauri', () => {
+  test('normalizeError handles structured CommandError objects and JSON-encoded strings', () => {
+    const structured = normalizeError(
+      {
+        kind: 'sql',
+        code: ' 23505 ',
+        message: 'duplicate key on postgres://u:pw@host/db',
+        disconnected: false,
+      },
+      'execute',
+      'postgres',
+      'en',
+    );
+    assert.equal(structured.kind, 'sql');
+    assert.equal(structured.code, '23505');
+    assert.equal(structured.disconnected, false);
+    assert.ok(!structured.message.includes('pw'));
+
+    const jsonStr = normalizeError(
+      JSON.stringify({ kind: 'ssh_auth', code: null, message: 'bad key', disconnected: true }),
+      'connect',
+      'postgres',
+      'en',
+    );
+    assert.deepEqual(jsonStr, { kind: 'ssh_auth', code: null, message: 'bad key', disconnected: true });
+
+    const unknownKind = normalizeError(
+      { kind: 'future_kind', message: 'oops', disconnected: false },
+      'connect',
+      'postgres',
+      'en',
+    );
+    assert.equal(unknownKind.kind, 'connection');
+  });
+
+  test('normalizeError classifies plain string and Error fallbacks across commands and engines', () => {
+    assert.equal(normalizeError('SSH host key mismatch', 'connect', 'postgres', 'en').kind, 'ssh_host_key');
+    assert.equal(normalizeError('SSH key passphrase failed', 'connect', 'postgres', 'en').kind, 'ssh_auth');
+    assert.equal(normalizeError('SSH tunnel broken', 'connect', 'postgres', 'en').kind, 'ssh_connection');
+    assert.equal(normalizeError('query timed out', 'execute', 'postgres', 'en').kind, 'timeout');
+    assert.equal(normalizeError('connection closed by peer', 'execute', 'postgres', 'en').kind, 'connection_closed');
+    assert.equal(normalizeError('invalid certificate chain', 'connect', 'postgres', 'en').kind, 'tls_certificate');
+    assert.equal(normalizeError('TLS handshake failed', 'connect', 'postgres', 'en').kind, 'tls_connection');
+    assert.equal(normalizeError('WRONGPASS invalid password', 'connect', 'redis', 'en').kind, 'auth');
+    assert.equal(normalizeError('syntax error', 'execute', 'postgres', 'en').kind, 'sql');
+    assert.equal(normalizeError('WRONGTYPE op', 'redis_execute', 'redis', 'en').kind, 'redis_command');
+    assert.equal(normalizeError('bad path', 'save_connection', 'postgres', 'en').kind, 'validation');
+
+    // Desktop-only error never disconnects
+    const desktopOnly = normalizeError(
+      new Error('Open this screen in the DbGate.rs desktop app.'),
+      'connect',
+      'postgres',
+      'en',
+    );
+    assert.equal(desktopOnly.kind, 'validation');
+    assert.equal(desktopOnly.disconnected, false);
+
+    // Korean localized heuristic keywords map to matching ErrorKinds
+    assert.equal(normalizeError('알 수 없는 호스트 키입니다', 'connect', 'postgres', 'ko').kind, 'ssh_host_key');
+    assert.equal(normalizeError('SSH 개인 키를 읽지 못했습니다', 'connect', 'postgres', 'ko').kind, 'ssh_auth');
+    assert.equal(normalizeError('터널 연결이 끊김', 'connect', 'postgres', 'ko').kind, 'ssh_connection');
+    assert.equal(normalizeError('요청 시간 초과', 'execute', 'postgres', 'ko').kind, 'timeout');
+    assert.equal(normalizeError('서버 연결이 끊어졌습니다', 'execute', 'postgres', 'ko').kind, 'connection_closed');
+    assert.equal(normalizeError('신뢰할 수 없는 인증서', 'connect', 'postgres', 'ko').kind, 'tls_certificate');
+    assert.equal(normalizeError('비밀번호가 올바르지 않습니다', 'connect', 'postgres', 'ko').kind, 'auth');
+  });
+
+  test('invokeTauri propagates backend CommandError rejections intact', async () => {
+    const backendErr = {
+      kind: 'auth',
+      code: '28P01',
+      message: '인증 실패',
+      disconnected: true,
+    };
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __TAURI__: {
+          core: {
+            async invoke() {
+              throw backendErr;
+            },
+          },
+        },
+      },
+    });
+    await assert.rejects(() => invokeTauri('connect', { input: {} }), err => {
+      assert.deepEqual(err, backendErr);
+      return true;
+    });
+  });
+
+  test('invokeTauri forwards command and camelCase args to window.__TAURI__.core.invoke', async () => {
+    const calls = [];
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __TAURI__: {
+          core: {
+            async invoke(cmd, args) {
+              calls.push({ cmd, args });
+              return { ok: true, connectionId: 'conn-1' };
+            },
+          },
+        },
+      },
+    });
+
+    const result = await invokeTauri('pg_load_table_data', {
+      connectionId: 'conn-1',
+      schema: 'public',
+      name: 'order items',
+      limit: 100,
+      quickFilter: '한글',
+    });
+    assert.deepEqual(result, { ok: true, connectionId: 'conn-1' });
+    assert.deepEqual(calls, [
+      {
+        cmd: 'pg_load_table_data',
+        args: {
+          connectionId: 'conn-1',
+          schema: 'public',
+          name: 'order items',
+          limit: 100,
+          quickFilter: '한글',
+        },
+      },
+    ]);
+  });
+
+  test('invokeTauri throws localized desktopOnly error when Tauri runtime is absent', async () => {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+    setLocale('en');
+    await assert.rejects(() => invokeTauri('list_workspace_layout'), {
+      message: 'Open this screen in the DbGate.rs desktop app.',
+    });
+    setLocale('ko');
+    await assert.rejects(() => invokeTauri('list_workspace_layout'), {
+      message: 'DbGate.rs 데스크톱 앱에서 이 화면을 열어 주세요.',
+    });
+  });
+});
+
+describe('ipc.js — databases, SSL badges, TTL formatting', () => {
+  test('ensurePgDatabases and ensureRedisDatabases deduplicate and sort', () => {
+    assert.deepEqual(ensurePgDatabases(['a', 'b', 'a', '', null], 'c'), ['c', 'a', 'b']);
+    assert.deepEqual(ensurePgDatabases(['a', 'b'], 'b'), ['a', 'b']);
+    assert.deepEqual(ensureRedisDatabases([2, '0', -1, 1.5, 2], 1), [0, 1, 2]);
+  });
+
+  test('SSL badge, cert indicators, and tooltip helpers', () => {
+    assert.equal(formatSslModeBadge('verify-full', 'en'), 'Mode: verify-full');
+    assert.equal(formatSslModeBadge('custom', 'en'), 'Mode: custom');
+    assert.ok(sslModeTitle('prefer', true, 'en').includes('TLS active'));
+    assert.ok(sslModeTitle('prefer', false, 'en').includes('plaintext'));
+
+    const certs = { caCertPath: '/tmp/ca.crt', clientCertPath: '/tmp/c.crt', clientKeyPath: '/tmp/c.key' };
+    assert.deepEqual(sslCertIndicators(certs, true), { hasCa: true, hasMtls: true });
+    assert.equal(formatSslCertTag(certs, true), 'CA · mTLS');
+    assert.equal(formatSslCertTag(certs, false), 'mTLS');
+    assert.equal(formatSslCertTag({ caCertPath: '/tmp/ca.crt' }, true), 'CA');
+    assert.equal(formatSslCertTag(null, true), '');
+
+    assert.ok(sslCertSummaryTooltip(certs, true, 'en').includes('/tmp/ca.crt'));
+    assert.ok(tlsStatusTooltip(true, certs, true, 'en').includes('mTLS: /tmp/c.crt'));
+    assert.equal(tlsStatusTooltip(false, certs, true, 'en'), 'Active transport: Plaintext (no TLS)');
+  });
+
+  test('formatTtl and formatTtlShort cover no-expiry, seconds, minutes, hours, and days', () => {
+    assert.equal(formatTtl(-1, 'en'), 'No expiry');
+    assert.equal(formatTtl(null, 'ko'), '만료 없음');
+    assert.equal(formatTtl(45, 'en'), '45s');
+    assert.equal(formatTtl(120, 'en'), '2m');
+    assert.equal(formatTtl(125, 'en'), '2m 5s');
+    assert.equal(formatTtl(7200, 'en'), '2h');
+    assert.equal(formatTtl(7320, 'en'), '2h 2m');
+    assert.equal(formatTtl(86400 * 2, 'en'), '2d');
+    assert.equal(formatTtl(86400 * 2 + 3600 * 3, 'ko'), '2일 3시간');
+
+    assert.equal(formatTtlShort(-1, 'en'), '∞');
+    assert.equal(formatTtlShort(30, 'en'), '30s');
+    assert.equal(formatTtlShort(90, 'en'), '1m');
+    assert.equal(formatTtlShort(3700, 'en'), '1h');
+    assert.equal(formatTtlShort(90000, 'ko'), '1일');
+  });
+});
+
+describe('ipc.js — dirty counting, tree grouping, ordering, and FK navigation', () => {
+  test('countPgDirtyChanges matches buildPgTableChangesInput counts across edge cases', () => {
+    assert.equal(countPgDirtyChanges(null, {}, [], []), 0);
+    const tableData = {
+      schema: 'public',
+      name: 't',
+      identityMode: 'primary_key',
+      columns: [
+        { name: 'id', editable: true },
+        { name: 'gen', editable: false },
+      ],
+      rows: [
+        { rowId: 'r1', identity: { kind: 'primary_key', values: ['1'] }, cells: ['1', 'g1'] },
+        { rowId: 'r2', identity: { kind: 'primary_key', values: ['2'] }, cells: ['2', 'g2'] },
+      ],
+    };
+    const stagedUpdates = {
+      r1: { id: { kind: 'value', value: '10' } },
+      // r2 is deleted, plus r_missing doesn't exist, plus non-editable-only map
+      r2: { id: { kind: 'value', value: '20' } },
+      r_missing: { id: { kind: 'value', value: '99' } },
+    };
+    const stagedDeletes = ['r2', 'r2', 'r_missing'];
+    const stagedInserts = [{ tempId: 'i1', values: {} }];
+
+    const payload = buildPgTableChangesInput(tableData, stagedUpdates, stagedDeletes, stagedInserts);
+    const total = payload.inserts.length + payload.updates.length + payload.deletes.length;
+    assert.equal(total, 3);
+    assert.equal(countPgDirtyChanges(tableData, stagedUpdates, stagedDeletes, stagedInserts), 3);
+
+    // Non-editable-only staged update yields 0 dirty changes
+    assert.equal(
+      countPgDirtyChanges(tableData, { r1: { gen: { kind: 'value', value: 'x' } } }, [], []),
+      0,
+    );
+  });
+
+  test('sortFolders, sortProfiles, buildTreeGroups, and computeContainerOrders', () => {
+    const folders = [
+      { id: 'f2', name: 'Staging', sortOrder: 1, updatedAt: 10 },
+      { id: 'f1', name: 'Prod', sortOrder: 0, updatedAt: 20 },
+    ];
+    assert.deepEqual(sortFolders(folders).map(f => f.id), ['f1', 'f2']);
+
+    const profiles = [
+      { id: 'p2', folderId: 'f1', sortOrder: 1, updatedAt: 10 },
+      { id: 'p1', folderId: 'f1', sortOrder: 0, updatedAt: 10 },
+      { id: 'p3', folderId: 'deleted-folder', sortOrder: 0, updatedAt: 5 },
+    ];
+    assert.deepEqual(sortProfiles(profiles).map(p => p.id), ['p3', 'p1', 'p2']);
+
+    const sessions = [
+      { id: 'conn-1', profileId: 'p1' },
+      { id: 'conn-adhoc', profileId: null, folderId: null, sortOrder: 0.5 },
+    ];
+    const groups = buildTreeGroups(sessions, profiles, folders);
+    assert.equal(groups.length, 3); // f1, f2, root
+    // p1 is connected so it appears once as 'connected', NOT duplicated as 'saved'
+    assert.deepEqual(
+      groups[0].entries.map(e => `${e.kind}:${e.id}`),
+      ['connected:conn-1', 'saved:p2'],
+    );
+    assert.deepEqual(groups[1].entries, []);
+    // p3 had orphaned folderId so it lands in root alongside conn-adhoc
+    assert.deepEqual(
+      groups[2].entries.map(e => `${e.kind}:${e.id}`),
+      ['saved:p3', 'connected:conn-adhoc'],
+    );
+
+    // computeContainerOrders assigns fractional orders to unsaved sessions between saved profiles
+    const { savedPlacements, unsavedOrders } = computeContainerOrders(
+      [
+        { id: 's-top', profileId: null },
+        { id: 'conn-1', profileId: 'p1' },
+        { id: 's-mid1', profileId: null },
+        { id: 's-mid2', profileId: null },
+        { id: 'p2', profileId: 'p2' },
+        { id: 's-tail', profileId: null },
+      ],
+      'f1',
+    );
+    assert.deepEqual(savedPlacements, [
+      { id: 'p1', folderId: 'f1', sortOrder: 0 },
+      { id: 'p2', folderId: 'f1', sortOrder: 1 },
+    ]);
+    assert.equal(unsavedOrders.get('s-top'), -0.5);
+    assert.ok(unsavedOrders.get('s-mid1') > 0 && unsavedOrders.get('s-mid1') < unsavedOrders.get('s-mid2'));
+    assert.ok(unsavedOrders.get('s-mid2') < 1);
+    assert.equal(unsavedOrders.get('s-tail'), 2);
+  });
+
+  test('resolveFkNavigationTargets supports composite FKs, staged updates, and NULL values', () => {
+    const tableData = {
+      columns: [{ name: 'tenant_id' }, { name: 'sku_code' }, { name: 'note' }],
+      foreignKeys: [
+        {
+          direction: 'outgoing',
+          constraintName: 'fk_comp',
+          localColumns: ['tenant_id', 'sku_code'],
+          targetSchema: 'public',
+          targetTable: 'composite_allocations',
+          targetColumns: ['tenant_id', 'sku_code'],
+        },
+      ],
+    };
+    const row = { rowId: 'r1', cells: ['10', 'SKU-1', 'ok'] };
+
+    // No FK on 'note'
+    assert.deepEqual(resolveFkNavigationTargets(tableData, row, 'note'), {
+      status: 'no_links',
+      links: [],
+    });
+
+    // Composite FK resolved with exact ordinality
+    const ready = resolveFkNavigationTargets(tableData, row, 'sku_code');
+    assert.equal(ready.status, 'ready');
+    assert.deepEqual(ready.links[0].filters, [
+      { column: 'tenant_id', operator: 'equals', value: '10' },
+      { column: 'sku_code', operator: 'equals', value: 'SKU-1' },
+    ]);
+
+    // Staged update overrides cell value
+    const staged = resolveFkNavigationTargets(tableData, row, 'tenant_id', {
+      r1: { sku_code: { kind: 'value', value: 'SKU-NEW' } },
+    });
+    assert.equal(staged.status, 'ready');
+    assert.equal(staged.links[0].filters[1].value, 'SKU-NEW');
+
+    // Staged NULL blocks navigation with null_value status
+    const nullRes = resolveFkNavigationTargets(tableData, row, 'tenant_id', {
+      r1: { sku_code: { kind: 'null' } },
+    });
+    assert.deepEqual(nullRes, { status: 'null_value', links: [] });
+  });
+});
