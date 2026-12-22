@@ -1,9 +1,19 @@
-# DbGate.rs
+<p align="center">
+  <img src="assets/logo.png" alt="DbGate.rs 로고" width="76" />
+</p>
 
-macOS용 경량 네이티브 **PostgreSQL & Redis** 데스크톱 클라이언트입니다.  
-Electron이나 Node.js 백엔드 없이 **Rust + Tauri 2** 단일 네이티브 바이너리로 동작해 실행이 빠르고 메모리 사용량이 적습니다.
+<h1 align="center">DbGate.rs</h1>
 
-> Lightweight native macOS desktop client for PostgreSQL and Redis built with Rust and Tauri 2 — no Electron or Node.js runtime required.
+<p align="center">
+  macOS용 경량 네이티브 <strong>PostgreSQL &amp; Redis</strong> 데스크톱 클라이언트<br />
+  <sub>Electron이나 Node.js 백엔드 없이 Rust + Tauri 2 단일 네이티브 바이너리로 동작합니다.</sub>
+</p>
+
+<p align="center">
+  <a href="https://github.com/INT31302/dbgate-rust/releases/latest"><strong>최신 버전 다운로드 (macOS DMG)</strong></a>
+</p>
+
+![DbGate.rs PostgreSQL 데이터 뷰어 및 통합 탐색기](assets/screenshot-postgres-data.png)
 
 ---
 
@@ -35,6 +45,20 @@ DbGate.rs는 **GitHub Releases 기반 자동 업데이트(OTA)** 를 지원합�
 - **자동 확인**: 앱 실행 시 백그라운드에서 새 버전을 자동으로 확인하며, 업데이트가 있으면 상단 바에 `↑ 업데이트 vX.Y.Z` 배지가 표시됩니다.
 - **수동 확인**: 상단 바의 버전 배지(`v0.1.0`)를 클릭하거나 macOS 메뉴 막대에서 **Dbgate-rs → Check for Updates…** 를 선택해 언제든 확인할 수 있습니다.
 - **안전한 설치**: 모든 업데이트 패키지는 다운로드 후 **Ed25519 전자 서명**을 검증한 뒤 적용되며, 저장하지 않은 테이블/키 편집 내용이 있으면 재시작 전에 저장 여부를 먼저 확인합니다.
+
+---
+
+## 화면 미리보기
+
+### SQL 편집기 & 쿼리 결과
+구문 강조 SQL 편집기, 선택 영역 실행(`⌘ Enter`), 결과 복사/내보내기 및 운영 환경 경고 배지를 한 화면에서 제공합니다.
+
+![DbGate.rs PostgreSQL SQL 편집기 및 쿼리 결과](assets/screenshot-postgres-sql.png)
+
+### Redis 키 탐색 & 인라인 편집
+PostgreSQL과 Redis 연결을 같은 탐색기 트리에서 동시에 관리하며, 5종 자료구조(`string`, `hash`, `list`, `set`, `zset`) 값과 TTL을 바로 편집할 수 있습니다.
+
+![DbGate.rs Redis 키 탐색 및 Hash 인라인 편집기](assets/screenshot-redis.png)
 
 ---
 

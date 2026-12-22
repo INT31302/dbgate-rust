@@ -5,10 +5,11 @@ const modePromises = new Map();
 
 async function ensureAceBase() {
   if (!aceBasePromise) {
-    aceBasePromise = Promise.all([
-      import('ace-builds/src-noconflict/ace'),
-      import('ace-builds/src-noconflict/theme-tomorrow_night'),
-    ]).then(([aceMod]) => aceMod.default || aceMod);
+    aceBasePromise = (async () => {
+      const aceMod = await import('ace-builds/src-noconflict/ace');
+      await import('ace-builds/src-noconflict/theme-tomorrow_night');
+      return aceMod.default || aceMod;
+    })();
   }
   return aceBasePromise;
 }
@@ -30,7 +31,8 @@ async function ensureMode(mode) {
 }
 
 export async function loadAce(mode = null) {
-  const [ace] = await Promise.all([ensureAceBase(), ensureMode(mode)]);
+  const ace = await ensureAceBase();
+  await ensureMode(mode);
   return ace;
 }
 
