@@ -80,9 +80,8 @@ pub struct LoadedClientTls {
 
 impl Drop for LoadedClientTls {
     fn drop(&mut self) {
-        for byte in &mut self.private_key_pkcs8_pem {
-            *byte = 0;
-        }
+        self.private_key_pkcs8_pem.fill(0);
+        std::hint::black_box(&self.private_key_pkcs8_pem);
     }
 }
 

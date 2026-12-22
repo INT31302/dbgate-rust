@@ -1132,25 +1132,30 @@ impl RedisSession {
             .run_bounded(false, async move {
                 let mut seen = HashSet::new();
                 let mut collected: Vec<String> = Vec::with_capacity(limit.min(256));
-                let mut batch_hint = limit.max(100);
+                let mut batch_hint = limit;
 
                 for _ in 0..MAX_SCAN_ROUNDTRIPS {
+                    let ask_count = if is_wildcard {
+                        limit.saturating_sub(collected.len()).max(1)
+                    } else {
+                        batch_hint
+                    };
                     let (next_cur, batch): (u64, Vec<String>) = redis::cmd("SCAN")
                         .arg(cur)
                         .arg("MATCH")
                         .arg(&pattern)
                         .arg("COUNT")
-                        .arg(batch_hint)
+                        .arg(ask_count)
                         .query_async(&mut conn)
                         .await?;
                     cur = next_cur;
                     let batch_matched = batch.len();
+                    // Keep every key returned by this SCAN step: Redis already advanced `cur`
+                    // past the entire bucket batch, so dropping trailing keys would skip them
+                    // across cursor-paginated `redis_scan` calls.
                     for key in batch {
                         if seen.insert(key.clone()) {
                             collected.push(key);
-                            if collected.len() >= limit {
-                                break;
-                            }
                         }
                     }
                     if cur == 0 || collected.len() >= limit {
@@ -1158,7 +1163,7 @@ impl RedisSession {
                     }
                     // Adaptively widen SCAN COUNT on sparse pattern searches (e.g. searching 1M keys).
                     if !is_wildcard && batch_matched < 16 {
-                        batch_hint = (batch_hint * 2).min(5000);
+                        batch_hint = batch_hint.saturating_mul(2).clamp(100, 5000);
                     }
                 }
 

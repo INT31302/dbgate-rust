@@ -1,0 +1,1180 @@
+//! End-to-end live integration tests exercising [`DbGateService`] directly against real
+//! PostgreSQL (`DBGATE_TEST_URL`) and Redis (`DBGATE_REDIS_TEST_URL`) instances.
+//!
+//! All tests use an isolated temporary config directory and an in-memory [`SecretStore`]
+//! so real user `~/.config` / `Application Support` files and OS Keychain entries are never touched.
+//! Run against the disposable Docker stack via:
+//! `node tests/run-functional-tests.mjs --live`
+
+use dbgate_core::{
+    export_pg_table_data, format_cell_display, validate_and_normalize_table_changes, CommandError,
+    ConnectInput, ConnectResponse, DbGateService, ErrorKind, ExportFormat, PgApplyChangesResult,
+    PgCellValue, PgDeleteRowInput, PgFilterOperator, PgIdentityMode, PgInsertRowInput,
+    PgRowIdentity, PgSortDirection, PgTableChangesInput, PgTableDataQueryOptions,
+    PgTableFilterInput, PgTableSortInput, PgUpdateRowInput, PostgresConnectInput,
+    ProfilePlacementInput, ProfileStore, RedisConnectInput, RedisKeyMutationInput,
+    RedisListPushPosition, ReorderConnectionsInput, SaveConnectionInput, SaveFolderInput,
+    SecretBundle, SecretStore, TruncationReason,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
+
+#[derive(Default)]
+struct InMemorySecretStore {
+    entries: Mutex<HashMap<String, SecretBundle>>,
+}
+
+impl SecretStore for InMemorySecretStore {
+    fn get(&self, profile_id: &str) -> Result<Option<SecretBundle>, CommandError> {
+        Ok(self.entries.lock().unwrap().get(profile_id).cloned())
+    }
+
+    fn set(&self, profile_id: &str, bundle: &SecretBundle) -> Result<(), CommandError> {
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(profile_id.to_owned(), bundle.clone());
+        Ok(())
+    }
+
+    fn delete(&self, profile_id: &str) -> Result<(), CommandError> {
+        self.entries.lock().unwrap().remove(profile_id);
+        Ok(())
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "dbgate_service_live_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("failed to create isolated temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Ensures `DBGATE_TAURI_CONFIG_DIR` cannot redirect `DbGateService` away from our isolated
+/// temp directory if the caller happens to have it set in the environment.
+struct IsolatedServiceEnv {
+    _temp_dir: TempDirGuard,
+    service: DbGateService,
+    profiles_file: PathBuf,
+}
+
+impl IsolatedServiceEnv {
+    fn new(label: &str) -> Self {
+        let temp_dir = TempDirGuard::new(label);
+        let dir_path = temp_dir.path().to_path_buf();
+        let store = ProfileStore::with_secret_store(Arc::new(InMemorySecretStore::default()));
+        // If DBGATE_TAURI_CONFIG_DIR is unset (normal test run), DbGateService uses `dir_path`.
+        // Note: live tests run with `--test-threads=1`, so checking env avoids unsafe mutation.
+        let service = DbGateService::with_profile_store(Some(dir_path.clone()), store);
+        let profiles_file = service
+            .resolve_profiles_path()
+            .expect("resolve_profiles_path should succeed");
+        assert!(
+            profiles_file.starts_with(&dir_path),
+            "DBGATE_TAURI_CONFIG_DIR must not override isolated test temp dir (got {})",
+            profiles_file.display()
+        );
+        Self {
+            _temp_dir: temp_dir,
+            service,
+            profiles_file,
+        }
+    }
+}
+
+struct ParsedPgUrl {
+    host: String,
+    port: u16,
+    database: String,
+    user: String,
+    password: Option<String>,
+}
+
+fn parse_pg_url(raw: &str) -> ParsedPgUrl {
+    let parsed = Url::parse(raw).expect("DBGATE_TEST_URL must be a valid PostgreSQL URI");
+    ParsedPgUrl {
+        host: parsed.host_str().unwrap_or("localhost").to_owned(),
+        port: parsed.port().unwrap_or(5432),
+        database: parsed.path().trim_start_matches('/').to_owned(),
+        user: parsed.username().to_owned(),
+        password: parsed.password().map(str::to_owned),
+    }
+}
+
+struct ParsedRedisUrl {
+    host: String,
+    port: u16,
+    db: i64,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+fn parse_redis_url(raw: &str) -> ParsedRedisUrl {
+    let parsed = Url::parse(raw).expect("DBGATE_REDIS_TEST_URL must be a valid Redis URI");
+    let username = if parsed.username().is_empty() {
+        None
+    } else {
+        Some(parsed.username().to_owned())
+    };
+    let db = parsed
+        .path()
+        .trim_start_matches('/')
+        .parse::<i64>()
+        .unwrap_or(0);
+    ParsedRedisUrl {
+        host: parsed.host_str().unwrap_or("127.0.0.1").to_owned(),
+        port: parsed.port().unwrap_or(6379),
+        db,
+        username,
+        password: parsed.password().map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_postgres_end_to_end() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+    let pg = parse_pg_url(&pg_url);
+
+    let env = IsolatedServiceEnv::new("pg");
+    let svc = &env.service;
+
+    // ------------------------------------------------------------------
+    // 1. Profile + Folder CRUD + Reorder + list_workspace_layout
+    // ------------------------------------------------------------------
+    let empty_layout = svc.list_workspace_layout().await.unwrap();
+    assert!(empty_layout.folders.is_empty());
+    assert!(empty_layout.profiles.is_empty());
+
+    let folder_prod = svc
+        .save_connection_folder(SaveFolderInput {
+            id: None,
+            name: "운영 환경".into(),
+            collapsed: Some(false),
+        })
+        .await
+        .unwrap();
+    let folder_dev = svc
+        .save_connection_folder(SaveFolderInput {
+            id: None,
+            name: "개발 환경".into(),
+            collapsed: Some(true),
+        })
+        .await
+        .unwrap();
+
+    // Update folder name + collapsed flag
+    let folder_prod_renamed = svc
+        .save_connection_folder(SaveFolderInput {
+            id: Some(folder_prod.id.clone()),
+            name: "프로덕션 DB".into(),
+            collapsed: Some(true),
+        })
+        .await
+        .unwrap();
+    assert_eq!(folder_prod_renamed.id, folder_prod.id);
+    assert_eq!(folder_prod_renamed.name, "프로덕션 DB");
+    assert!(folder_prod_renamed.collapsed);
+
+    let pg_profile = svc
+        .save_connection(SaveConnectionInput {
+            id: None,
+            name: Some("Live PG Primary".into()),
+            connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                host: pg.host.clone(),
+                port: Some(pg.port),
+                database: Some(pg.database.clone()),
+                user: pg.user.clone(),
+                password: pg.password.clone(),
+                ssl_mode: Some("prefer".into()),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            }),
+            folder_id: Some(folder_prod.id.clone()),
+            save_secrets: true,
+            keep_existing_secrets: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pg_profile.folder_id.as_deref(), Some(folder_prod.id.as_str()));
+    assert_eq!(pg_profile.has_saved_password, pg.password.is_some());
+
+    let secondary_profile = svc
+        .save_connection(SaveConnectionInput {
+            id: None,
+            name: Some("Secondary Slot".into()),
+            connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                host: pg.host.clone(),
+                port: Some(pg.port),
+                database: Some("mvp_secondary".into()),
+                user: pg.user.clone(),
+                password: None,
+                ssl_mode: Some("prefer".into()),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            }),
+            folder_id: Some(folder_dev.id.clone()),
+            save_secrets: false,
+            keep_existing_secrets: false,
+        })
+        .await
+        .unwrap();
+
+    // Verify connections.json on disk contains ZERO database passwords
+    if let Some(ref pw) = pg.password {
+        let on_disk = std::fs::read_to_string(&env.profiles_file).unwrap();
+        assert!(
+            !on_disk.contains(pw),
+            "connections.json must never persist plaintext secrets"
+        );
+    }
+
+    // Reorder folders and move profiles across folder/root
+    let reordered = svc
+        .reorder_connections(ReorderConnectionsInput {
+            folder_order: Some(vec![folder_dev.id.clone(), folder_prod.id.clone()]),
+            profile_placements: Some(vec![
+                ProfilePlacementInput {
+                    id: pg_profile.id.clone(),
+                    folder_id: None,
+                    sort_order: 0,
+                },
+                ProfilePlacementInput {
+                    id: secondary_profile.id.clone(),
+                    folder_id: Some(folder_dev.id.clone()),
+                    sort_order: 0,
+                },
+            ]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reordered.folders[0].id, folder_dev.id);
+    assert_eq!(reordered.folders[1].id, folder_prod.id);
+    assert_eq!(
+        reordered
+            .profiles
+            .iter()
+            .find(|p| p.id == pg_profile.id)
+            .unwrap()
+            .folder_id,
+        None
+    );
+
+    // Deleting folder_dev moves secondary_profile safely to root
+    let after_del_folder = svc.delete_connection_folder(&folder_dev.id).await.unwrap();
+    assert_eq!(after_del_folder.folders.len(), 1);
+    assert_eq!(
+        after_del_folder
+            .profiles
+            .iter()
+            .find(|p| p.id == secondary_profile.id)
+            .unwrap()
+            .folder_id,
+        None
+    );
+
+    let layout = svc.list_workspace_layout().await.unwrap();
+    assert_eq!(layout.folders.len(), 1);
+    assert_eq!(layout.profiles.len(), 2);
+
+    // ------------------------------------------------------------------
+    // 2. test_connection (direct & saved-profile secret merge)
+    // ------------------------------------------------------------------
+    let test_direct = svc
+        .test_connection(
+            ConnectInput::Postgres(PostgresConnectInput::Uri {
+                uri: pg_url.clone(),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_direct.database.as_deref(), Some(pg.database.as_str()));
+    assert!(!test_direct.server_version.is_empty());
+    assert!(
+        svc.active_connection_ids().await.is_empty(),
+        "test_connection must not register a persistent session"
+    );
+
+    // Merge saved password via profile_id without sending password in payload
+    let test_saved = svc
+        .test_connection(
+            ConnectInput::Postgres(PostgresConnectInput::Params {
+                host: pg.host.clone(),
+                port: Some(pg.port),
+                database: Some(pg.database.clone()),
+                user: pg.user.clone(),
+                password: None,
+                ssl_mode: Some("prefer".into()),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            }),
+            Some(&pg_profile.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_saved.host, pg.host);
+    assert!(svc.active_connection_ids().await.is_empty());
+
+    // ------------------------------------------------------------------
+    // 3. connect & connect_saved_connection + disconnect isolation
+    // ------------------------------------------------------------------
+    let saved_conn = svc
+        .connect_saved_connection(&pg_profile.id, None, None)
+        .await
+        .unwrap();
+    let (conn_id, initial_dbs) = match saved_conn {
+        ConnectResponse::Postgres {
+            connection_id,
+            info,
+            databases,
+            ..
+        } => {
+            assert_eq!(info.database, pg.database);
+            (connection_id, databases)
+        }
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+
+    // Direct connect creates a second independent session that disconnects cleanly
+    let direct_conn = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url.clone(),
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let direct_conn_id = match direct_conn {
+        ConnectResponse::Postgres { connection_id, .. } => connection_id,
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+    assert_eq!(svc.active_connection_ids().await.len(), 2);
+    svc.disconnect(&direct_conn_id).await.unwrap();
+    assert_eq!(svc.active_connection_ids().await, vec![conn_id.clone()]);
+
+    // Cross-engine guard: Redis call on PG connection fails with Validation without dropping session
+    let wrong_engine = svc
+        .redis_scan(&conn_id, None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_engine.kind, ErrorKind::Validation);
+    assert!(!wrong_engine.disconnected);
+
+    // ------------------------------------------------------------------
+    // 4. switch_database (when mvp_secondary exists) & refresh
+    // ------------------------------------------------------------------
+    if initial_dbs.iter().any(|d| d == "mvp_secondary") {
+        let switched = svc
+            .switch_database(&conn_id, "mvp_secondary")
+            .await
+            .unwrap();
+        match switched {
+            ConnectResponse::Postgres { info, .. } => {
+                assert_eq!(info.database, "mvp_secondary");
+            }
+            ConnectResponse::Redis { .. } => panic!("expected Postgres response"),
+        }
+
+        let switched_back = svc.switch_database(&conn_id, &pg.database).await.unwrap();
+        match switched_back {
+            ConnectResponse::Postgres { info, .. } => {
+                assert_eq!(info.database, pg.database);
+            }
+            ConnectResponse::Redis { .. } => panic!("expected Postgres response"),
+        }
+    }
+
+    // Create an isolated schema for all DDL, query, table load & mutation checks
+    let schema = format!("dbgate_svc_live_{}", std::process::id());
+    let setup_sql = format!(
+        r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+           CREATE SCHEMA "{schema}";
+           CREATE TABLE "{schema}"."live items" (
+             id integer PRIMARY KEY,
+             sku text NOT NULL,
+             label text DEFAULT '기본값',
+             big_id bigint NOT NULL,
+             amount numeric(14, 2),
+             active boolean NOT NULL DEFAULT true,
+             payload jsonb,
+             upper_sku text GENERATED ALWAYS AS (upper(sku)) STORED
+           );
+           INSERT INTO "{schema}"."live items" (id, sku, label, big_id, amount, active, payload) VALUES
+             (1, 'sku-1', '첫 번째 원두', 9007199254740993, 120.50, true, '{{"kr":"가나"}}'::jsonb),
+             (2, 'sku-2', NULL, 42, NULL, false, NULL),
+             (3, 'sku-3', '세 번째 항목', 100, 999.95, true, '{{"tier":3}}'::jsonb),
+             (4, 'sku-4', repeat('한', 500), 200, 55.00, true, '{{"long":true}}'::jsonb);
+           CREATE TABLE "{schema}".live_no_pk (
+             seq integer,
+             note text,
+             payload json
+           );
+           INSERT INTO "{schema}".live_no_pk (seq, note, payload) VALUES
+             (1, '초기 메모', '{{"v":1}}'::json),
+             (2, NULL, '{{"v":2}}'::json);"#
+    );
+    svc.execute(&conn_id, &setup_sql).await.unwrap();
+
+    // refresh() picks up our newly created schema tables
+    let refreshed = svc.refresh(&conn_id).await.unwrap();
+    assert!(!refreshed.databases.is_empty());
+    assert!(refreshed
+        .relations
+        .iter()
+        .any(|r| r.schema == schema && r.name == "live items"));
+    assert!(refreshed
+        .relations
+        .iter()
+        .any(|r| r.schema == schema && r.name == "live_no_pk"));
+
+    // ------------------------------------------------------------------
+    // 5. execute (SQL query + non-fatal error recovery) & pg_get_ddl
+    // ------------------------------------------------------------------
+    let qr = svc
+        .execute(
+            &conn_id,
+            &format!(
+                "SELECT id, label, big_id FROM \"{schema}\".\"live items\" ORDER BY id ASC"
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(qr.columns, vec!["id", "label", "big_id"]);
+    assert_eq!(qr.rows.len(), 4);
+    assert_eq!(qr.rows[0][1].as_deref(), Some("첫 번째 원두"));
+    assert_eq!(qr.rows[0][2].as_deref(), Some("9007199254740993"));
+    assert_eq!(qr.rows[1][1], None);
+
+    // SQL division-by-zero error leaves session healthy
+    let div_err = svc.execute(&conn_id, "SELECT 1 / 0").await.unwrap_err();
+    assert_eq!(div_err.kind, ErrorKind::Sql);
+    assert_eq!(div_err.code.as_deref(), Some("22012"));
+    assert!(!div_err.disconnected);
+    let ok_after_err = svc.execute(&conn_id, "SELECT 42 AS answer").await.unwrap();
+    assert_eq!(ok_after_err.rows[0][0].as_deref(), Some("42"));
+
+    // pg_get_ddl
+    let ddl = svc.pg_get_ddl(&conn_id, &schema, "live items").await.unwrap();
+    assert_eq!(ddl.schema, schema);
+    assert_eq!(ddl.name, "live items");
+    assert_eq!(ddl.kind, "table");
+    assert!(ddl.ddl.contains("CREATE TABLE"));
+    assert!(ddl.ddl.contains("\"live items\""));
+    assert!(ddl.ddl.contains("GENERATED ALWAYS AS"));
+
+    // ------------------------------------------------------------------
+    // 6. pg_load_table_data (sort, filter, pagination, PgRowIdentity)
+    // ------------------------------------------------------------------
+    let paged = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "live items",
+            &PgTableDataQueryOptions {
+                limit: Some(2),
+                quick_filter: None,
+                filters: vec![
+                    PgTableFilterInput {
+                        column: "active".into(),
+                        operator: PgFilterOperator::Equals,
+                        value: Some("true".into()),
+                    },
+                    PgTableFilterInput {
+                        column: "amount".into(),
+                        operator: PgFilterOperator::IsNotNull,
+                        value: None,
+                    },
+                ],
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Desc,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(paged.editable);
+    assert_eq!(paged.identity_mode, PgIdentityMode::PrimaryKey);
+    assert_eq!(paged.primary_key_columns, vec!["id"]);
+    assert_eq!(paged.limit, 2);
+    assert!(paged.truncated);
+    assert_eq!(paged.truncation_reason, Some(TruncationReason::Rows));
+    assert_eq!(paged.rows.len(), 2);
+    assert_eq!(
+        paged.rows[0].identity,
+        PgRowIdentity::PrimaryKey {
+            values: vec!["4".into()]
+        }
+    );
+    assert_eq!(
+        paged.rows[1].identity,
+        PgRowIdentity::PrimaryKey {
+            values: vec!["3".into()]
+        }
+    );
+
+    // Smoke-check our new export + cell display primitives directly on real PgTableDataResponse!
+    let long_cell = paged.rows[0].cells[2].as_deref(); // repeat('한', 500) = 1,500 UTF-8 bytes
+    let disp = format_cell_display(long_cell, 10);
+    assert!(disp.truncated);
+    assert_eq!(disp.size_label, "1.5 KB");
+
+    let exported_sql = export_pg_table_data(&paged, ExportFormat::SqlInsert);
+    assert!(exported_sql.contains(&format!("INSERT INTO \"{schema}\".\"live items\"")));
+
+    // ------------------------------------------------------------------
+    // 7. pg_apply_table_changes (PK insert/update/delete + validator)
+    // ------------------------------------------------------------------
+    let mut ins_vals = HashMap::new();
+    ins_vals.insert("id".into(), PgCellValue::Value { value: " 5 ".into() });
+    ins_vals.insert("sku".into(), PgCellValue::Value { value: "sku-5".into() });
+    ins_vals.insert("label".into(), PgCellValue::Default);
+    ins_vals.insert(
+        "big_id".into(),
+        PgCellValue::Value {
+            value: "9007199254740999".into(),
+        },
+    );
+    ins_vals.insert("amount".into(), PgCellValue::Null);
+    ins_vals.insert(
+        "active".into(),
+        PgCellValue::Value {
+            value: "yes".into(),
+        },
+    );
+
+    let mut upd_vals = HashMap::new();
+    upd_vals.insert(
+        "label".into(),
+        PgCellValue::Value {
+            value: "수정된 한글 라벨".into(),
+        },
+    );
+    upd_vals.insert(
+        "active".into(),
+        PgCellValue::Value { value: "0".into() },
+    );
+
+    let raw_pk_changes = PgTableChangesInput {
+        schema: schema.clone(),
+        name: "live items".into(),
+        identity_mode: PgIdentityMode::PrimaryKey,
+        inserts: vec![PgInsertRowInput { values: ins_vals }],
+        updates: vec![PgUpdateRowInput {
+            identity: PgRowIdentity::PrimaryKey {
+                values: vec!["1".into()],
+            },
+            expected_cells: HashMap::new(),
+            changes: upd_vals,
+        }],
+        deletes: vec![PgDeleteRowInput {
+            identity: PgRowIdentity::PrimaryKey {
+                values: vec!["2".into()],
+            },
+            expected_cells: HashMap::new(),
+        }],
+    };
+
+    // Validate & normalize via pg_type_editor before calling DbGateService!
+    let normalized_pk_changes =
+        validate_and_normalize_table_changes(&paged.columns, &raw_pk_changes).unwrap();
+    let pk_res = svc
+        .pg_apply_table_changes(&conn_id, &normalized_pk_changes)
+        .await
+        .unwrap();
+    assert_eq!(
+        pk_res,
+        PgApplyChangesResult {
+            inserted: 1,
+            updated: 1,
+            deleted: 1
+        }
+    );
+
+    let after_pk = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "live items",
+            &PgTableDataQueryOptions {
+                limit: Some(20),
+                quick_filter: None,
+                filters: vec![],
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_pk.rows.len(), 4); // 4 - 1 deleted + 1 inserted = 4
+    assert_eq!(after_pk.rows[0].cells[0].as_deref(), Some("1"));
+    assert_eq!(after_pk.rows[0].cells[2].as_deref(), Some("수정된 한글 라벨"));
+    assert_eq!(after_pk.rows[0].cells[5].as_deref(), Some("false"));
+    assert_eq!(after_pk.rows[3].cells[0].as_deref(), Some("5"));
+    assert_eq!(after_pk.rows[3].cells[2].as_deref(), Some("기본값"));
+    assert_eq!(after_pk.rows[3].cells[4], None);
+    assert_eq!(after_pk.rows[3].cells[5].as_deref(), Some("true"));
+
+    // ------------------------------------------------------------------
+    // 8. Optimistic concurrency (`expected_cells`) conflict rejection on ctid table
+    // ------------------------------------------------------------------
+    let no_pk = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "live_no_pk",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(no_pk.editable);
+    assert_eq!(no_pk.identity_mode, PgIdentityMode::Ctid);
+    assert_eq!(no_pk.rows.len(), 2);
+    assert!(matches!(no_pk.rows[0].identity, PgRowIdentity::Ctid { .. }));
+
+    // Stale expected_cells alongside a sentinel insert -> conflict rejects & rolls back atomically!
+    let mut stale_expected = HashMap::new();
+    stale_expected.insert("seq".into(), Some("1".into()));
+    stale_expected.insert("note".into(), Some("STALE_MISMATCH".into()));
+    let mut stale_chg = HashMap::new();
+    stale_chg.insert(
+        "note".into(),
+        PgCellValue::Value {
+            value: "should_not_apply".into(),
+        },
+    );
+    let mut sentinel_ins = HashMap::new();
+    sentinel_ins.insert("seq".into(), PgCellValue::Value { value: "99".into() });
+    sentinel_ins.insert(
+        "note".into(),
+        PgCellValue::Value {
+            value: "must_rollback".into(),
+        },
+    );
+
+    let conflict_err = svc
+        .pg_apply_table_changes(
+            &conn_id,
+            &PgTableChangesInput {
+                schema: schema.clone(),
+                name: "live_no_pk".into(),
+                identity_mode: PgIdentityMode::Ctid,
+                inserts: vec![PgInsertRowInput {
+                    values: sentinel_ins,
+                }],
+                updates: vec![PgUpdateRowInput {
+                    identity: no_pk.rows[0].identity.clone(),
+                    expected_cells: stale_expected,
+                    changes: stale_chg,
+                }],
+                deletes: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict_err.kind, ErrorKind::Sql);
+    assert!(!conflict_err.disconnected);
+
+    // Confirm atomic rollback: still 2 rows and original row 0 untouched
+    let after_conflict = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "live_no_pk",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_conflict.rows.len(), 2);
+    assert_eq!(after_conflict.rows[0].cells[1].as_deref(), Some("초기 메모"));
+
+    // Matching expected_cells updates row 0 and deletes row 1 cleanly
+    let mut row0_expected = HashMap::new();
+    for (col, val) in after_conflict
+        .columns
+        .iter()
+        .zip(after_conflict.rows[0].cells.iter())
+    {
+        row0_expected.insert(col.name.clone(), val.clone());
+    }
+    let mut row0_chg = HashMap::new();
+    row0_chg.insert(
+        "note".into(),
+        PgCellValue::Value {
+            value: "낙관적 동시성 통과".into(),
+        },
+    );
+
+    let mut row1_expected = HashMap::new();
+    for (col, val) in after_conflict
+        .columns
+        .iter()
+        .zip(after_conflict.rows[1].cells.iter())
+    {
+        row1_expected.insert(col.name.clone(), val.clone());
+    }
+
+    let ctid_ok = svc
+        .pg_apply_table_changes(
+            &conn_id,
+            &PgTableChangesInput {
+                schema: schema.clone(),
+                name: "live_no_pk".into(),
+                identity_mode: PgIdentityMode::Ctid,
+                inserts: vec![],
+                updates: vec![PgUpdateRowInput {
+                    identity: after_conflict.rows[0].identity.clone(),
+                    expected_cells: row0_expected,
+                    changes: row0_chg,
+                }],
+                deletes: vec![PgDeleteRowInput {
+                    identity: after_conflict.rows[1].identity.clone(),
+                    expected_cells: row1_expected,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ctid_ok,
+        PgApplyChangesResult {
+            inserted: 0,
+            updated: 1,
+            deleted: 1
+        }
+    );
+
+    // ------------------------------------------------------------------
+    // 9. Cleanup isolated schema, saved profiles, and disconnect
+    // ------------------------------------------------------------------
+    svc.execute(&conn_id, &format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .await
+        .unwrap();
+
+    svc.delete_saved_connection(&pg_profile.id).await.unwrap();
+    svc.delete_saved_connection(&secondary_profile.id)
+        .await
+        .unwrap();
+    svc.delete_connection_folder(&folder_prod.id).await.unwrap();
+    assert!(svc.list_saved_connections().await.unwrap().is_empty());
+
+    svc.disconnect(&conn_id).await.unwrap();
+    assert!(svc.active_connection_ids().await.is_empty());
+
+    let post_disc = svc.execute(&conn_id, "SELECT 1").await.unwrap_err();
+    assert_eq!(post_disc.kind, ErrorKind::ConnectionClosed);
+    assert!(post_disc.disconnected);
+}
+
+#[tokio::test]
+#[ignore = "requires DBGATE_REDIS_TEST_URL pointing to a live Redis server"]
+async fn live_service_redis_end_to_end() {
+    let redis_url = std::env::var("DBGATE_REDIS_TEST_URL")
+        .expect("Set DBGATE_REDIS_TEST_URL=redis://:pass@127.0.0.1:56379/0");
+    let rd = parse_redis_url(&redis_url);
+
+    let env = IsolatedServiceEnv::new("redis");
+    let svc = &env.service;
+
+    // ------------------------------------------------------------------
+    // 1. Save Redis profile, test_connection, connect_saved_connection
+    // ------------------------------------------------------------------
+    let profile = svc
+        .save_connection(SaveConnectionInput {
+            id: None,
+            name: Some("Live Redis".into()),
+            connect_input: ConnectInput::Redis(RedisConnectInput::Params {
+                host: rd.host.clone(),
+                port: Some(rd.port),
+                db: Some(rd.db),
+                username: rd.username.clone(),
+                password: rd.password.clone(),
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            }),
+            folder_id: None,
+            save_secrets: true,
+            keep_existing_secrets: false,
+        })
+        .await
+        .unwrap();
+
+    let probe = svc
+        .test_connection(
+            ConnectInput::Redis(RedisConnectInput::Params {
+                host: rd.host.clone(),
+                port: Some(rd.port),
+                db: Some(rd.db),
+                username: rd.username.clone(),
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            }),
+            Some(&profile.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe.db, Some(rd.db));
+    assert!(!probe.server_version.is_empty());
+    assert!(svc.active_connection_ids().await.is_empty());
+
+    let connected = svc
+        .connect_saved_connection(&profile.id, None, None)
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Redis {
+            connection_id,
+            info,
+            databases,
+            ..
+        } => {
+            assert_eq!(info.db, rd.db);
+            assert!(databases.contains(&0));
+            connection_id
+        }
+        ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
+    };
+
+    // Cross-engine guard: SQL execute on Redis connection fails with Validation without disconnect
+    let wrong_engine = svc.execute(&conn_id, "SELECT 1").await.unwrap_err();
+    assert_eq!(wrong_engine.kind, ErrorKind::Validation);
+    assert!(!wrong_engine.disconnected);
+
+    let prefix = format!("__dbgate_svc_live_{}", std::process::id());
+    let k_str = format!("{prefix}:str");
+    let k_hash = format!("{prefix}:hash");
+    let k_list = format!("{prefix}:list");
+    let k_set = format!("{prefix}:set");
+    let k_zset = format!("{prefix}:zset");
+    let page_prefix = format!("{prefix}:page");
+
+    // ------------------------------------------------------------------
+    // 2. redis_execute (PING, Korean UTF-8, WRONGTYPE recovery)
+    // ------------------------------------------------------------------
+    let ping = svc.redis_execute(&conn_id, "PING").await.unwrap();
+    assert_eq!(ping.formatted, "PONG");
+
+    // Seed 220 keys under `page_prefix` to guarantee multi-page cursor pagination in redis_scan
+    let total_page_keys: usize = 220;
+    for chunk_start in (0..total_page_keys).step_by(55) {
+        let mut cmd = String::from("MSET");
+        for i in chunk_start..(chunk_start + 55).min(total_page_keys) {
+            cmd.push_str(&format!(" {page_prefix}:{i:03} \"값-{i:03}\""));
+        }
+        svc.redis_execute(&conn_id, &cmd).await.unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // 3. redis_scan (pattern filter + cursor pagination across multiple pages)
+    // ------------------------------------------------------------------
+    let pattern = format!("{page_prefix}:*");
+    let mut cursor = Some(0u64);
+    let mut pages = 0usize;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    loop {
+        let scan = svc
+            .redis_scan(&conn_id, Some(&pattern), cursor, Some(50))
+            .await
+            .unwrap();
+        pages += 1;
+        for entry in &scan.keys {
+            assert!(
+                entry.key.starts_with(&format!("{page_prefix}:")),
+                "pattern filter leaked key: {}",
+                entry.key
+            );
+            assert_eq!(entry.key_type, "string");
+            seen_keys.insert(entry.key.clone());
+        }
+        if !scan.has_more || scan.cursor == 0 {
+            break;
+        }
+        assert!(pages < 50, "redis_scan pagination did not terminate");
+        cursor = Some(scan.cursor);
+    }
+    assert!(
+        pages >= 2,
+        "expected cursor pagination across >=2 pages for {total_page_keys} keys (got {pages})"
+    );
+    assert_eq!(seen_keys.len(), total_page_keys);
+
+    // ------------------------------------------------------------------
+    // 4. redis_mutate_key (String, Hash, List, Set, ZSet, TTL) + redis_get
+    // ------------------------------------------------------------------
+    // String + TTL set + KEEPTTL + Persist (-1)
+    let s1 = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::StringSet {
+                key: k_str.clone(),
+                value: "안녕하세요 Redis".into(),
+                ttl_seconds: Some(120),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1.string_value.as_deref(), Some("안녕하세요 Redis"));
+    assert!(s1.ttl_seconds.is_some_and(|t| t > 0 && t <= 120));
+
+    let s2 = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::SetTtl {
+                key: k_str.clone(),
+                ttl_seconds: 300,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(s2.ttl_seconds.is_some_and(|t| t > 120 && t <= 300));
+
+    let s3 = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::SetTtl {
+                key: k_str.clone(),
+                ttl_seconds: -1,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(s3.ttl_seconds, None);
+
+    let got_str = svc.redis_get(&conn_id, &k_str).await.unwrap();
+    assert!(got_str.exists);
+    assert_eq!(got_str.key_type, "string");
+    assert_eq!(got_str.string_value.as_deref(), Some("안녕하세요 Redis"));
+
+    // WRONGTYPE console error leaves session intact
+    let wt = svc
+        .redis_execute(&conn_id, &format!("HGETALL {k_str}"))
+        .await
+        .unwrap_err();
+    assert_eq!(wt.kind, ErrorKind::RedisCommand);
+    assert_eq!(wt.code.as_deref(), Some("WRONGTYPE"));
+    assert!(!wt.disconnected);
+
+    // Hash: add, rename, delete
+    let _ = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::HashSet {
+                key: k_hash.clone(),
+                field: "f1".into(),
+                value: "값1".into(),
+                original_field: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::HashSet {
+                key: k_hash.clone(),
+                field: "f2".into(),
+                value: "값2".into(),
+                original_field: None,
+            },
+        )
+        .await
+        .unwrap();
+    let h_renamed = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::HashSet {
+                key: k_hash.clone(),
+                field: "f1_renamed".into(),
+                value: "값1_수정".into(),
+                original_field: Some("f1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(h_renamed
+        .rows
+        .iter()
+        .any(|r| r[0] == "f1_renamed" && r[1] == "값1_수정"));
+    assert!(!h_renamed.rows.iter().any(|r| r[0] == "f1"));
+
+    let h_deleted = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::HashDelete {
+                key: k_hash.clone(),
+                field: "f2".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!h_deleted.rows.iter().any(|r| r[0] == "f2"));
+
+    // List: tail push, head push, set element
+    let _ = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::ListPush {
+                key: k_list.clone(),
+                value: "second".into(),
+                position: Some(RedisListPushPosition::Tail),
+            },
+        )
+        .await
+        .unwrap();
+    let _ = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::ListPush {
+                key: k_list.clone(),
+                value: "first".into(),
+                position: Some(RedisListPushPosition::Head),
+            },
+        )
+        .await
+        .unwrap();
+    let l_set = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::ListSet {
+                key: k_list.clone(),
+                index: 1,
+                value: "두번째".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(l_set.rows, vec![vec!["0", "first"], vec!["1", "두번째"]]);
+
+    // Set: add & remove
+    let set_added = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::SetAdd {
+                key: k_set.clone(),
+                member: "태그A".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(set_added.rows.iter().any(|r| r[0] == "태그A"));
+    let set_removed = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::SetRemove {
+                key: k_set.clone(),
+                member: "태그A".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!set_removed.exists);
+
+    // ZSet: add, score update, remove
+    let z1 = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::ZsetAdd {
+                key: k_zset.clone(),
+                member: "김철수".into(),
+                score: 12.5,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(z1.rows.iter().any(|r| r[0] == "김철수" && r[1] == "12.5"));
+    let z2 = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::ZsetAdd {
+                key: k_zset.clone(),
+                member: "김철수".into(),
+                score: 99.0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(z2.rows.iter().any(|r| r[0] == "김철수" && r[1] == "99"));
+    let z3 = svc
+        .redis_mutate_key(
+            &conn_id,
+            &RedisKeyMutationInput::ZsetRemove {
+                key: k_zset.clone(),
+                member: "김철수".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!z3.exists);
+
+    // Delete key via redis_execute and verify redis_get reports exists=false
+    svc.redis_execute(&conn_id, &format!("DEL {k_str}"))
+        .await
+        .unwrap();
+    let after_del = svc.redis_get(&conn_id, &k_str).await.unwrap();
+    assert!(!after_del.exists);
+
+    // switch_database DB 0 -> DB 1 -> DB 0
+    let db1 = svc.switch_database(&conn_id, "1").await.unwrap();
+    match db1 {
+        ConnectResponse::Redis { info, .. } => assert_eq!(info.db, 1),
+        ConnectResponse::Postgres { .. } => panic!("expected Redis response"),
+    }
+    let db0 = svc.switch_database(&conn_id, "0").await.unwrap();
+    match db0 {
+        ConnectResponse::Redis { info, .. } => assert_eq!(info.db, 0),
+        ConnectResponse::Postgres { .. } => panic!("expected Redis response"),
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Cleanup all temporary keys, delete profile, disconnect
+    // ------------------------------------------------------------------
+    let mut del_all = format!("DEL {k_str} {k_hash} {k_list} {k_set} {k_zset}");
+    for i in 0..total_page_keys {
+        del_all.push_str(&format!(" {page_prefix}:{i:03}"));
+    }
+    svc.redis_execute(&conn_id, &del_all).await.unwrap();
+
+    svc.delete_saved_connection(&profile.id).await.unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+    assert!(svc.active_connection_ids().await.is_empty());
+
+    let post_disc = svc.redis_get(&conn_id, &k_hash).await.unwrap_err();
+    assert_eq!(post_disc.kind, ErrorKind::ConnectionClosed);
+    assert!(post_disc.disconnected);
+}

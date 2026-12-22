@@ -1,0 +1,1149 @@
+//! Pure-Rust tabular export formatting (CSV, TSV, JSON, SQL INSERT, Markdown) and filename helpers.
+//!
+//! Designed for 100% parity with `src/exportFormat.js`, while fixing pre-GPUI finding **F-06**
+//! by disambiguating duplicate or empty column names in `INSERT INTO` column lists (e.g. from
+//! ad-hoc `JOIN` queries returning multiple `"id"` columns).
+
+use crate::error::CommandError;
+use crate::postgres::{PgTableDataResponse, QueryResult};
+use crate::service::write_utf8_text_file;
+use serde::ser::{SerializeMap, Serializer};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+/// Supported tabular export formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Csv,
+    Tsv,
+    Json,
+    SqlInsert,
+    Markdown,
+}
+
+impl ExportFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Json => "json",
+            Self::SqlInsert => "sql",
+            Self::Markdown => "md",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+            Self::Json => "JSON",
+            Self::SqlInsert => "SQL INSERT",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
+/// Target metadata and column type hints for SQL `INSERT` generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlInsertOptions {
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub table: Option<String>,
+    #[serde(default)]
+    pub column_types: Vec<String>,
+}
+
+impl SqlInsertOptions {
+    /// Builds `SqlInsertOptions` directly from a `PgTableDataResponse` (schema, table, and PG type names).
+    pub fn from_pg_table(table: &PgTableDataResponse) -> Self {
+        Self {
+            schema: Some(table.schema.clone()),
+            table: Some(table.name.clone()),
+            column_types: table.columns.iter().map(|c| c.type_name.clone()).collect(),
+        }
+    }
+}
+
+/// Quotes a PostgreSQL SQL identifier with double quotes, doubling embedded `"` characters.
+pub fn quote_sql_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn has_word_array(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = b"array";
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for start in 0..=(bytes.len() - needle.len()) {
+        if &bytes[start..start + needle.len()] == needle {
+            let left_ok = start == 0 || !is_word(bytes[start - 1]);
+            let end = start + needle.len();
+            let right_ok = end == bytes.len() || !is_word(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_type_base(type_name: &str) -> String {
+    let raw = type_name.trim().to_ascii_lowercase();
+    if raw.is_empty() || raw.contains('[') || raw.starts_with('_') || has_word_array(&raw) {
+        return String::new();
+    }
+    let without_catalog = raw.strip_prefix("pg_catalog.").unwrap_or(&raw);
+    let mut no_parens = String::with_capacity(without_catalog.len());
+    let mut depth = 0usize;
+    for ch in without_catalog.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => no_parens.push(ch),
+            _ => {}
+        }
+    }
+    no_parens.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_pg_numeric_base_type(base: &str) -> bool {
+    matches!(
+        base,
+        "smallint"
+            | "integer"
+            | "bigint"
+            | "int"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "smallserial"
+            | "serial"
+            | "bigserial"
+            | "serial2"
+            | "serial4"
+            | "serial8"
+            | "decimal"
+            | "numeric"
+            | "real"
+            | "float4"
+            | "float8"
+            | "double precision"
+            | "oid"
+    )
+}
+
+fn is_pg_boolean_base_type(base: &str) -> bool {
+    matches!(base, "bool" | "boolean")
+}
+
+/// Matches JS `NUMERIC_LITERAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/`.
+fn is_valid_sql_numeric_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if bytes[i] == b'-' {
+        i += 1;
+        if i >= bytes.len() {
+            return false;
+        }
+    }
+
+    // Integer part: `0` or `[1-9]\d*`
+    match bytes[i] {
+        b'0' => {
+            i += 1;
+        }
+        b'1'..=b'9' => {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+
+    // Optional fractional part: `\.\d+`
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+
+    // Optional exponent part: `[eE][+-]?\d+`
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+
+    i == bytes.len()
+}
+
+/// Disambiguates duplicate and empty column names (`["id", "id"]` -> `["id", "id_2"]`,
+/// `[""]` -> `["col_1"]`), avoiding collisions with already-present names.
+pub fn disambiguate_columns(columns: &[String]) -> Vec<String> {
+    let mut used = HashSet::with_capacity(columns.len());
+    let mut counts: HashMap<String, usize> = HashMap::with_capacity(columns.len());
+    columns
+        .iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            let base = if raw.is_empty() {
+                format!("col_{}", idx + 1)
+            } else {
+                raw.clone()
+            };
+            if used.insert(base.clone()) {
+                counts.insert(base.clone(), 1);
+                return base;
+            }
+            let mut suffix = counts.get(&base).copied().unwrap_or(1) + 1;
+            let mut candidate = format!("{base}_{suffix}");
+            while used.contains(&candidate) {
+                suffix += 1;
+                candidate = format!("{base}_{suffix}");
+            }
+            used.insert(candidate.clone());
+            counts.insert(base, suffix);
+            candidate
+        })
+        .collect()
+}
+
+fn push_escaped_csv_cell(out: &mut String, value: Option<&str>) {
+    let Some(str_val) = value else {
+        return;
+    };
+    if str_val.contains([',', '"', '\r', '\n']) {
+        out.push('"');
+        for ch in str_val.chars() {
+            if ch == '"' {
+                out.push('"');
+                out.push('"');
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    } else {
+        out.push_str(str_val);
+    }
+}
+
+/// Formats tabular string/NULL rows as RFC 4180 CSV (`\r\n` line endings).
+pub fn format_csv(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
+    if columns.is_empty() && rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut has_line = false;
+
+    if !columns.is_empty() {
+        for (idx, col) in columns.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_escaped_csv_cell(&mut out, Some(col.as_str()));
+        }
+        has_line = true;
+    }
+
+    for row in rows {
+        if has_line {
+            out.push_str("\r\n");
+        }
+        has_line = true;
+        let width = if !columns.is_empty() {
+            columns.len()
+        } else {
+            row.len()
+        };
+        for idx in 0..width {
+            if idx > 0 {
+                out.push(',');
+            }
+            let cell = row.get(idx).and_then(|c| c.as_deref());
+            push_escaped_csv_cell(&mut out, cell);
+        }
+    }
+
+    out
+}
+
+fn json_value_to_opt_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            Some(serde_json::to_string(value).unwrap_or_default())
+        }
+    }
+}
+
+/// Formats tabular `serde_json::Value` rows as RFC 4180 CSV (`\r\n` line endings).
+pub fn format_csv_values(columns: &[String], rows: &[Vec<serde_json::Value>]) -> String {
+    let string_rows: Vec<Vec<Option<String>>> = rows
+        .iter()
+        .map(|row| row.iter().map(json_value_to_opt_string).collect())
+        .collect();
+    format_csv(columns, &string_rows)
+}
+
+fn push_escaped_tsv_cell(out: &mut String, value: Option<&str>) {
+    let Some(str_val) = value else {
+        return;
+    };
+    let mut chars = str_val.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Formats a single row as TSV, flattening tabs and CR/LF newlines to spaces.
+pub fn format_row_tsv(row: &[Option<String>]) -> String {
+    let mut out = String::new();
+    for (idx, cell) in row.iter().enumerate() {
+        if idx > 0 {
+            out.push('\t');
+        }
+        push_escaped_tsv_cell(&mut out, cell.as_deref());
+    }
+    out
+}
+
+/// Formats tabular rows as TSV (`\n` line endings), flattening tabs and newlines to spaces.
+pub fn format_tsv(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
+    if columns.is_empty() && rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut has_line = false;
+
+    if !columns.is_empty() {
+        for (idx, col) in columns.iter().enumerate() {
+            if idx > 0 {
+                out.push('\t');
+            }
+            push_escaped_tsv_cell(&mut out, Some(col.as_str()));
+        }
+        has_line = true;
+    }
+
+    for row in rows {
+        if has_line {
+            out.push('\n');
+        }
+        has_line = true;
+        let width = if !columns.is_empty() {
+            columns.len()
+        } else {
+            row.len()
+        };
+        for idx in 0..width {
+            if idx > 0 {
+                out.push('\t');
+            }
+            let cell = row.get(idx).and_then(|c| c.as_deref());
+            push_escaped_tsv_cell(&mut out, cell);
+        }
+    }
+
+    out
+}
+
+struct OrderedOptionRow<'a> {
+    keys: &'a [String],
+    cells: &'a [Option<String>],
+}
+
+impl Serialize for OrderedOptionRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.keys.len()))?;
+        for (idx, key) in self.keys.iter().enumerate() {
+            let val = self.cells.get(idx).and_then(|c| c.as_deref());
+            map.serialize_entry(key, &val)?;
+        }
+        map.end()
+    }
+}
+
+struct OrderedJsonValueRow<'a> {
+    keys: &'a [String],
+    cells: &'a [serde_json::Value],
+}
+
+impl Serialize for OrderedJsonValueRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.keys.len()))?;
+        for (idx, key) in self.keys.iter().enumerate() {
+            let val = self.cells.get(idx).unwrap_or(&serde_json::Value::Null);
+            map.serialize_entry(key, val)?;
+        }
+        map.end()
+    }
+}
+
+/// Formats a single row as a pretty-printed JSON object, disambiguating duplicate columns
+/// and preserving original column order and `NULL` vs `""`.
+pub fn format_row_json(columns: &[String], row: &[Option<String>]) -> String {
+    let keys = disambiguate_columns(columns);
+    let obj = OrderedOptionRow {
+        keys: &keys,
+        cells: row,
+    };
+    serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Formats tabular rows as a pretty-printed JSON array of objects, disambiguating duplicate
+/// columns and preserving exact column order and `NULL` vs `""`.
+pub fn format_json(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
+    let keys = disambiguate_columns(columns);
+    let objects: Vec<OrderedOptionRow<'_>> = rows
+        .iter()
+        .map(|row| OrderedOptionRow {
+            keys: &keys,
+            cells: row,
+        })
+        .collect();
+    serde_json::to_string_pretty(&objects).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// Formats tabular `serde_json::Value` rows as a pretty-printed JSON array of objects,
+/// disambiguating duplicate columns and preserving exact column order and native JSON value types.
+pub fn format_json_values(columns: &[String], rows: &[Vec<serde_json::Value>]) -> String {
+    let keys = disambiguate_columns(columns);
+    let objects: Vec<OrderedJsonValueRow<'_>> = rows
+        .iter()
+        .map(|row| OrderedJsonValueRow {
+            keys: &keys,
+            cells: row,
+        })
+        .collect();
+    serde_json::to_string_pretty(&objects).unwrap_or_else(|_| "[]".to_owned())
+}
+
+fn format_sql_str_value(value: Option<&str>, col_type: Option<&str>) -> String {
+    let Some(str_val) = value else {
+        return "NULL".to_owned();
+    };
+    let base_type = col_type.map(normalize_type_base).unwrap_or_default();
+
+    if !base_type.is_empty() && is_pg_boolean_base_type(&base_type) {
+        let lower = str_val.trim().to_ascii_lowercase();
+        if lower == "true" || lower == "t" {
+            return "TRUE".to_owned();
+        }
+        if lower == "false" || lower == "f" {
+            return "FALSE".to_owned();
+        }
+    }
+
+    if !base_type.is_empty() && is_pg_numeric_base_type(&base_type) {
+        let trimmed = str_val.trim();
+        if is_valid_sql_numeric_literal(trimmed) {
+            return trimmed.to_owned();
+        }
+    }
+
+    format!("'{}'", str_val.replace('\'', "''"))
+}
+
+fn format_sql_json_value(value: Option<&serde_json::Value>, col_type: Option<&str>) -> String {
+    let Some(val) = value else {
+        return "NULL".to_owned();
+    };
+    match val {
+        serde_json::Value::Null => "NULL".to_owned(),
+        serde_json::Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => format_sql_str_value(Some(s.as_str()), col_type),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            let serialized = serde_json::to_string(val).unwrap_or_default();
+            format!("'{}'", serialized.replace('\'', "''"))
+        }
+    }
+}
+
+fn resolve_sql_target(options: &SqlInsertOptions) -> String {
+    let schema = options.schema.as_deref().map(str::trim).unwrap_or("");
+    let table = options.table.as_deref().map(str::trim).unwrap_or("");
+    if !table.is_empty() {
+        if !schema.is_empty() {
+            format!("{}.{}", quote_sql_ident(schema), quote_sql_ident(table))
+        } else {
+            quote_sql_ident(table)
+        }
+    } else {
+        quote_sql_ident("query_result")
+    }
+}
+
+/// Formats tabular rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements.
+///
+/// Fixes pre-GPUI finding **F-06**: duplicate and empty column names (e.g. from JOIN queries)
+/// are disambiguated via [`disambiguate_columns`] so emitted SQL never repeats a column name.
+pub fn format_sql_insert(
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+    options: &SqlInsertOptions,
+) -> String {
+    if columns.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+
+    let target = resolve_sql_target(options);
+    let safe_cols = disambiguate_columns(columns);
+    let col_list = safe_cols
+        .iter()
+        .map(|c| quote_sql_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    rows.iter()
+        .map(|row| {
+            let values = (0..safe_cols.len())
+                .map(|idx| {
+                    let cell = row.get(idx).and_then(|c| c.as_deref());
+                    let col_type = options.column_types.get(idx).map(String::as_str);
+                    format_sql_str_value(cell, col_type)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {target} ({col_list}) VALUES ({values});")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Formats tabular `serde_json::Value` rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements,
+/// with duplicate column disambiguation (F-06).
+pub fn format_sql_insert_values(
+    columns: &[String],
+    rows: &[Vec<serde_json::Value>],
+    options: &SqlInsertOptions,
+) -> String {
+    if columns.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+
+    let target = resolve_sql_target(options);
+    let safe_cols = disambiguate_columns(columns);
+    let col_list = safe_cols
+        .iter()
+        .map(|c| quote_sql_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    rows.iter()
+        .map(|row| {
+            let values = (0..safe_cols.len())
+                .map(|idx| {
+                    let cell = row.get(idx);
+                    let col_type = options.column_types.get(idx).map(String::as_str);
+                    format_sql_json_value(cell, col_type)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {target} ({col_list}) VALUES ({values});")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn push_escaped_markdown_cell(out: &mut String, value: Option<&str>) {
+    let Some(str_val) = value else {
+        out.push_str("NULL");
+        return;
+    };
+    let mut chars = str_val.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                out.push_str("<br>");
+            }
+            '\n' => out.push_str("<br>"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Formats tabular rows as a GitHub-Flavored Markdown table, escaping `|`, converting
+/// newlines to `<br>`, and rendering `None` as `NULL`.
+pub fn format_markdown(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+
+    let mut header = String::from("| ");
+    for (idx, col) in columns.iter().enumerate() {
+        if idx > 0 {
+            header.push_str(" | ");
+        }
+        push_escaped_markdown_cell(&mut header, Some(col.as_str()));
+    }
+    header.push_str(" |");
+    lines.push(header);
+
+    let sep_cells = vec!["---"; columns.len()].join(" | ");
+    lines.push(format!("| {sep_cells} |"));
+
+    for row in rows {
+        let mut line = String::from("| ");
+        for idx in 0..columns.len() {
+            if idx > 0 {
+                line.push_str(" | ");
+            }
+            let cell = row.get(idx).and_then(|c| c.as_deref());
+            push_escaped_markdown_cell(&mut line, cell);
+        }
+        line.push_str(" |");
+        lines.push(line);
+    }
+
+    lines.join("\n")
+}
+
+/// Builds a filesystem-safe export filename from `base_name` and `extension`, preserving
+/// Unicode/Korean characters while collapsing invalid path/punctuation runs into `_`.
+pub fn build_export_filename(base_name: &str, extension: &str) -> String {
+    let trimmed = base_name.trim();
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let mut last_was_sep = false;
+    for ch in trimmed.chars() {
+        let is_bad = ch.is_whitespace()
+            || matches!(ch, '\\' | '/' | ':' | '"' | '*' | '?' | '<' | '>' | '|');
+        if is_bad {
+            if !last_was_sep {
+                collapsed.push('_');
+                last_was_sep = true;
+            }
+        } else {
+            collapsed.push(ch);
+            last_was_sep = false;
+        }
+    }
+    let cleaned = collapsed.trim_matches(|c| c == '.' || c == '_');
+    let stem = if cleaned.is_empty() {
+        "export"
+    } else {
+        cleaned
+    };
+    let ext_raw = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let ext = if ext_raw.is_empty() {
+        "txt"
+    } else {
+        ext_raw.as_str()
+    };
+    format!("{stem}.{ext}")
+}
+
+/// Formats tabular rows according to `ExportFormat`.
+pub fn export_rows(
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+    format: ExportFormat,
+    sql_options: Option<&SqlInsertOptions>,
+) -> String {
+    match format {
+        ExportFormat::Csv => format_csv(columns, rows),
+        ExportFormat::Tsv => format_tsv(columns, rows),
+        ExportFormat::Json => format_json(columns, rows),
+        ExportFormat::SqlInsert => {
+            let default_opts = SqlInsertOptions::default();
+            format_sql_insert(columns, rows, sql_options.unwrap_or(&default_opts))
+        }
+        ExportFormat::Markdown => format_markdown(columns, rows),
+    }
+}
+
+/// Exports a [`QueryResult`] into the requested [`ExportFormat`].
+pub fn export_query_result(
+    result: &QueryResult,
+    format: ExportFormat,
+    sql_options: Option<&SqlInsertOptions>,
+) -> String {
+    export_rows(&result.columns, &result.rows, format, sql_options)
+}
+
+/// Exports a [`PgTableDataResponse`] into the requested [`ExportFormat`], automatically
+/// populating schema, table name, and PostgreSQL column types for `ExportFormat::SqlInsert`.
+pub fn export_pg_table_data(table: &PgTableDataResponse, format: ExportFormat) -> String {
+    let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+    let rows: Vec<Vec<Option<String>>> = table.rows.iter().map(|r| r.cells.clone()).collect();
+    let sql_opts = if format == ExportFormat::SqlInsert {
+        Some(SqlInsertOptions::from_pg_table(table))
+    } else {
+        None
+    };
+    export_rows(&columns, &rows, format, sql_opts.as_ref())
+}
+
+/// Formats tabular rows and writes UTF-8 text to `path` via [`write_utf8_text_file`].
+pub async fn export_rows_to_file(
+    path: PathBuf,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+    format: ExportFormat,
+    sql_options: Option<&SqlInsertOptions>,
+) -> Result<String, CommandError> {
+    let content = export_rows(columns, rows, format, sql_options);
+    write_utf8_text_file(path, content).await
+}
+
+/// Formats a [`QueryResult`] and writes UTF-8 text to `path` via [`write_utf8_text_file`].
+pub async fn export_query_result_to_file(
+    path: PathBuf,
+    result: &QueryResult,
+    format: ExportFormat,
+    sql_options: Option<&SqlInsertOptions>,
+) -> Result<String, CommandError> {
+    let content = export_query_result(result, format, sql_options);
+    write_utf8_text_file(path, content).await
+}
+
+/// Formats a [`PgTableDataResponse`] and writes UTF-8 text to `path` via [`write_utf8_text_file`].
+pub async fn export_pg_table_data_to_file(
+    path: PathBuf,
+    table: &PgTableDataResponse,
+    format: ExportFormat,
+) -> Result<String, CommandError> {
+    let content = export_pg_table_data(table, format);
+    write_utf8_text_file(path, content).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::{PgColumnMeta, PgDataRow, PgIdentityMode, PgRowIdentity};
+    use crate::service::sanitize_export_file_name;
+
+    fn cols(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn row(items: &[Option<&str>]) -> Vec<Option<String>> {
+        items.iter().map(|s| s.map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn disambiguate_columns_handles_duplicates_collisions_and_empty_names() {
+        assert_eq!(
+            disambiguate_columns(&cols(&["id", "name", "id"])),
+            cols(&["id", "name", "id_2"])
+        );
+        assert_eq!(
+            disambiguate_columns(&cols(&["id", "id_2", "id"])),
+            cols(&["id", "id_2", "id_3"])
+        );
+        assert_eq!(
+            disambiguate_columns(&cols(&["", "", "", "col_1"])),
+            cols(&["col_1", "col_2", "col_3", "col_1_2"])
+        );
+        assert!(disambiguate_columns(&[]).is_empty());
+    }
+
+    #[test]
+    fn format_csv_quotes_special_chars_and_handles_null_and_korean_utf8() {
+        assert_eq!(format_csv(&[], &[]), "");
+        let csv = format_csv(
+            &cols(&["id", "상품명", "비고"]),
+            &[
+                row(&[Some("1"), Some("사과, \"특품\""), Some("첫 줄\n둘째 줄")]),
+                row(&[Some("2"), None, Some("")]),
+                row(&[Some("3"), Some("한글 🚀")]),
+            ],
+        );
+        assert_eq!(
+            csv,
+            [
+                "id,상품명,비고",
+                "1,\"사과, \"\"특품\"\"\",\"첫 줄\n둘째 줄\"",
+                "2,,",
+                "3,한글 🚀,",
+            ]
+            .join("\r\n")
+        );
+
+        // CR-only cells are also RFC 4180 quoted
+        let cr_csv = format_csv(&cols(&["note"]), &[row(&[Some("a\rb")])]);
+        assert_eq!(cr_csv, "note\r\n\"a\rb\"");
+    }
+
+    #[test]
+    fn format_csv_values_handles_json_scalars_and_nested_values() {
+        let csv = format_csv_values(
+            &cols(&["id", "active", "note", "meta"]),
+            &[vec![
+                serde_json::json!(1),
+                serde_json::json!(true),
+                serde_json::Value::Null,
+                serde_json::json!({"k": "한글"}),
+            ]],
+        );
+        assert_eq!(csv, "id,active,note,meta\r\n1,true,,\"{\"\"k\"\":\"\"한글\"\"}\"");
+    }
+
+    #[test]
+    fn format_tsv_and_row_tsv_flatten_tabs_and_newlines() {
+        assert_eq!(format_tsv(&[], &[]), "");
+        assert_eq!(
+            format_row_tsv(&row(&[Some("a\tb"), Some("c\r\nd"), None, Some("한글")])),
+            "a b\tc d\t\t한글"
+        );
+        let tsv = format_tsv(
+            &cols(&["col1", "col2"]),
+            &[
+                row(&[Some("hello\nworld"), Some("x\ty")]),
+                row(&[None, Some("끝")]),
+            ],
+        );
+        assert_eq!(tsv, "col1\tcol2\nhello world\tx y\n\t끝");
+    }
+
+    #[test]
+    fn format_json_and_row_json_preserve_order_disambiguate_and_distinguish_null_vs_empty() {
+        let row_json = format_row_json(
+            &cols(&["id", "id", "이름"]),
+            &row(&[Some("1"), Some("2"), Some("홍길동")]),
+        );
+        // Verify key order is preserved (not sorted alphabetically)
+        let id_pos = row_json.find("\"id\"").unwrap();
+        let id2_pos = row_json.find("\"id_2\"").unwrap();
+        let kr_pos = row_json.find("\"이름\"").unwrap();
+        assert!(id_pos < id2_pos && id2_pos < kr_pos);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row_json).unwrap(),
+            serde_json::json!({ "id": "1", "id_2": "2", "이름": "홍길동" })
+        );
+
+        let all_json = format_json(
+            &cols(&["z_id", "a_label", "note"]),
+            &[
+                row(&[Some("9007199254740993"), None, Some("")]),
+                row(&[Some("2"), Some("한글")]),
+            ],
+        );
+        let z_pos = all_json.find("\"z_id\"").unwrap();
+        let a_pos = all_json.find("\"a_label\"").unwrap();
+        assert!(z_pos < a_pos, "column order must be preserved in JSON output");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&all_json).unwrap(),
+            serde_json::json!([
+                { "z_id": "9007199254740993", "a_label": null, "note": "" },
+                { "z_id": "2", "a_label": "한글", "note": null },
+            ])
+        );
+        assert_eq!(format_json(&cols(&["a"]), &[]), "[]");
+
+        // Native serde_json::Value rows
+        let typed = format_json_values(
+            &cols(&["id", "id", "flag"]),
+            &[vec![
+                serde_json::json!(1),
+                serde_json::json!(2),
+                serde_json::json!(true),
+            ]],
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&typed).unwrap(),
+            serde_json::json!([{ "id": 1, "id_2": 2, "flag": true }])
+        );
+    }
+
+    #[test]
+    fn format_sql_insert_handles_types_escaping_nulls_and_fixes_f06_duplicate_columns() {
+        assert_eq!(
+            format_sql_insert(&[], &[row(&[Some("1")])], &SqlInsertOptions::default()),
+            ""
+        );
+        assert_eq!(
+            format_sql_insert(&cols(&["id"]), &[], &SqlInsertOptions::default()),
+            ""
+        );
+
+        let opts = SqlInsertOptions {
+            schema: Some("public".into()),
+            table: Some("order items".into()),
+            column_types: cols(&[
+                "int4",
+                "bigint",
+                "numeric(12,2)",
+                "pg_catalog.bool",
+                "int4[]",
+                "text",
+            ]),
+        };
+
+        let sql = format_sql_insert(
+            &cols(&["id", "big_id", "price", "active", "tags", "label"]),
+            &[
+                row(&[
+                    Some("1"),
+                    Some("9007199254740993"),
+                    Some("12345.67"),
+                    Some("t"),
+                    Some("{1,2}"),
+                    Some("O'Reilly 한글"),
+                ]),
+                row(&[
+                    Some("2"),
+                    Some("-9007199254740993"),
+                    Some("NaN"),
+                    Some("false"),
+                    None,
+                    Some(""),
+                ]),
+                row(&[
+                    Some("01"),
+                    Some("42"),
+                    Some("Infinity"),
+                    Some("TRUE"),
+                    None,
+                    Some("'; DROP TABLE users; --"),
+                ]),
+            ],
+            &opts,
+        );
+        let lines: Vec<&str> = sql.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "INSERT INTO \"public\".\"order items\" (\"id\", \"big_id\", \"price\", \"active\", \"tags\", \"label\") VALUES (1, 9007199254740993, 12345.67, TRUE, '{1,2}', 'O''Reilly 한글');"
+        );
+        assert_eq!(
+            lines[1],
+            "INSERT INTO \"public\".\"order items\" (\"id\", \"big_id\", \"price\", \"active\", \"tags\", \"label\") VALUES (2, -9007199254740993, 'NaN', FALSE, NULL, '');"
+        );
+        assert_eq!(
+            lines[2],
+            "INSERT INTO \"public\".\"order items\" (\"id\", \"big_id\", \"price\", \"active\", \"tags\", \"label\") VALUES ('01', 42, 'Infinity', TRUE, NULL, '''; DROP TABLE users; --');"
+        );
+
+        // Default target table & double-quote identifier escaping
+        assert_eq!(
+            format_sql_insert(
+                &cols(&["x"]),
+                &[row(&[Some("1")])],
+                &SqlInsertOptions::default()
+            ),
+            "INSERT INTO \"query_result\" (\"x\") VALUES ('1');"
+        );
+        assert_eq!(
+            format_sql_insert(
+                &cols(&["x"]),
+                &[row(&[Some("1")])],
+                &SqlInsertOptions {
+                    schema: None,
+                    table: Some("my\"tbl".into()),
+                    column_types: vec![],
+                }
+            ),
+            "INSERT INTO \"my\"\"tbl\" (\"x\") VALUES ('1');"
+        );
+
+        // F-06 FIX: duplicate JOIN columns & empty column names are disambiguated in SQL INSERT
+        let join_sql = format_sql_insert(
+            &cols(&["id", "name", "id", ""]),
+            &[row(&[Some("1"), Some("홍길동"), Some("99"), Some("note")])],
+            &SqlInsertOptions {
+                schema: None,
+                table: None,
+                column_types: cols(&["int4", "text", "int4", "text"]),
+            },
+        );
+        assert_eq!(
+            join_sql,
+            "INSERT INTO \"query_result\" (\"id\", \"name\", \"id_2\", \"col_4\") VALUES (1, '홍길동', 99, 'note');"
+        );
+
+        // Value-typed SQL INSERT also disambiguates duplicate columns
+        let val_sql = format_sql_insert_values(
+            &cols(&["id", "id", "ok"]),
+            &[vec![
+                serde_json::json!(10),
+                serde_json::json!(20),
+                serde_json::json!(false),
+            ]],
+            &SqlInsertOptions::default(),
+        );
+        assert_eq!(
+            val_sql,
+            "INSERT INTO \"query_result\" (\"id\", \"id_2\", \"ok\") VALUES (10, 20, FALSE);"
+        );
+    }
+
+    #[test]
+    fn format_markdown_and_build_export_filename_match_js_parity() {
+        assert_eq!(format_markdown(&[], &[]), "");
+        let md = format_markdown(
+            &cols(&["col|1", "내용"]),
+            &[
+                row(&[Some("a|b"), Some("줄1\r\n줄2")]),
+                row(&[None, Some("값")]),
+            ],
+        );
+        assert_eq!(
+            md,
+            ["| col\\|1 | 내용 |", "| --- | --- |", "| a\\|b | 줄1<br>줄2 |", "| NULL | 값 |"]
+                .join("\n")
+        );
+
+        assert_eq!(
+            build_export_filename("public.order items", "CSV"),
+            "public.order_items.csv"
+        );
+        assert_eq!(
+            build_export_filename("주문/내역:*?\"<>|", ".json"),
+            "주문_내역.json"
+        );
+        assert_eq!(build_export_filename("   ...   ", ""), "export.txt");
+        assert_eq!(build_export_filename("report", "..SQL"), "report.sql");
+
+        // Built filenames pass service::sanitize_export_file_name cleanly without modification
+        let built = build_export_filename("주문/내역:*?\"<>|", "csv");
+        assert_eq!(sanitize_export_file_name(&built), built);
+    }
+
+    #[test]
+    fn export_query_result_and_pg_table_data_and_file_write_work_end_to_end() {
+        let qr = QueryResult {
+            columns: cols(&["id", "id", "label"]),
+            rows: vec![row(&[Some("1"), Some("2"), Some("한글, 테스트")])],
+            count: 1,
+            truncated: false,
+            truncation_reason: None,
+            statement_count: 1,
+        };
+        assert_eq!(
+            export_query_result(&qr, ExportFormat::SqlInsert, None),
+            "INSERT INTO \"query_result\" (\"id\", \"id_2\", \"label\") VALUES ('1', '2', '한글, 테스트');"
+        );
+        assert_eq!(
+            export_query_result(&qr, ExportFormat::Csv, None),
+            "id,id,label\r\n1,2,\"한글, 테스트\""
+        );
+
+        let table = PgTableDataResponse {
+            schema: "public".into(),
+            name: "order items".into(),
+            kind: "table".into(),
+            editable: true,
+            identity_mode: PgIdentityMode::PrimaryKey,
+            primary_key_columns: vec!["id".into()],
+            read_only_reason: None,
+            columns: vec![
+                PgColumnMeta {
+                    name: "id".into(),
+                    type_name: "integer".into(),
+                    type_oid: 23,
+                    nullable: false,
+                    has_default: false,
+                    is_primary_key: true,
+                    is_foreign_key: false,
+                    is_generated: false,
+                    is_identity: false,
+                    editable: true,
+                },
+                PgColumnMeta {
+                    name: "active".into(),
+                    type_name: "boolean".into(),
+                    type_oid: 16,
+                    nullable: false,
+                    has_default: true,
+                    is_primary_key: false,
+                    is_foreign_key: false,
+                    is_generated: false,
+                    is_identity: false,
+                    editable: true,
+                },
+                PgColumnMeta {
+                    name: "label".into(),
+                    type_name: "text".into(),
+                    type_oid: 25,
+                    nullable: true,
+                    has_default: false,
+                    is_primary_key: false,
+                    is_foreign_key: false,
+                    is_generated: false,
+                    is_identity: false,
+                    editable: true,
+                },
+            ],
+            foreign_keys: vec![],
+            limit: 100,
+            rows: vec![PgDataRow {
+                row_id: "0".into(),
+                identity: PgRowIdentity::PrimaryKey {
+                    values: vec!["7".into()],
+                },
+                cells: row(&[Some("7"), Some("t"), Some("프리미엄 원두")]),
+            }],
+            truncated: false,
+            truncation_reason: None,
+        };
+
+        assert_eq!(
+            export_pg_table_data(&table, ExportFormat::SqlInsert),
+            "INSERT INTO \"public\".\"order items\" (\"id\", \"active\", \"label\") VALUES (7, TRUE, '프리미엄 원두');"
+        );
+
+        crate::block_on(async {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("dbgate_export_mod_test_{unique}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(build_export_filename("public.order items", "sql"));
+            let written = export_pg_table_data_to_file(path.clone(), &table, ExportFormat::SqlInsert)
+                .await
+                .unwrap();
+            assert_eq!(written, path.to_string_lossy());
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "INSERT INTO \"public\".\"order items\" (\"id\", \"active\", \"label\") VALUES (7, TRUE, '프리미엄 원두');"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+}

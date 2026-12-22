@@ -2,6 +2,8 @@
 //! connection profiles + OS Keychain secrets, and the shared async session/service layer).
 
 pub mod error;
+pub mod export;
+pub mod pg_type_editor;
 pub mod postgres;
 pub mod profiles;
 pub mod redis_db;
@@ -12,6 +14,23 @@ pub mod ssl;
 pub use error::{
     CommandError, ErrorKind, TruncationReason, CONNECT_TIMEOUT_SECS, MAX_PREVIEW_BYTES,
     MAX_PREVIEW_ROWS, QUERY_TIMEOUT_SECS,
+};
+pub use export::{
+    build_export_filename, disambiguate_columns, export_pg_table_data,
+    export_pg_table_data_to_file, export_query_result, export_query_result_to_file, export_rows,
+    export_rows_to_file, format_csv, format_csv_values, format_json, format_json_values,
+    format_markdown, format_row_json, format_row_tsv, format_sql_insert, format_sql_insert_values,
+    format_tsv, quote_sql_ident, ExportFormat, SqlInsertOptions,
+};
+pub use pg_type_editor::{
+    apply_picker_value_to_pg_string, classify_pg_type, detect_pg_editor_kind, format_byte_size,
+    format_cell_display, format_pg_datetime_parts, format_tz_offset_minutes, get_utf8_byte_length,
+    is_long_or_multiline_text, is_pg_array_type, is_pg_temporal_kind, is_pg_text_column_type,
+    is_pg_time_with_tz, normalize_pg_boolean, normalize_pg_type_name, parse_pg_datetime_for_picker,
+    validate_and_format_json, validate_and_normalize_cell_str, validate_and_normalize_pg_cell,
+    validate_and_normalize_table_changes, validate_json, validate_pg_cell_value, CellDisplay,
+    CellValidationError, JsonValidationResult, PgEditorKind, PgTypeClass,
+    DEFAULT_CELL_DISPLAY_MAX_CHARS, DEFAULT_LONG_TEXT_THRESHOLD,
 };
 pub use postgres::{
     ConnectionInfo, Database, PgApplyChangesResult, PgCellValue, PgColumnMeta, PgDataRow,
