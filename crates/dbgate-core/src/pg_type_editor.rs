@@ -312,6 +312,9 @@ fn parse_u32_exact(s: &str) -> Option<u32> {
 
 /// Parses strict `YYYY-MM-DD` (4-digit year, valid calendar month & day).
 fn parse_calendar_date(s: &str) -> Option<(i32, u8, u8)> {
+    if !s.is_ascii() {
+        return None;
+    }
     let bytes = s.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -338,6 +341,9 @@ struct ParsedTimeParts<'a> {
 }
 
 fn validate_tz_suffix(tz: &str) -> bool {
+    if !tz.is_ascii() {
+        return false;
+    }
     if tz == "Z" || tz == "z" {
         return true;
     }
@@ -384,6 +390,9 @@ fn validate_tz_suffix(tz: &str) -> bool {
 
 /// Parses `HH:MM[:SS][.frac][TZ]` with bounds validation (`00:00:00..=23:59:59.999...` or `24:00:00`).
 fn parse_pg_time_parts(s: &str, allow_tz: bool) -> Option<ParsedTimeParts<'_>> {
+    if !s.is_ascii() {
+        return None;
+    }
     let bytes = s.as_bytes();
     if bytes.len() < 5 || bytes[2] != b':' {
         return None;
@@ -457,7 +466,7 @@ struct ParsedTimestampParts<'a> {
 }
 
 fn parse_pg_timestamp_parts(s: &str, allow_tz: bool) -> Option<ParsedTimestampParts<'_>> {
-    if s.len() < 16 {
+    if !s.is_ascii() || s.len() < 16 {
         return None;
     }
     let date_part = &s[0..10];
@@ -792,7 +801,10 @@ fn is_valid_pg_numeric_literal(s: &str) -> bool {
 fn validate_pg_array_literal(s: &str) -> Result<(), &'static str> {
     // Strip optional PostgreSQL dimension specification prefix like `[1:2][1:3]=`
     let mut body = s;
+    let mut saw_dim = false;
+    let mut saw_eq = false;
     while body.starts_with('[') {
+        saw_dim = true;
         let Some(end_bracket) = body.find(']') else {
             return Err("배열 차원 표기('[...]')가 닫히지 않았습니다.");
         };
@@ -806,8 +818,12 @@ fn validate_pg_array_literal(s: &str) -> Result<(), &'static str> {
         body = &body[end_bracket + 1..];
         if let Some(after_eq) = body.strip_prefix('=') {
             body = after_eq;
+            saw_eq = true;
             break;
         }
+    }
+    if saw_dim && !saw_eq {
+        return Err("배열 차원 표기 뒤에는 '='이 필요합니다 (예: [1:2]={10,20}).");
     }
 
     if !body.starts_with('{') || !body.ends_with('}') {
@@ -1759,6 +1775,10 @@ mod tests {
             "[1:2]={10,20}"
         );
         assert_eq!(
+            validate_and_normalize_cell_str("int4[]", "[1:2][1:2]={{1,2},{3,4}}").unwrap(),
+            "[1:2][1:2]={{1,2},{3,4}}"
+        );
+        assert_eq!(
             validate_and_normalize_cell_str("int4[]", "{{1,2},{3,4}}").unwrap(),
             "{{1,2},{3,4}}"
         );
@@ -1766,9 +1786,44 @@ mod tests {
             validate_and_normalize_cell_str("text[]", r#"{a\,b,c\}d}"#).unwrap(),
             r#"{a\,b,c\}d}"#
         );
+        assert!(validate_and_normalize_cell_str("int4[]", "[1:2]{1,2}").is_err());
         assert!(validate_and_normalize_cell_str("text[]", "not-an-array").is_err());
         assert!(validate_and_normalize_cell_str("text[]", "{1,,2}").is_err());
         assert!(validate_and_normalize_cell_str("text[]", r#"{"unterminated}"#).is_err());
+
+        // Korean / multi-byte UTF-8 inputs must never panic on byte-index slicing across all
+        // temporal validators and picker helpers
+        let multibyte_inputs = [
+            "한글날짜입력테스트",
+            "2026-12-한",
+            "12:한",
+            "12:34:한",
+            "12:34:56+한a",
+            "12:34:56+ab:한",
+            "2026-12-22 12:34:56+한a",
+            "한글🚀테스트문자열입니다",
+        ];
+        for sample in multibyte_inputs {
+            for ty in ["date", "time", "timetz", "timestamp", "timestamptz", "uuid"] {
+                assert!(
+                    validate_and_normalize_cell_str(ty, sample).is_err(),
+                    "expected Err (not panic) for ({ty}, {sample:?})"
+                );
+            }
+            for kind in [
+                PgEditorKind::Date,
+                PgEditorKind::Time,
+                PgEditorKind::Timestamp,
+                PgEditorKind::Timestamptz,
+            ] {
+                assert_eq!(
+                    parse_pg_datetime_for_picker(Some(sample), kind),
+                    "",
+                    "picker parse must not panic for ({kind:?}, {sample:?})"
+                );
+                let _ = apply_picker_value_to_pg_string(sample, Some(sample), kind, true, Some("+09:00"));
+            }
+        }
 
         // Temporal: date, time, timetz, timestamp, timestamptz
         assert_eq!(
