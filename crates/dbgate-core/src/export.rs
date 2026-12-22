@@ -55,15 +55,35 @@ pub struct SqlInsertOptions {
     pub table: Option<String>,
     #[serde(default)]
     pub column_types: Vec<String>,
+    #[serde(default)]
+    pub overriding_system_value: bool,
+}
+
+fn sql_insert_column_indices(table: &PgTableDataResponse) -> Vec<usize> {
+    table
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, col)| (!col.is_generated).then_some(idx))
+        .collect()
 }
 
 impl SqlInsertOptions {
-    /// Builds `SqlInsertOptions` directly from a `PgTableDataResponse` (schema, table, and PG type names).
+    /// Builds `SqlInsertOptions` directly from a `PgTableDataResponse` (schema, table,
+    /// non-generated PG type names, and `OVERRIDING SYSTEM VALUE` when any non-generated
+    /// identity column is included).
     pub fn from_pg_table(table: &PgTableDataResponse) -> Self {
+        let kept = sql_insert_column_indices(table);
+        let column_types = kept
+            .iter()
+            .map(|&idx| table.columns[idx].type_name.clone())
+            .collect();
+        let overriding_system_value = kept.iter().any(|&idx| table.columns[idx].is_identity);
         Self {
             schema: Some(table.schema.clone()),
             table: Some(table.name.clone()),
-            column_types: table.columns.iter().map(|c| c.type_name.clone()).collect(),
+            column_types,
+            overriding_system_value,
         }
     }
 }
@@ -530,6 +550,11 @@ pub fn format_sql_insert(
         .map(|c| quote_sql_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
+    let overriding = if options.overriding_system_value {
+        " OVERRIDING SYSTEM VALUE"
+    } else {
+        ""
+    };
 
     rows.iter()
         .map(|row| {
@@ -541,14 +566,14 @@ pub fn format_sql_insert(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("INSERT INTO {target} ({col_list}) VALUES ({values});")
+            format!("INSERT INTO {target} ({col_list}){overriding} VALUES ({values});")
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 /// Formats tabular `serde_json::Value` rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements,
-/// with duplicate column disambiguation (F-06).
+/// with duplicate column disambiguation.
 pub fn format_sql_insert_values(
     columns: &[String],
     rows: &[Vec<serde_json::Value>],
@@ -565,6 +590,11 @@ pub fn format_sql_insert_values(
         .map(|c| quote_sql_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
+    let overriding = if options.overriding_system_value {
+        " OVERRIDING SYSTEM VALUE"
+    } else {
+        ""
+    };
 
     rows.iter()
         .map(|row| {
@@ -576,7 +606,7 @@ pub fn format_sql_insert_values(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("INSERT INTO {target} ({col_list}) VALUES ({values});")
+            format!("INSERT INTO {target} ({col_list}){overriding} VALUES ({values});")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -705,17 +735,44 @@ pub fn export_query_result(
     export_rows(&result.columns, &result.rows, format, sql_options)
 }
 
-/// Exports a [`PgTableDataResponse`] into the requested [`ExportFormat`], automatically
-/// populating schema, table name, and PostgreSQL column types for `ExportFormat::SqlInsert`.
+/// Exports a [`PgTableDataResponse`] into the requested [`ExportFormat`].
+///
+/// For [`ExportFormat::SqlInsert`], excludes PostgreSQL `GENERATED` columns (while preserving exact
+/// alignment across column names, PostgreSQL type hints, and row cells) and emits
+/// `OVERRIDING SYSTEM VALUE` when identity columns are present so exported statements restore
+/// cleanly into an identical empty table. Display formats (CSV, TSV, JSON, Markdown) retain all
+/// columns.
 pub fn export_pg_table_data(table: &PgTableDataResponse, format: ExportFormat) -> String {
+    if format == ExportFormat::SqlInsert {
+        let kept = sql_insert_column_indices(table);
+        let columns: Vec<String> = kept
+            .iter()
+            .map(|&idx| table.columns[idx].name.clone())
+            .collect();
+        let rows: Vec<Vec<Option<String>>> = table
+            .rows
+            .iter()
+            .map(|r| {
+                kept.iter()
+                    .map(|&idx| r.cells.get(idx).cloned().flatten())
+                    .collect()
+            })
+            .collect();
+        let sql_opts = SqlInsertOptions {
+            schema: Some(table.schema.clone()),
+            table: Some(table.name.clone()),
+            column_types: kept
+                .iter()
+                .map(|&idx| table.columns[idx].type_name.clone())
+                .collect(),
+            overriding_system_value: kept.iter().any(|&idx| table.columns[idx].is_identity),
+        };
+        return format_sql_insert(&columns, &rows, &sql_opts);
+    }
+
     let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
     let rows: Vec<Vec<Option<String>>> = table.rows.iter().map(|r| r.cells.clone()).collect();
-    let sql_opts = if format == ExportFormat::SqlInsert {
-        Some(SqlInsertOptions::from_pg_table(table))
-    } else {
-        None
-    };
-    export_rows(&columns, &rows, format, sql_opts.as_ref())
+    export_rows(&columns, &rows, format, None)
 }
 
 /// Formats tabular rows and writes UTF-8 text to `path` via [`write_utf8_text_file`].
@@ -912,6 +969,7 @@ mod tests {
                 "int4[]",
                 "text",
             ]),
+            overriding_system_value: false,
         };
 
         let sql = format_sql_insert(
@@ -976,6 +1034,7 @@ mod tests {
                     schema: None,
                     table: Some("my\"tbl".into()),
                     column_types: vec![],
+                    overriding_system_value: false,
                 }
             ),
             "INSERT INTO \"my\"\"tbl\" (\"x\") VALUES ('1');"
@@ -989,6 +1048,7 @@ mod tests {
                 schema: None,
                 table: None,
                 column_types: cols(&["int4", "text", "int4", "text"]),
+                overriding_system_value: false,
             },
         );
         assert_eq!(
@@ -1145,5 +1205,146 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn export_pg_table_sql_excludes_generated_columns_and_handles_identity_columns() {
+        let make_col =
+            |name: &str, type_name: &str, is_generated: bool, is_identity: bool| PgColumnMeta {
+                name: name.into(),
+                type_name: type_name.into(),
+                type_oid: 25,
+                nullable: true,
+                has_default: false,
+                is_primary_key: name == "id",
+                is_foreign_key: false,
+                is_generated,
+                is_identity,
+                editable: !is_generated && !is_identity,
+            };
+
+        // Mix generated columns in the middle and end alongside an identity column and typed cols
+        let table = PgTableDataResponse {
+            schema: "public".into(),
+            name: "order items".into(),
+            kind: "table".into(),
+            editable: true,
+            identity_mode: PgIdentityMode::PrimaryKey,
+            primary_key_columns: vec!["id".into()],
+            read_only_reason: None,
+            columns: vec![
+                make_col("id", "integer", false, true),
+                make_col("sku", "text", false, false),
+                make_col("upper_sku", "text", true, false),
+                make_col("amount", "numeric(12,2)", false, false),
+                make_col("active", "boolean", false, false),
+                make_col("summary", "text", true, false),
+            ],
+            foreign_keys: vec![],
+            limit: 100,
+            rows: vec![
+                PgDataRow {
+                    row_id: "pk:2:10".into(),
+                    identity: PgRowIdentity::PrimaryKey {
+                        values: vec!["10".into()],
+                    },
+                    cells: row(&[
+                        Some("10"),
+                        Some("sku-1"),
+                        Some("SKU-1"),
+                        Some("120.50"),
+                        Some("true"),
+                        Some("10:SKU-1"),
+                    ]),
+                },
+                PgDataRow {
+                    row_id: "pk:2:20".into(),
+                    identity: PgRowIdentity::PrimaryKey {
+                        values: vec!["20".into()],
+                    },
+                    cells: row(&[
+                        Some("20"),
+                        Some("sku-2"),
+                        Some("SKU-2"),
+                        None,
+                        Some("false"),
+                        Some("20:SKU-2"),
+                    ]),
+                },
+            ],
+            truncated: false,
+            truncation_reason: None,
+        };
+
+        let opts = SqlInsertOptions::from_pg_table(&table);
+        assert_eq!(opts.column_types, cols(&["integer", "text", "numeric(12,2)", "boolean"]));
+        assert!(opts.overriding_system_value);
+
+        // SQL INSERT excludes generated columns, keeps type/cell alignment, and adds OVERRIDING SYSTEM VALUE
+        let sql = export_pg_table_data(&table, ExportFormat::SqlInsert);
+        assert_eq!(
+            sql,
+            [
+                "INSERT INTO \"public\".\"order items\" (\"id\", \"sku\", \"amount\", \"active\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-1', 120.50, TRUE);",
+                "INSERT INTO \"public\".\"order items\" (\"id\", \"sku\", \"amount\", \"active\") OVERRIDING SYSTEM VALUE VALUES (20, 'sku-2', NULL, FALSE);",
+            ]
+            .join("\n")
+        );
+        assert!(!sql.contains("upper_sku"));
+        assert!(!sql.contains("summary"));
+
+        // Value-based SQL INSERT honors overriding_system_value too
+        let val_sql = format_sql_insert_values(
+            &cols(&["id", "sku"]),
+            &[vec![serde_json::json!(10), serde_json::json!("sku-1")]],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("items".into()),
+                column_types: cols(&["integer", "text"]),
+                overriding_system_value: true,
+            },
+        );
+        assert_eq!(
+            val_sql,
+            "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-1');"
+        );
+
+        // Non-SQL display formats keep all generated columns intact
+        let csv = export_pg_table_data(&table, ExportFormat::Csv);
+        assert!(csv.starts_with("id,sku,upper_sku,amount,active,summary\r\n"));
+        assert!(csv.contains("SKU-1"));
+
+        let tsv = export_pg_table_data(&table, ExportFormat::Tsv);
+        assert!(tsv.starts_with("id\tsku\tupper_sku\tamount\tactive\tsummary\n"));
+
+        let json = export_pg_table_data(&table, ExportFormat::Json);
+        assert!(json.contains("\"upper_sku\": \"SKU-1\""));
+        assert!(json.contains("\"summary\": \"10:SKU-1\""));
+
+        let md = export_pg_table_data(&table, ExportFormat::Markdown);
+        assert!(md.contains("| id | sku | upper_sku | amount | active | summary |"));
+
+        // Table without identity columns omits OVERRIDING SYSTEM VALUE
+        let mut no_identity_table = table.clone();
+        no_identity_table.columns[0].is_identity = false;
+        let sql_no_identity = export_pg_table_data(&no_identity_table, ExportFormat::SqlInsert);
+        assert!(!sql_no_identity.contains("OVERRIDING SYSTEM VALUE"));
+        assert!(!sql_no_identity.contains("upper_sku"));
+
+        // Degenerate table where every column is generated returns empty SQL cleanly
+        let mut all_generated = table.clone();
+        for col in &mut all_generated.columns {
+            col.is_generated = true;
+        }
+        assert_eq!(export_pg_table_data(&all_generated, ExportFormat::SqlInsert), "");
+
+        // Deserializing SqlInsertOptions without overridingSystemValue defaults to false
+        let deserialized: SqlInsertOptions = serde_json::from_value(serde_json::json!({
+            "schema": "public",
+            "table": "items",
+            "columnTypes": ["integer"]
+        }))
+        .unwrap();
+        assert!(!deserialized.overriding_system_value);
     }
 }

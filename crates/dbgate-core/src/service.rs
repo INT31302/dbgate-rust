@@ -72,17 +72,73 @@ pub struct RefreshResponse {
     pub databases: Vec<String>,
 }
 
-enum SessionEntry {
+const STALE_DATABASE_ERROR_MESSAGE: &str =
+    "데이터베이스가 전환되어 이전 대상에 대한 요청을 중단했습니다. 화면을 새로고침해 주세요.";
+
+fn validate_expected_pg_database(
+    current_database: &str,
+    expected_database: Option<&str>,
+) -> Result<(), CommandError> {
+    if let Some(expected) = expected_database {
+        if current_database != expected {
+            return Err(CommandError::validation(
+                STALE_DATABASE_ERROR_MESSAGE,
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_expected_redis_db(
+    current_db: i64,
+    expected_db: Option<i64>,
+) -> Result<(), CommandError> {
+    if let Some(expected) = expected_db {
+        if current_db != expected {
+            return Err(CommandError::validation(
+                STALE_DATABASE_ERROR_MESSAGE,
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+enum SessionKind {
     Postgres(Box<Database>),
     Redis(Box<RedisSession>),
 }
 
+struct SessionEntry {
+    kind: SessionKind,
+    generation: u64,
+}
+
 impl SessionEntry {
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Postgres(db) => db.is_closed(),
-            Self::Redis(r) => r.is_closed(),
+    fn new_postgres(db: Database) -> Self {
+        Self {
+            kind: SessionKind::Postgres(Box::new(db)),
+            generation: 0,
         }
+    }
+
+    fn new_redis(session: RedisSession) -> Self {
+        Self {
+            kind: SessionKind::Redis(Box::new(session)),
+            generation: 0,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match &self.kind {
+            SessionKind::Postgres(db) => db.is_closed(),
+            SessionKind::Redis(r) => r.is_closed(),
+        }
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
     }
 }
 
@@ -145,7 +201,7 @@ async fn open_connect_input(
         ConnectInput::Postgres(pg_input) => {
             let (db, relations, databases) = postgres::open_with_workspace(pg_input).await?;
             let info = db.info().clone();
-            let connection_id = state.insert(SessionEntry::Postgres(Box::new(db))).await;
+            let connection_id = state.insert(SessionEntry::new_postgres(db)).await;
             Ok(ConnectResponse::Postgres {
                 connection_id,
                 info,
@@ -157,7 +213,7 @@ async fn open_connect_input(
             let (session, scan) = redis_db::open(redis_input).await?;
             let info = session.info();
             let databases = session.databases();
-            let connection_id = state.insert(SessionEntry::Redis(Box::new(session))).await;
+            let connection_id = state.insert(SessionEntry::new_redis(session)).await;
             Ok(ConnectResponse::Redis {
                 connection_id,
                 info,
@@ -427,19 +483,25 @@ impl DbGateService {
         self.sessions.active_connection_ids().await
     }
 
+    pub async fn session_generation(&self, connection_id: &str) -> Result<u64, CommandError> {
+        let entry_arc = self.sessions.get(connection_id).await?;
+        let entry = entry_arc.read().await;
+        Ok(entry.generation)
+    }
+
     pub async fn refresh(&self, connection_id: &str) -> Result<RefreshResponse, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             let entry = entry_arc.read().await;
-            let res = match &*entry {
-                SessionEntry::Postgres(db) => db
+            let res = match &entry.kind {
+                SessionKind::Postgres(db) => db
                     .refresh_workspace()
                     .await
                     .map(|(relations, databases)| RefreshResponse {
                         relations,
                         databases,
                     }),
-                SessionEntry::Redis(_) => Err(CommandError::validation(
+                SessionKind::Redis(_) => Err(CommandError::validation(
                     "테이블/뷰 새로고침은 PostgreSQL 연결에서만 지원됩니다.",
                     false,
                 )),
@@ -460,8 +522,8 @@ impl DbGateService {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             let mut entry = entry_arc.write().await;
-            let res = match &mut *entry {
-                SessionEntry::Postgres(db) => {
+            let res = match &mut entry.kind {
+                SessionKind::Postgres(db) => {
                     db.switch_database(database)
                         .await
                         .map(|(info, relations, databases)| SwitchDatabaseResponse::Postgres {
@@ -471,7 +533,7 @@ impl DbGateService {
                             databases,
                         })
                 }
-                SessionEntry::Redis(r) => r.switch_database(database).await.map(|scan| {
+                SessionKind::Redis(r) => r.switch_database(database).await.map(|scan| {
                     let info = r.info();
                     let databases = r.databases();
                     SwitchDatabaseResponse::Redis {
@@ -484,6 +546,9 @@ impl DbGateService {
                     }
                 }),
             };
+            if res.is_ok() {
+                entry.bump_generation();
+            }
             (res, entry.is_closed())
         };
         if should_drop_session(&result, is_closed) {
@@ -497,13 +562,29 @@ impl DbGateService {
         connection_id: &str,
         sql: &str,
     ) -> Result<QueryResult, CommandError> {
+        self.execute_in_database(connection_id, None, sql).await
+    }
+
+    /// Executes SQL after verifying under the exclusive session lock that the active PostgreSQL
+    /// database still matches `expected_database` (when provided).
+    pub async fn execute_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+    ) -> Result<QueryResult, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             // Exclusive lock: user SQL may issue BEGIN/COMMIT/SET session state.
             let entry = entry_arc.write().await;
-            let res = match &*entry {
-                SessionEntry::Postgres(db) => db.execute(sql).await,
-                SessionEntry::Redis(_) => Err(CommandError::validation(
+            let res = match &entry.kind {
+                SessionKind::Postgres(db) => {
+                    match validate_expected_pg_database(&db.info().database, expected_database) {
+                        Ok(()) => db.execute(sql).await,
+                        Err(err) => Err(err),
+                    }
+                }
+                SessionKind::Redis(_) => Err(CommandError::validation(
                     "SQL 실행은 PostgreSQL 연결에서만 지원됩니다.",
                     false,
                 )),
@@ -523,13 +604,43 @@ impl DbGateService {
         cursor: Option<u64>,
         count: Option<usize>,
     ) -> Result<RedisScanResponse, CommandError> {
+        self.redis_scan_inner(connection_id, None, pattern, cursor, count)
+            .await
+    }
+
+    /// Scans Redis keys after verifying under the session lock that the active Redis DB index
+    /// still matches `expected_db` (when provided).
+    pub async fn redis_scan_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        pattern: Option<String>,
+        cursor: Option<u64>,
+        count: Option<usize>,
+    ) -> Result<RedisScanResponse, CommandError> {
+        self.redis_scan_inner(connection_id, expected_db, pattern.as_deref(), cursor, count)
+            .await
+    }
+
+    async fn redis_scan_inner(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        pattern: Option<&str>,
+        cursor: Option<u64>,
+        count: Option<usize>,
+    ) -> Result<RedisScanResponse, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             // Shared read lock: Redis MultiplexedConnection supports concurrent scan + key reads.
             let entry = entry_arc.read().await;
-            let res = match &*entry {
-                SessionEntry::Redis(r) => r.scan(pattern, cursor, count).await,
-                SessionEntry::Postgres(_) => Err(CommandError::validation(
+            let res = match &entry.kind {
+                SessionKind::Redis(r) => match validate_expected_redis_db(r.info().db, expected_db)
+                {
+                    Ok(()) => r.scan(pattern, cursor, count).await,
+                    Err(err) => Err(err),
+                },
+                SessionKind::Postgres(_) => Err(CommandError::validation(
                     "키 스캔은 Redis 연결에서만 지원됩니다.",
                     false,
                 )),
@@ -547,12 +658,36 @@ impl DbGateService {
         connection_id: &str,
         key: &str,
     ) -> Result<RedisKeyPreview, CommandError> {
+        self.redis_get_inner(connection_id, None, key).await
+    }
+
+    /// Reads a Redis key preview after verifying under the session lock that the active Redis DB
+    /// index still matches `expected_db` (when provided).
+    pub async fn redis_get_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        key: String,
+    ) -> Result<RedisKeyPreview, CommandError> {
+        self.redis_get_inner(connection_id, expected_db, &key).await
+    }
+
+    async fn redis_get_inner(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        key: &str,
+    ) -> Result<RedisKeyPreview, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             let entry = entry_arc.read().await;
-            let res = match &*entry {
-                SessionEntry::Redis(r) => r.get_key(key).await,
-                SessionEntry::Postgres(_) => Err(CommandError::validation(
+            let res = match &entry.kind {
+                SessionKind::Redis(r) => match validate_expected_redis_db(r.info().db, expected_db)
+                {
+                    Ok(()) => r.get_key(key).await,
+                    Err(err) => Err(err),
+                },
+                SessionKind::Postgres(_) => Err(CommandError::validation(
                     "키 미리보기는 Redis 연결에서만 지원됩니다.",
                     false,
                 )),
@@ -570,17 +705,54 @@ impl DbGateService {
         connection_id: &str,
         command: &str,
     ) -> Result<RedisCommandResult, CommandError> {
+        self.redis_execute_inner(connection_id, None, command).await
+    }
+
+    /// Executes a Redis console script after verifying under the exclusive session lock that the
+    /// active Redis DB index still matches `expected_db` (when provided).
+    pub async fn redis_execute_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        script: String,
+    ) -> Result<RedisCommandResult, CommandError> {
+        self.redis_execute_inner(connection_id, expected_db, &script)
+            .await
+    }
+
+    async fn redis_execute_inner(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        command: &str,
+    ) -> Result<RedisCommandResult, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             // Exclusive lock: console scripts may run SELECT / MULTI / AUTH.
             let mut entry = entry_arc.write().await;
-            let res = match &mut *entry {
-                SessionEntry::Redis(r) => r.execute(command).await,
-                SessionEntry::Postgres(_) => Err(CommandError::validation(
+            let mut db_changed = false;
+            let res = match &mut entry.kind {
+                SessionKind::Redis(r) => {
+                    let prev_db = r.info().db;
+                    match validate_expected_redis_db(prev_db, expected_db) {
+                        Ok(()) => {
+                            let exec_res = r.execute(command).await;
+                            if r.info().db != prev_db {
+                                db_changed = true;
+                            }
+                            exec_res
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                SessionKind::Postgres(_) => Err(CommandError::validation(
                     "Redis 명령 실행은 Redis 연결에서만 지원됩니다.",
                     false,
                 )),
             };
+            if db_changed {
+                entry.bump_generation();
+            }
             (res, entry.is_closed())
         };
         if should_drop_session(&result, is_closed) {
@@ -595,12 +767,30 @@ impl DbGateService {
         schema: &str,
         name: &str,
     ) -> Result<PgDdlResponse, CommandError> {
+        self.pg_get_ddl_in_database(connection_id, None, schema, name)
+            .await
+    }
+
+    /// Loads PostgreSQL DDL after verifying under the session lock that the active PostgreSQL
+    /// database still matches `expected_database` (when provided).
+    pub async fn pg_get_ddl_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> Result<PgDdlResponse, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             let entry = entry_arc.read().await;
-            let res = match &*entry {
-                SessionEntry::Postgres(db) => db.get_ddl(schema, name).await,
-                SessionEntry::Redis(_) => Err(CommandError::validation(
+            let res = match &entry.kind {
+                SessionKind::Postgres(db) => {
+                    match validate_expected_pg_database(&db.info().database, expected_database) {
+                        Ok(()) => db.get_ddl(schema, table).await,
+                        Err(err) => Err(err),
+                    }
+                }
+                SessionKind::Redis(_) => Err(CommandError::validation(
                     "DDL 조회는 PostgreSQL 연결에서만 지원됩니다.",
                     false,
                 )),
@@ -620,12 +810,43 @@ impl DbGateService {
         name: &str,
         options: &PgTableDataQueryOptions,
     ) -> Result<PgTableDataResponse, CommandError> {
+        self.pg_load_table_data_inner(connection_id, None, schema, name, options)
+            .await
+    }
+
+    /// Loads PostgreSQL table data after verifying under the session lock that the active
+    /// PostgreSQL database still matches `expected_database` (when provided).
+    pub async fn pg_load_table_data_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        schema: &str,
+        table: &str,
+        options: PgTableDataQueryOptions,
+    ) -> Result<PgTableDataResponse, CommandError> {
+        self.pg_load_table_data_inner(connection_id, expected_database, schema, table, &options)
+            .await
+    }
+
+    async fn pg_load_table_data_inner(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        schema: &str,
+        name: &str,
+        options: &PgTableDataQueryOptions,
+    ) -> Result<PgTableDataResponse, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             let entry = entry_arc.read().await;
-            let res = match &*entry {
-                SessionEntry::Postgres(db) => db.load_table_data(schema, name, options).await,
-                SessionEntry::Redis(_) => Err(CommandError::validation(
+            let res = match &entry.kind {
+                SessionKind::Postgres(db) => {
+                    match validate_expected_pg_database(&db.info().database, expected_database) {
+                        Ok(()) => db.load_table_data(schema, name, options).await,
+                        Err(err) => Err(err),
+                    }
+                }
+                SessionKind::Redis(_) => Err(CommandError::validation(
                     "테이블 데이터 조회는 PostgreSQL 연결에서만 지원됩니다.",
                     false,
                 )),
@@ -643,13 +864,40 @@ impl DbGateService {
         connection_id: &str,
         input: &PgTableChangesInput,
     ) -> Result<PgApplyChangesResult, CommandError> {
+        self.pg_apply_table_changes_inner(connection_id, None, input)
+            .await
+    }
+
+    /// Applies PostgreSQL table edits after verifying under the exclusive session lock that the
+    /// active PostgreSQL database still matches `expected_database` (when provided).
+    pub async fn pg_apply_table_changes_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        input: PgTableChangesInput,
+    ) -> Result<PgApplyChangesResult, CommandError> {
+        self.pg_apply_table_changes_inner(connection_id, expected_database, &input)
+            .await
+    }
+
+    async fn pg_apply_table_changes_inner(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        input: &PgTableChangesInput,
+    ) -> Result<PgApplyChangesResult, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             // Exclusive lock: runs an explicit BEGIN...COMMIT transaction.
             let entry = entry_arc.write().await;
-            let res = match &*entry {
-                SessionEntry::Postgres(db) => db.apply_table_changes(input).await,
-                SessionEntry::Redis(_) => Err(CommandError::validation(
+            let res = match &entry.kind {
+                SessionKind::Postgres(db) => {
+                    match validate_expected_pg_database(&db.info().database, expected_database) {
+                        Ok(()) => db.apply_table_changes(input).await,
+                        Err(err) => Err(err),
+                    }
+                }
+                SessionKind::Redis(_) => Err(CommandError::validation(
                     "테이블 데이터 편집은 PostgreSQL 연결에서만 지원됩니다.",
                     false,
                 )),
@@ -667,12 +915,38 @@ impl DbGateService {
         connection_id: &str,
         input: &RedisKeyMutationInput,
     ) -> Result<RedisKeyPreview, CommandError> {
+        self.redis_mutate_key_inner(connection_id, None, input)
+            .await
+    }
+
+    /// Mutates a Redis key after verifying under the session lock that the active Redis DB index
+    /// still matches `expected_db` (when provided).
+    pub async fn redis_mutate_key_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        input: RedisKeyMutationInput,
+    ) -> Result<RedisKeyPreview, CommandError> {
+        self.redis_mutate_key_inner(connection_id, expected_db, &input)
+            .await
+    }
+
+    async fn redis_mutate_key_inner(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        input: &RedisKeyMutationInput,
+    ) -> Result<RedisKeyPreview, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             let entry = entry_arc.read().await;
-            let res = match &*entry {
-                SessionEntry::Redis(r) => r.mutate_key(input).await,
-                SessionEntry::Postgres(_) => Err(CommandError::validation(
+            let res = match &entry.kind {
+                SessionKind::Redis(r) => match validate_expected_redis_db(r.info().db, expected_db)
+                {
+                    Ok(()) => r.mutate_key(input).await,
+                    Err(err) => Err(err),
+                },
+                SessionKind::Postgres(_) => Err(CommandError::validation(
                     "키 값 편집은 Redis 연결에서만 지원됩니다.",
                     false,
                 )),
@@ -1298,6 +1572,106 @@ mod tests {
         for op_json in redis_ops {
             let _: RedisKeyMutationInput = serde_json::from_value(op_json).unwrap();
         }
+    }
+
+    #[test]
+    fn expected_database_guards_reject_stale_targets_without_disconnecting() {
+        assert!(validate_expected_pg_database("mvp_primary", None).is_ok());
+        assert!(validate_expected_pg_database("mvp_primary", Some("mvp_primary")).is_ok());
+        let pg_err = validate_expected_pg_database("mvp_secondary", Some("mvp_primary"))
+            .unwrap_err();
+        assert_eq!(pg_err.kind, ErrorKind::Validation);
+        assert!(!pg_err.disconnected);
+        assert_eq!(pg_err.message, STALE_DATABASE_ERROR_MESSAGE);
+
+        assert!(validate_expected_redis_db(1, None).is_ok());
+        assert!(validate_expected_redis_db(1, Some(1)).is_ok());
+        let redis_err = validate_expected_redis_db(1, Some(0)).unwrap_err();
+        assert_eq!(redis_err.kind, ErrorKind::Validation);
+        assert!(!redis_err.disconnected);
+        assert_eq!(redis_err.message, STALE_DATABASE_ERROR_MESSAGE);
+
+        crate::block_on(async {
+            let service = DbGateService::with_profile_store(
+                None,
+                ProfileStore::with_secret_store(Arc::new(InMemorySecretStore::default())),
+            );
+            let pg_missing = service
+                .execute_in_database("conn-missing", Some("mvp_primary"), "SELECT 1")
+                .await
+                .unwrap_err();
+            assert_eq!(pg_missing.kind, ErrorKind::ConnectionClosed);
+            assert!(pg_missing.disconnected);
+
+            let ddl_missing = service
+                .pg_get_ddl_in_database("conn-missing", Some("mvp_primary"), "public", "t")
+                .await
+                .unwrap_err();
+            assert_eq!(ddl_missing.kind, ErrorKind::ConnectionClosed);
+
+            let load_missing = service
+                .pg_load_table_data_in_database(
+                    "conn-missing",
+                    Some("mvp_primary"),
+                    "public",
+                    "t",
+                    PgTableDataQueryOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(load_missing.kind, ErrorKind::ConnectionClosed);
+
+            let apply_missing = service
+                .pg_apply_table_changes_in_database(
+                    "conn-missing",
+                    Some("mvp_primary"),
+                    PgTableChangesInput {
+                        schema: "public".into(),
+                        name: "t".into(),
+                        identity_mode: PgIdentityMode::PrimaryKey,
+                        inserts: vec![],
+                        updates: vec![],
+                        deletes: vec![],
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(apply_missing.kind, ErrorKind::ConnectionClosed);
+
+            let scan_missing = service
+                .redis_scan_in_db("conn-missing", Some(0), None, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(scan_missing.kind, ErrorKind::ConnectionClosed);
+
+            let get_missing = service
+                .redis_get_in_db("conn-missing", Some(0), "k".into())
+                .await
+                .unwrap_err();
+            assert_eq!(get_missing.kind, ErrorKind::ConnectionClosed);
+
+            let mut_missing = service
+                .redis_mutate_key_in_db(
+                    "conn-missing",
+                    Some(0),
+                    RedisKeyMutationInput::SetTtl {
+                        key: "k".into(),
+                        ttl_seconds: -1,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(mut_missing.kind, ErrorKind::ConnectionClosed);
+
+            let exec_missing = service
+                .redis_execute_in_db("conn-missing", Some(0), "PING".into())
+                .await
+                .unwrap_err();
+            assert_eq!(exec_missing.kind, ErrorKind::ConnectionClosed);
+
+            let gen_missing = service.session_generation("conn-missing").await.unwrap_err();
+            assert_eq!(gen_missing.kind, ErrorKind::ConnectionClosed);
+        });
     }
 
     #[test]

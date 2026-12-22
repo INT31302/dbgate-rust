@@ -40,6 +40,32 @@ pub enum PgRowIdentity {
     None,
 }
 
+impl PgRowIdentity {
+    /// Returns a deterministic, collision-free row identifier derived from this row's identity.
+    ///
+    /// - `PrimaryKey` uses a length-prefixed encoding (`pk:<byte_len>:<value>|...`) so composite
+    ///   keys and values containing delimiters (`|`, `:`) never collide.
+    /// - `Ctid` encodes the tuple identifier (`ctid:<ctid>`).
+    /// - `None` falls back to the result-set row index (`row:<fallback_index>`).
+    pub fn stable_row_id(&self, fallback_index: usize) -> String {
+        match self {
+            Self::PrimaryKey { values } => {
+                let mut out = String::from("pk:");
+                for (i, val) in values.iter().enumerate() {
+                    if i > 0 {
+                        out.push('|');
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{}:{val}", val.len());
+                }
+                out
+            }
+            Self::Ctid { ctid } => format!("ctid:{ctid}"),
+            Self::None => format!("row:{fallback_index}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PgForeignKeyDirection {
@@ -1559,8 +1585,9 @@ impl Database {
                         PgIdentityMode::None => PgRowIdentity::None,
                     };
 
+                    let row_id = identity.stable_row_id(idx);
                     rows.push(PgDataRow {
-                        row_id: idx.to_string(),
+                        row_id,
                         identity,
                         cells,
                     });
@@ -1873,6 +1900,76 @@ mod tests {
             ],
             foreign_keys: Vec::new(),
         }
+    }
+
+    #[test]
+    fn stable_row_id_is_deterministic_and_collision_free() {
+        let single_pk = PgRowIdentity::PrimaryKey {
+            values: vec!["42".into()],
+        };
+        assert_eq!(single_pk.stable_row_id(0), "pk:2:42");
+        assert_eq!(single_pk.stable_row_id(99), "pk:2:42");
+
+        // Composite keys with pipe/colon delimiters must never collide across splits or arities.
+        let split_a = PgRowIdentity::PrimaryKey {
+            values: vec!["a|b".into(), "c".into()],
+        };
+        let split_b = PgRowIdentity::PrimaryKey {
+            values: vec!["a".into(), "b|c".into()],
+        };
+        let single_encoded = PgRowIdentity::PrimaryKey {
+            values: vec!["a|1:b".into()],
+        };
+        let pair_ab = PgRowIdentity::PrimaryKey {
+            values: vec!["a".into(), "b".into()],
+        };
+        assert_eq!(split_a.stable_row_id(0), "pk:3:a|b|1:c");
+        assert_eq!(split_b.stable_row_id(0), "pk:1:a|3:b|c");
+        assert_ne!(split_a.stable_row_id(0), split_b.stable_row_id(0));
+        assert_ne!(single_encoded.stable_row_id(0), pair_ab.stable_row_id(0));
+
+        // Empty values and delimiter-only values remain distinct.
+        let one_empty = PgRowIdentity::PrimaryKey {
+            values: vec!["".into()],
+        };
+        let two_empty = PgRowIdentity::PrimaryKey {
+            values: vec!["".into(), "".into()],
+        };
+        let pipe_zero = PgRowIdentity::PrimaryKey {
+            values: vec!["|0:".into()],
+        };
+        assert_eq!(one_empty.stable_row_id(0), "pk:0:");
+        assert_eq!(two_empty.stable_row_id(0), "pk:0:|0:");
+        assert_eq!(pipe_zero.stable_row_id(0), "pk:3:|0:");
+        assert_ne!(one_empty.stable_row_id(0), two_empty.stable_row_id(0));
+        assert_ne!(two_empty.stable_row_id(0), pipe_zero.stable_row_id(0));
+
+        // Multi-byte UTF-8 keys encode exact UTF-8 byte lengths.
+        let kr_a = PgRowIdentity::PrimaryKey {
+            values: vec!["한글|값".into(), "2".into()],
+        };
+        let kr_b = PgRowIdentity::PrimaryKey {
+            values: vec!["한글".into(), "값|2".into()],
+        };
+        assert_ne!(kr_a.stable_row_id(0), kr_b.stable_row_id(0));
+
+        // Ctid and None identities use disjoint prefixes that never collide with PrimaryKey.
+        let ctid = PgRowIdentity::Ctid {
+            ctid: "(0,3)".into(),
+        };
+        let pk_imitating_ctid = PgRowIdentity::PrimaryKey {
+            values: vec!["ctid:(0,3)".into()],
+        };
+        assert_eq!(ctid.stable_row_id(0), "ctid:(0,3)");
+        assert_ne!(ctid.stable_row_id(0), pk_imitating_ctid.stable_row_id(0));
+
+        let none_0 = PgRowIdentity::None;
+        let pk_imitating_none = PgRowIdentity::PrimaryKey {
+            values: vec!["row:0".into()],
+        };
+        assert_eq!(none_0.stable_row_id(0), "row:0");
+        assert_eq!(none_0.stable_row_id(7), "row:7");
+        assert_ne!(none_0.stable_row_id(0), pk_imitating_none.stable_row_id(0));
     }
 
     #[test]
@@ -2503,6 +2600,42 @@ mod tests {
             assert!(!view_data.editable);
             assert_eq!(view_data.identity_mode, PgIdentityMode::None);
             assert!(view_data.read_only_reason.is_some());
+            assert_eq!(view_data.rows[0].row_id, "row:0");
+            assert_eq!(view_data.rows[1].row_id, "row:1");
+
+            // Stable row_id across reversed sort orders on PK table
+            let pk_asc = db
+                .load_table_data(
+                    "dbgate_ddl_edit_test",
+                    "order items",
+                    &PgTableDataQueryOptions {
+                        sort: vec![PgTableSortInput {
+                            column: "id".into(),
+                            direction: PgSortDirection::Asc,
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let pk_desc = db
+                .load_table_data(
+                    "dbgate_ddl_edit_test",
+                    "order items",
+                    &PgTableDataQueryOptions {
+                        sort: vec![PgTableSortInput {
+                            column: "id".into(),
+                            direction: PgSortDirection::Desc,
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(pk_asc.rows[0].row_id, "pk:1:1");
+            assert_eq!(pk_asc.rows[1].row_id, "pk:1:2");
+            assert_eq!(pk_desc.rows[0].row_id, pk_asc.rows[1].row_id);
+            assert_eq!(pk_desc.rows[1].row_id, pk_asc.rows[0].row_id);
 
             // 4. pg_apply_table_changes on PK table:
             //    - INSERT with SQL injection literal + DEFAULT + empty string "" vs NULL
@@ -2636,6 +2769,9 @@ mod tests {
             assert!(ctid_data.editable);
             assert_eq!(ctid_data.identity_mode, PgIdentityMode::Ctid);
             assert_eq!(ctid_data.rows.len(), 2);
+            assert!(ctid_data.rows[0].row_id.starts_with("ctid:"));
+            assert!(ctid_data.rows[1].row_id.starts_with("ctid:"));
+            assert_ne!(ctid_data.rows[0].row_id, ctid_data.rows[1].row_id);
 
             let row0_id = ctid_data.rows[0].identity.clone();
             let row1_id = ctid_data.rows[1].identity.clone();

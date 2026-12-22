@@ -1178,3 +1178,594 @@ async fn live_service_redis_end_to_end() {
     assert_eq!(post_disc.kind, ErrorKind::ConnectionClosed);
     assert!(post_disc.disconnected);
 }
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_pg_stable_row_id_and_database_guard() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+    let pg = parse_pg_url(&pg_url);
+
+    let env = IsolatedServiceEnv::new("pg_guard");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url.clone(),
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let (conn_id, databases) = match connected {
+        ConnectResponse::Postgres {
+            connection_id,
+            databases,
+            ..
+        } => (connection_id, databases),
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 0);
+
+    let schema = format!("dbgate_guard_live_{}", std::process::id());
+    svc.execute_in_database(
+        &conn_id,
+        Some(&pg.database),
+        &format!(
+            r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+               CREATE SCHEMA "{schema}";
+               CREATE TABLE "{schema}".comp_keys (
+                 part_a text NOT NULL,
+                 part_b text NOT NULL,
+                 label text NOT NULL,
+                 PRIMARY KEY (part_a, part_b)
+               );
+               INSERT INTO "{schema}".comp_keys (part_a, part_b, label) VALUES
+                 ('a|b', 'c', 'first'),
+                 ('a', 'b|c', 'second'),
+                 ('한글|키', '2', 'third');"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Stable, collision-free row_id across reversed sort orders on composite PK with delimiters
+    let asc = svc
+        .pg_load_table_data_in_database(
+            &conn_id,
+            Some(&pg.database),
+            &schema,
+            "comp_keys",
+            PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "label".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let desc = svc
+        .pg_load_table_data_in_database(
+            &conn_id,
+            Some(&pg.database),
+            &schema,
+            "comp_keys",
+            PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "label".into(),
+                    direction: PgSortDirection::Desc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(asc.rows.len(), 3);
+    assert_eq!(desc.rows.len(), 3);
+    let asc_ids: HashSet<&str> = asc.rows.iter().map(|r| r.row_id.as_str()).collect();
+    assert_eq!(asc_ids.len(), 3, "composite PK row_ids with delimiters must not collide");
+    assert_eq!(asc.rows[0].row_id, desc.rows[2].row_id);
+    assert_eq!(asc.rows[1].row_id, desc.rows[1].row_id);
+    assert_eq!(asc.rows[2].row_id, desc.rows[0].row_id);
+
+    // Matching expected_database succeeds for DDL & table changes
+    let ddl = svc
+        .pg_get_ddl_in_database(&conn_id, Some(&pg.database), &schema, "comp_keys")
+        .await
+        .unwrap();
+    assert!(ddl.ddl.contains("comp_keys"));
+
+    // Stale expected_database rejects execute, load, DDL, and apply WITHOUT mutating or disconnecting
+    let stale_exec = svc
+        .execute_in_database(
+            &conn_id,
+            Some("stale_other_db"),
+            &format!("DELETE FROM \"{schema}\".comp_keys"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_exec.kind, ErrorKind::Validation);
+    assert!(!stale_exec.disconnected);
+    assert!(stale_exec
+        .message
+        .contains("데이터베이스가 전환되어 이전 대상에 대한 요청을 중단했습니다"));
+
+    let stale_load = svc
+        .pg_load_table_data_in_database(
+            &conn_id,
+            Some("stale_other_db"),
+            &schema,
+            "comp_keys",
+            PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_load.kind, ErrorKind::Validation);
+    assert!(!stale_load.disconnected);
+
+    let stale_ddl = svc
+        .pg_get_ddl_in_database(&conn_id, Some("stale_other_db"), &schema, "comp_keys")
+        .await
+        .unwrap_err();
+    assert_eq!(stale_ddl.kind, ErrorKind::Validation);
+    assert!(!stale_ddl.disconnected);
+
+    let stale_apply = svc
+        .pg_apply_table_changes_in_database(
+            &conn_id,
+            Some("stale_other_db"),
+            PgTableChangesInput {
+                schema: schema.clone(),
+                name: "comp_keys".into(),
+                identity_mode: PgIdentityMode::PrimaryKey,
+                inserts: vec![],
+                updates: vec![],
+                deletes: vec![PgDeleteRowInput {
+                    identity: PgRowIdentity::PrimaryKey {
+                        values: vec!["a|b".into(), "c".into()],
+                    },
+                    expected_cells: HashMap::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_apply.kind, ErrorKind::Validation);
+    assert!(!stale_apply.disconnected);
+
+    // Confirm zero side effects from rejected stale requests
+    let still_intact = svc
+        .execute_in_database(
+            &conn_id,
+            Some(&pg.database),
+            &format!("SELECT count(*) FROM \"{schema}\".comp_keys"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_intact.rows[0][0].as_deref(), Some("3"));
+
+    // Verify generation bumps and stale-DB guard across real switch_database when mvp_secondary exists
+    if databases.iter().any(|d| d == "mvp_secondary") {
+        svc.switch_database(&conn_id, "mvp_secondary").await.unwrap();
+        assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 1);
+
+        let rejected_old_db = svc
+            .execute_in_database(&conn_id, Some(&pg.database), "SELECT current_database()")
+            .await
+            .unwrap_err();
+        assert_eq!(rejected_old_db.kind, ErrorKind::Validation);
+        assert!(!rejected_old_db.disconnected);
+
+        let ok_new_db = svc
+            .execute_in_database(&conn_id, Some("mvp_secondary"), "SELECT current_database()")
+            .await
+            .unwrap();
+        assert_eq!(ok_new_db.rows[0][0].as_deref(), Some("mvp_secondary"));
+
+        svc.switch_database(&conn_id, &pg.database).await.unwrap();
+        assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 2);
+    }
+
+    svc.execute(&conn_id, &format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .await
+        .unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_pg_sql_insert_export_restores_generated_and_identity_tables() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+
+    let env = IsolatedServiceEnv::new("pg_export_restore");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url,
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let (conn_id, relations) = match connected {
+        ConnectResponse::Postgres {
+            connection_id,
+            relations,
+            ..
+        } => (connection_id, relations),
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+
+    let schema = format!("dbgate_export_live_{}", std::process::id());
+    svc.execute(
+        &conn_id,
+        &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE; CREATE SCHEMA "{schema}";"#),
+    )
+    .await
+    .unwrap();
+
+    // 1. Export seeded `public."order items"` (which includes GENERATED ALWAYS `upper_sku`,
+    //    bigint, numeric, boolean, arrays, jsonb, bytea, timestamps, Korean UTF-8, NULL, "")
+    //    and restore it into an identical empty clone table.
+    assert!(
+        relations
+            .iter()
+            .any(|r| r.schema == "public" && r.name == "order items"),
+        "expected seeded public.\"order items\" table in live PostgreSQL database"
+    );
+    let seeded = svc
+        .pg_load_table_data(
+            &conn_id,
+            "public",
+            "order items",
+            &PgTableDataQueryOptions {
+                limit: Some(100),
+                quick_filter: None,
+                filters: vec![],
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!seeded.rows.is_empty());
+    assert!(seeded.columns.iter().any(|c| c.name == "upper_sku" && c.is_generated));
+
+    // Display formats still contain the generated column
+    let csv = export_pg_table_data(&seeded, ExportFormat::Csv);
+    assert!(csv.contains("upper_sku"));
+    assert!(csv.contains("SKU-KR-001"));
+
+    // SQL INSERT omits `upper_sku` and restores cleanly into an identical empty clone table
+    let exported_order_items_sql = export_pg_table_data(&seeded, ExportFormat::SqlInsert);
+    assert!(exported_order_items_sql.contains("INSERT INTO \"public\".\"order items\""));
+    assert!(!exported_order_items_sql.contains("\"upper_sku\""));
+
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"CREATE TABLE "{schema}"."order items" (LIKE public."order items" INCLUDING ALL);"#
+        ),
+    )
+    .await
+    .unwrap();
+    let clone_restore_sql = exported_order_items_sql.replace(
+        "\"public\".\"order items\"",
+        &format!("\"{schema}\".\"order items\""),
+    );
+    svc.execute(&conn_id, &clone_restore_sql).await.unwrap();
+
+    let restored = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "order items",
+            &PgTableDataQueryOptions {
+                limit: Some(100),
+                quick_filter: None,
+                filters: vec![],
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.rows.len(), seeded.rows.len());
+    for (orig, copy) in seeded.rows.iter().zip(restored.rows.iter()) {
+        assert_eq!(copy.row_id, orig.row_id);
+        assert_eq!(copy.cells, orig.cells);
+    }
+
+    // 2. Restore tables with GENERATED ALWAYS AS IDENTITY (+ GENERATED STORED) and
+    //    GENERATED BY DEFAULT AS IDENTITY directly via exported SQL INSERT.
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"CREATE TABLE "{schema}".identity_always_items (
+                 id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                 sku text NOT NULL,
+                 note text,
+                 upper_sku text GENERATED ALWAYS AS (upper(sku)) STORED
+               );
+               INSERT INTO "{schema}".identity_always_items (id, sku, note)
+               OVERRIDING SYSTEM VALUE VALUES
+                 (10, 'alpha-10', 'O''Reilly 한글'),
+                 (25, 'beta-25', NULL);
+
+               CREATE TABLE "{schema}".identity_default_items (
+                 id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                 label text NOT NULL
+               );
+               INSERT INTO "{schema}".identity_default_items (id, label) VALUES
+                 (7, '기본 항목'),
+                 (19, '');"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    let always_orig = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "identity_always_items",
+            &PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let always_sql = export_pg_table_data(&always_orig, ExportFormat::SqlInsert);
+    assert!(always_sql.contains("OVERRIDING SYSTEM VALUE"));
+    assert!(!always_sql.contains("\"upper_sku\""));
+
+    svc.execute(
+        &conn_id,
+        &format!(r#"TRUNCATE TABLE "{schema}".identity_always_items;"#),
+    )
+    .await
+    .unwrap();
+    svc.execute(&conn_id, &always_sql).await.unwrap();
+
+    let always_restored = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "identity_always_items",
+            &PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(always_restored.rows.len(), always_orig.rows.len());
+    for (orig, copy) in always_orig.rows.iter().zip(always_restored.rows.iter()) {
+        assert_eq!(copy.cells, orig.cells);
+    }
+
+    let default_orig = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "identity_default_items",
+            &PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let default_sql = export_pg_table_data(&default_orig, ExportFormat::SqlInsert);
+    assert!(default_sql.contains("OVERRIDING SYSTEM VALUE"));
+
+    svc.execute(
+        &conn_id,
+        &format!(r#"TRUNCATE TABLE "{schema}".identity_default_items;"#),
+    )
+    .await
+    .unwrap();
+    svc.execute(&conn_id, &default_sql).await.unwrap();
+
+    let default_restored = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "identity_default_items",
+            &PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(default_restored.rows.len(), default_orig.rows.len());
+    for (orig, copy) in default_orig.rows.iter().zip(default_restored.rows.iter()) {
+        assert_eq!(copy.cells, orig.cells);
+    }
+
+    svc.execute(&conn_id, &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .await
+        .unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DBGATE_REDIS_TEST_URL pointing to a live Redis server"]
+async fn live_service_redis_current_db_propagation_and_db_guard() {
+    let redis_url = std::env::var("DBGATE_REDIS_TEST_URL")
+        .expect("Set DBGATE_REDIS_TEST_URL=redis://:pass@127.0.0.1:56379/0");
+
+    let env = IsolatedServiceEnv::new("redis_guard");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Redis(RedisConnectInput::Uri {
+            uri: redis_url,
+            tls_verify: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        }))
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Redis {
+            connection_id,
+            info,
+            ..
+        } => {
+            assert_eq!(info.db, 0);
+            connection_id
+        }
+        ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
+    };
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 0);
+
+    let prefix = format!("__dbgate_guard_live_{}", std::process::id());
+    let stale_key = format!("{prefix}:stale_must_not_exist");
+    let db1_key = format!("{prefix}:db1_ok");
+
+    // Matching DB 0 command succeeds and reports current_db == 0
+    let ping0 = svc
+        .redis_execute_in_db(&conn_id, Some(0), "PING".into())
+        .await
+        .unwrap();
+    assert_eq!(ping0.formatted, "PONG");
+    assert_eq!(ping0.current_db, 0);
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 0);
+
+    // Console SELECT 1 updates authoritative DB, propagates current_db == 1, and bumps generation
+    let sel1 = svc
+        .redis_execute_in_db(&conn_id, Some(0), "SELECT 1\nPING".into())
+        .await
+        .unwrap();
+    assert_eq!(sel1.formatted, "PONG");
+    assert_eq!(sel1.current_db, 1);
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 1);
+
+    // Stale requests targeting DB 0 are rejected across all guarded Redis methods without side effects
+    let stale_scan = svc
+        .redis_scan_in_db(&conn_id, Some(0), Some(format!("{prefix}:*")), Some(0), Some(20))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_scan.kind, ErrorKind::Validation);
+    assert!(!stale_scan.disconnected);
+    assert!(stale_scan
+        .message
+        .contains("데이터베이스가 전환되어 이전 대상에 대한 요청을 중단했습니다"));
+
+    let stale_get = svc
+        .redis_get_in_db(&conn_id, Some(0), "app:greeting".into())
+        .await
+        .unwrap_err();
+    assert_eq!(stale_get.kind, ErrorKind::Validation);
+    assert!(!stale_get.disconnected);
+
+    let stale_mutate = svc
+        .redis_mutate_key_in_db(
+            &conn_id,
+            Some(0),
+            RedisKeyMutationInput::StringSet {
+                key: stale_key.clone(),
+                value: "should_not_write".into(),
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_mutate.kind, ErrorKind::Validation);
+    assert!(!stale_mutate.disconnected);
+
+    let stale_exec = svc
+        .redis_execute_in_db(&conn_id, Some(0), format!("SET {stale_key} leaked"))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_exec.kind, ErrorKind::Validation);
+    assert!(!stale_exec.disconnected);
+
+    // Matching DB 1 requests succeed and confirm stale writes never landed
+    let stale_check = svc
+        .redis_get_in_db(&conn_id, Some(1), stale_key.clone())
+        .await
+        .unwrap();
+    assert!(!stale_check.exists);
+
+    let mutated = svc
+        .redis_mutate_key_in_db(
+            &conn_id,
+            Some(1),
+            RedisKeyMutationInput::StringSet {
+                key: db1_key.clone(),
+                value: "DB1 정상 저장".into(),
+                ttl_seconds: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(mutated.string_value.as_deref(), Some("DB1 정상 저장"));
+
+    let scanned = svc
+        .redis_scan_in_db(&conn_id, Some(1), Some(format!("{prefix}:*")), Some(0), Some(20))
+        .await
+        .unwrap();
+    assert!(scanned.keys.iter().any(|k| k.key == db1_key));
+
+    // switch_database back to DB 0 bumps generation and invalidates DB 1 expected_db
+    svc.switch_database(&conn_id, "0").await.unwrap();
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 2);
+
+    let stale_db1 = svc
+        .redis_get_in_db(&conn_id, Some(1), db1_key.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(stale_db1.kind, ErrorKind::Validation);
+    assert!(!stale_db1.disconnected);
+
+    // Script where SELECT 1 succeeds before a later command errors still updates authoritative DB
+    // and bumps generation so subsequent DB 0 requests are rejected.
+    let partial_err = svc
+        .redis_execute_in_db(&conn_id, Some(0), format!("SELECT 1\nHGETALL {db1_key}"))
+        .await
+        .unwrap_err();
+    assert_eq!(partial_err.kind, ErrorKind::RedisCommand);
+    assert_eq!(partial_err.code.as_deref(), Some("WRONGTYPE"));
+    assert!(!partial_err.disconnected);
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 3);
+
+    let rejected_after_partial = svc
+        .redis_execute_in_db(&conn_id, Some(0), "PING".into())
+        .await
+        .unwrap_err();
+    assert_eq!(rejected_after_partial.kind, ErrorKind::Validation);
+
+    // Clean up temporary key on DB 1 and disconnect
+    let cleanup = svc
+        .redis_execute_in_db(&conn_id, Some(1), format!("DEL {db1_key}"))
+        .await
+        .unwrap();
+    assert_eq!(cleanup.current_db, 1);
+
+    svc.disconnect(&conn_id).await.unwrap();
+}

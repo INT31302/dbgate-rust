@@ -209,6 +209,7 @@ pub struct RedisCommandResult {
     pub truncated: bool,
     pub truncation_reason: Option<TruncationReason>,
     pub command_count: usize,
+    pub current_db: i64,
 }
 
 #[derive(Clone)]
@@ -2062,7 +2063,9 @@ impl RedisSession {
 
         let command_count = commands.len();
         let mut last_value = Value::Nil;
-        let mut selected_db: Option<i64> = None;
+        let mut in_multi = false;
+        let mut queued_cmd_idx = 0usize;
+        let mut queued_selects: Vec<(usize, i64)> = Vec::new();
 
         for tokens in commands {
             let cmd_name = tokens[0].to_ascii_uppercase();
@@ -2084,18 +2087,48 @@ impl RedisSession {
                 })
                 .await?;
 
-            if let Some(db_num) = maybe_select_db {
-                selected_db = Some(db_num);
+            if cmd_name == "MULTI" && matches!(val, Value::Okay) {
+                in_multi = true;
+                queued_cmd_idx = 0;
+                queued_selects.clear();
+            } else if cmd_name == "DISCARD" && !matches!(val, Value::ServerError(_)) {
+                in_multi = false;
+                queued_cmd_idx = 0;
+                queued_selects.clear();
+            } else if cmd_name == "EXEC" {
+                if let Value::Array(ref replies) = val {
+                    for &(q_idx, db_num) in &queued_selects {
+                        if let Some(reply) = replies.get(q_idx) {
+                            if !matches!(reply, Value::ServerError(_)) {
+                                self.info.db = db_num;
+                                self.spec.db = db_num;
+                            }
+                        }
+                    }
+                }
+                in_multi = false;
+                queued_cmd_idx = 0;
+                queued_selects.clear();
+            } else if in_multi {
+                if matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("QUEUED")) {
+                    if let Some(db_num) = maybe_select_db {
+                        queued_selects.push((queued_cmd_idx, db_num));
+                    }
+                    queued_cmd_idx += 1;
+                }
+            } else if let Some(db_num) = maybe_select_db {
+                if matches!(val, Value::Okay)
+                    || matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("OK"))
+                {
+                    self.info.db = db_num;
+                    self.spec.db = db_num;
+                }
             }
+
             last_value = val;
         }
 
-        if let Some(db_num) = selected_db {
-            self.info.db = db_num;
-            self.spec.db = db_num;
-        }
-
-        format_redis_value(last_value, command_count)
+        format_redis_value(last_value, command_count, self.info.db)
     }
 }
 
@@ -2256,9 +2289,10 @@ fn truncate_formatted_text(text: String) -> (String, bool, Option<TruncationReas
 fn format_redis_value(
     val: Value,
     command_count: usize,
+    current_db: i64,
 ) -> Result<RedisCommandResult, CommandError> {
     match val {
-        Value::Attribute { data, .. } => format_redis_value(*data, command_count),
+        Value::Attribute { data, .. } => format_redis_value(*data, command_count, current_db),
         Value::ServerError(se) => Err(CommandError::redis_command(
             Some(se.code().to_owned()),
             se.details()
@@ -2274,6 +2308,7 @@ fn format_redis_value(
             truncated: false,
             truncation_reason: None,
             command_count,
+            current_db,
         }),
         Value::Okay => Ok(RedisCommandResult {
             kind: RedisValueKind::Simple,
@@ -2284,6 +2319,7 @@ fn format_redis_value(
             truncated: false,
             truncation_reason: None,
             command_count,
+            current_db,
         }),
         Value::SimpleString(s) => {
             let (formatted, truncated, truncation_reason) = truncate_formatted_text(s);
@@ -2296,6 +2332,7 @@ fn format_redis_value(
                 truncated,
                 truncation_reason,
                 command_count,
+                current_db,
             })
         }
         Value::Int(n) => Ok(RedisCommandResult {
@@ -2307,6 +2344,7 @@ fn format_redis_value(
             truncated: false,
             truncation_reason: None,
             command_count,
+            current_db,
         }),
         Value::Double(f) => Ok(RedisCommandResult {
             kind: RedisValueKind::Double,
@@ -2317,6 +2355,7 @@ fn format_redis_value(
             truncated: false,
             truncation_reason: None,
             command_count,
+            current_db,
         }),
         Value::Boolean(b) => Ok(RedisCommandResult {
             kind: RedisValueKind::Bool,
@@ -2327,6 +2366,7 @@ fn format_redis_value(
             truncated: false,
             truncation_reason: None,
             command_count,
+            current_db,
         }),
         Value::BulkString(bytes) => {
             // Avoid copying multi-megabyte BulkString payloads twice before truncating to MAX_PREVIEW_BYTES.
@@ -2356,6 +2396,7 @@ fn format_redis_value(
                 truncated,
                 truncation_reason,
                 command_count,
+                current_db,
             })
         }
         Value::VerbatimString { text, .. } => {
@@ -2369,6 +2410,7 @@ fn format_redis_value(
                 truncated,
                 truncation_reason,
                 command_count,
+                current_db,
             })
         }
         Value::BigNumber(bn) => Ok(RedisCommandResult {
@@ -2380,6 +2422,7 @@ fn format_redis_value(
             truncated: false,
             truncation_reason: None,
             command_count,
+            current_db,
         }),
         Value::Array(items) => {
             let total = items.len() as u64;
@@ -2415,6 +2458,7 @@ fn format_redis_value(
                 truncated,
                 truncation_reason,
                 command_count,
+                current_db,
             })
         }
         Value::Set(items) => {
@@ -2450,6 +2494,7 @@ fn format_redis_value(
                 truncated,
                 truncation_reason,
                 command_count,
+                current_db,
             })
         }
         Value::Map(entries) => {
@@ -2486,6 +2531,7 @@ fn format_redis_value(
                 truncated,
                 truncation_reason,
                 command_count,
+                current_db,
             })
         }
         other => Ok(RedisCommandResult {
@@ -2497,6 +2543,7 @@ fn format_redis_value(
             truncated: false,
             truncation_reason: None,
             command_count,
+            current_db,
         }),
     }
 }
@@ -2691,12 +2738,15 @@ mod tests {
     #[test]
     fn redis_array_formatting_truncates_at_500_rows() {
         let items: Vec<Value> = (0..505).map(Value::Int).collect();
-        let res = format_redis_value(Value::Array(items), 1).unwrap();
+        let res = format_redis_value(Value::Array(items), 1, 3).unwrap();
         assert_eq!(res.kind, RedisValueKind::Array);
         assert_eq!(res.count, 505);
         assert_eq!(res.rows.len(), MAX_PREVIEW_ROWS);
         assert!(res.truncated);
         assert_eq!(res.truncation_reason, Some(TruncationReason::Rows));
+        assert_eq!(res.current_db, 3);
+        let serialized = serde_json::to_value(&res).unwrap();
+        assert_eq!(serialized["currentDb"], 3);
     }
 
     #[test]
@@ -3389,6 +3439,23 @@ mod tests {
 
             let ping = session.execute("PING").await.unwrap();
             assert_eq!(ping.formatted, "PONG");
+            assert_eq!(ping.current_db, 0);
+
+            // Console SELECT propagates authoritative post-command current_db
+            let sel1 = session.execute("SELECT 1\nPING").await.unwrap();
+            assert_eq!(sel1.formatted, "PONG");
+            assert_eq!(sel1.current_db, 1);
+            assert_eq!(session.info().db, 1);
+
+            // Discarded transaction must not alter authoritative DB
+            let discarded = session.execute("MULTI\nSELECT 2\nDISCARD").await.unwrap();
+            assert_eq!(discarded.current_db, 1);
+            assert_eq!(session.info().db, 1);
+
+            let sel0 = session.execute("SELECT 0").await.unwrap();
+            assert_eq!(sel0.formatted, "OK");
+            assert_eq!(sel0.current_db, 0);
+            assert_eq!(session.info().db, 0);
 
             // 4b. Omitted DB connect + switch_database (0 -> 1 -> invalid/out-of-range -> 0)
             let mut no_db_url = parsed.clone();
@@ -3879,9 +3946,10 @@ mod tests {
         let mut huge_utf8 = "가".repeat((MAX_PREVIEW_BYTES / 3) + 100);
         let huge_bytes = huge_utf8.as_bytes().to_vec();
         huge_utf8.clear();
-        let res = format_redis_value(Value::BulkString(huge_bytes), 1).unwrap();
+        let res = format_redis_value(Value::BulkString(huge_bytes), 1, 0).unwrap();
         assert!(res.truncated);
         assert_eq!(res.truncation_reason, Some(TruncationReason::Bytes));
+        assert_eq!(res.current_db, 0);
         assert!(res.formatted.len() <= MAX_PREVIEW_BYTES);
         assert!(res.formatted.chars().all(|c| c == '가'));
     }
