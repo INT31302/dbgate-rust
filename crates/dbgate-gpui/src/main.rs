@@ -2916,7 +2916,7 @@ mod tests {
         assert!(!entry.text.contains("top secret"));
         assert_eq!(
             entry.command,
-            "AUTH [REDACTED] [REDACTED]\nHELLO 3 AUTH [REDACTED] [REDACTED] SETNAME cli"
+            "AUTH *** ***\nHELLO 3 AUTH *** *** SETNAME cli"
         );
     }
 

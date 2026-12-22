@@ -873,6 +873,59 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(ok_res.updated, 1);
     assert_eq!(ok_res.deleted, 1);
 
+    // 8b. PK-less INHERITS parent table loads as read-only and rejects apply_table_changes
+    let inherits_sql = format!(
+        r#"CREATE TABLE "{schema}".parent_no_pk (
+             tag text NOT NULL,
+             val integer NOT NULL
+           );
+           CREATE TABLE "{schema}".child_no_pk () INHERITS ("{schema}".parent_no_pk);
+           INSERT INTO "{schema}".parent_no_pk (tag, val) VALUES ('p1', 10);
+           INSERT INTO "{schema}".child_no_pk (tag, val) VALUES ('c1', 20);"#
+    );
+    backend.execute(&conn_id, &inherits_sql).await.unwrap();
+    let parent_data = backend
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "parent_no_pk",
+            PgTableQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!parent_data.editable);
+    assert_eq!(parent_data.identity_mode, PgIdentityMode::None);
+    assert!(parent_data.read_only_reason.is_some());
+    assert_eq!(parent_data.rows.len(), 2);
+    let unique_row_ids: HashSet<&str> = parent_data
+        .rows
+        .iter()
+        .map(|r| r.row_id.as_str())
+        .collect();
+    assert_eq!(unique_row_ids.len(), parent_data.rows.len());
+
+    let mut blocked_ins = HashMap::new();
+    blocked_ins.insert("tag".into(), PgCellValue::Value { value: "blocked".into() });
+    blocked_ins.insert("val".into(), PgCellValue::Value { value: "99".into() });
+    let inherits_apply_err = backend
+        .pg_apply_table_changes(
+            &conn_id,
+            PgTableChangesInput {
+                schema: schema.clone(),
+                name: "parent_no_pk".into(),
+                identity_mode: PgIdentityMode::None,
+                inserts: vec![PgInsertRowInput {
+                    values: blocked_ins,
+                }],
+                updates: vec![],
+                deletes: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(inherits_apply_err.kind, ErrorKind::Validation);
+    assert!(!inherits_apply_err.disconnected);
+
     // 9. Cleanup schema, saved profiles, and disconnect_all
     backend
         .execute(&conn_id, &format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
@@ -1248,6 +1301,53 @@ async fn live_core_backend_redis_end_to_end() {
         .await
         .unwrap();
     assert_eq!(select0.current_db, Some(0));
+    assert_eq!(backend.redis_current_db(&conn_id).await.unwrap(), 0);
+
+    // Partial-failure multi-line script: SELECT 1 succeeds before WRONGTYPE fails,
+    // and redis_current_db reports the authoritative server DB (1).
+    let k_db1_str = format!("{prefix}:db1_str");
+    backend
+        .redis_execute_in_db(&conn_id, Some(0), &format!("SELECT 1\nSET {k_db1_str} plain"))
+        .await
+        .unwrap();
+    backend
+        .redis_execute_in_db(&conn_id, Some(1), "SELECT 0")
+        .await
+        .unwrap();
+    assert_eq!(backend.redis_current_db(&conn_id).await.unwrap(), 0);
+
+    let partial_err = backend
+        .redis_execute_in_db(&conn_id, Some(0), &format!("SELECT 1\nHGETALL {k_db1_str}"))
+        .await
+        .unwrap_err();
+    assert_eq!(partial_err.kind, ErrorKind::RedisCommand);
+    assert!(!partial_err.disconnected);
+    assert_eq!(
+        backend.redis_current_db(&conn_id).await.unwrap(),
+        1,
+        "redis_current_db must report DB 1 after partial-failure SELECT 1 + WRONGTYPE"
+    );
+
+    // Clean up DB 1 test key and switch back to DB 0
+    backend
+        .redis_execute_in_db(&conn_id, Some(1), &format!("DEL {k_db1_str}\nSELECT 0"))
+        .await
+        .unwrap();
+    assert_eq!(backend.redis_current_db(&conn_id).await.unwrap(), 0);
+
+    // Unclosed MULTI; SELECT 1 must be rejected pre-wire without mutating server DB or session state
+    let unclosed_multi_err = backend
+        .redis_execute_in_db(&conn_id, Some(0), "MULTI\nSELECT 1")
+        .await
+        .unwrap_err();
+    assert_eq!(unclosed_multi_err.kind, ErrorKind::Validation);
+    assert!(!unclosed_multi_err.disconnected);
+    assert_eq!(backend.redis_current_db(&conn_id).await.unwrap(), 0);
+    let post_multi_ping = backend
+        .redis_execute_in_db(&conn_id, Some(0), "PING")
+        .await
+        .unwrap();
+    assert_eq!(post_multi_ping.text, "PONG");
 
     // 5. Cleanup keys, delete profile, disconnect
     let mut del_cmd = format!("DEL {k_str} {k_hash} {k_list} {k_set} {k_zset}");

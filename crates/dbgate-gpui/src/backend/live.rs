@@ -237,12 +237,7 @@ impl CoreBackend {
     }
 
     async fn redis_current_db_in_service(&self, connection_id: &str) -> BackendResult<i64> {
-        // Delegates to a lightweight session query; swap directly to
-        // `self.service.redis_current_db(connection_id).await` once exposed in dbgate-core.
-        self.service
-            .redis_execute(connection_id, "PING")
-            .await
-            .map(|r| r.current_db)
+        self.service.redis_current_db(connection_id).await
     }
 }
 
@@ -1254,7 +1249,7 @@ mod tests {
             },
             3,
         );
-        assert_eq!(auth_cmd.command, "AUTH [REDACTED] [REDACTED]\nSELECT 4");
+        assert_eq!(auth_cmd.command, "AUTH *** ***\nSELECT 4");
         assert!(!auth_cmd.command.contains("s3cr3t"));
         assert_eq!(auth_cmd.current_db, Some(4));
     }
