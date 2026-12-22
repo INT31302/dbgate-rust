@@ -1298,7 +1298,7 @@ impl Render for WorkbenchApp {
                     .text_size(px(11.))
                     .text_color(palette.text_muted)
                     .child("더블클릭/Enter 셀 편집 · ⌘Enter SQL 실행 · ⌘P 빠른 찾기 · ⌘B 사이드바 · ⌘W 탭 닫기")
-                    .child("GPUI 0.2.2 + gpui-component 0.5.1 · Tokio Async Bridge"),
+                    .child("GPUI 0.3.0 + gpui-component 1.1.0 · Tokio Async Bridge"),
             )
             .when(self.finder_open, |root| {
                 root.child(self.render_finder_overlay(cx))

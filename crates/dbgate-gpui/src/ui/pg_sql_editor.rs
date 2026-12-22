@@ -4,10 +4,11 @@ use crate::tokio_bridge::TokioBridge;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Editor, EditorState};
 use gpui_component::resizable::{resizable_panel, v_resizable};
-use gpui_component::table::{Column, Table, TableDelegate, TableState};
+use gpui_component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use std::ops::Range;
 use std::sync::Arc;
 
 pub const DEFAULT_SQL_QUERY: &str = r#"-- 고객 세그먼트별 매출 집계 (⌘+Enter 실행 · 한글 주석/리터럴 IME 테스트)
@@ -84,8 +85,8 @@ impl TableDelegate for QueryResultDelegate {
         self.rows.len()
     }
 
-    fn column(&self, col_ix: usize, _cx: &App) -> &Column {
-        &self.columns[col_ix]
+    fn column(&self, col_ix: usize, _cx: &App) -> Column {
+        self.columns[col_ix].clone()
     }
 
     fn render_th(
@@ -150,19 +151,85 @@ impl TableDelegate for QueryResultDelegate {
     }
 }
 
+pub(crate) struct KoreanImeProbeResult {
+    pub inserted_ok: bool,
+    pub sel_overshoot_bug: bool,
+    pub marked_1: Option<Range<usize>>,
+    pub sel_1: Option<Range<usize>>,
+    pub marked_2: Option<Range<usize>>,
+    pub sel_2: Option<Range<usize>>,
+    pub final_marked: Option<Range<usize>>,
+    pub summary: String,
+}
+
+/// Runs a macOS 2-set Korean IME preedit/commit sequence (`ㅎ -> 하 -> 한 -> commit 한 -> 글`)
+/// directly against `EditorState`'s `EntityInputHandler` implementation.
+pub(crate) fn run_korean_ime_sequence(
+    input: &mut EditorState,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> KoreanImeProbeResult {
+    let doc_utf16_end = input.value().encode_utf16().count();
+    let before_len = input.value().len();
+    let prefix = "\n-- IME 테스트: ";
+    input.replace_text_in_range(Some(doc_utf16_end..doc_utf16_end), prefix, window, cx);
+    input.replace_and_mark_text_in_range(None, "ㅎ", Some(0..1), window, cx);
+    let marked_1 = input.marked_text_range(window, cx);
+    let sel_1 = input.selected_text_range(false, window, cx).map(|s| s.range);
+    input.replace_and_mark_text_in_range(None, "하", Some(0..1), window, cx);
+    let marked_2 = input.marked_text_range(window, cx);
+    let sel_2 = input.selected_text_range(false, window, cx).map(|s| s.range);
+    input.replace_and_mark_text_in_range(None, "한", Some(0..1), window, cx);
+    input.replace_text_in_range(None, "한", window, cx);
+    input.replace_and_mark_text_in_range(None, "글", Some(0..1), window, cx);
+    input.replace_text_in_range(None, "글", window, cx);
+    let final_marked = input.marked_text_range(window, cx);
+    let after_val = input.value();
+    let inserted_ok = after_val.ends_with("-- IME 테스트: 한글");
+    let sel_overshoot_bug = marked_1
+        .as_ref()
+        .zip(sel_1.as_ref())
+        .is_some_and(|(m, s)| s.end > m.end)
+        || marked_2
+            .as_ref()
+            .zip(sel_2.as_ref())
+            .is_some_and(|(m, s)| s.end > m.end);
+    let summary = format!(
+        "IME(ㅎ→하→한→글): {} | marked2={marked_2:?} sel2={sel_2:?}{} | +{}B",
+        if inserted_ok { "텍스트 OK" } else { "MISMATCH" },
+        if sel_overshoot_bug {
+            " [!]sel_end초과"
+        } else {
+            " · UTF-16 sel OK"
+        },
+        after_val.len().saturating_sub(before_len)
+    );
+    input.set_highlighter("sql", cx);
+    KoreanImeProbeResult {
+        inserted_ok,
+        sel_overshoot_bug,
+        marked_1,
+        sel_1,
+        marked_2,
+        sel_2,
+        final_marked,
+        summary,
+    }
+}
+
 pub struct PgSqlEditorView {
     backend: Arc<dyn DbGateBackend>,
     connection_id: String,
     target_label: String,
     is_production: bool,
-    sql_input: Entity<InputState>,
+    sql_input: Entity<EditorState>,
     result_table: Entity<TableState<QueryResultDelegate>>,
     last_summary: Option<String>,
     last_elapsed_ms: Option<u64>,
     has_result: bool,
     running: bool,
     error_message: Option<String>,
-    ime_probe_note: Option<String>,
+    ime_probe_note: Option<(String, bool)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -176,8 +243,8 @@ impl PgSqlEditorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let sql_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("sql")
+            EditorState::new(window, cx)
+                .language("sql")
                 .line_number(true)
                 .searchable(true)
                 .soft_wrap(false)
@@ -188,6 +255,8 @@ impl PgSqlEditorView {
                 .col_resizable(true)
                 .col_movable(false)
                 .row_selectable(true)
+                .cell_selectable(true)
+                .row_header(false)
         });
         // Observe InputState so Ln/Col, UTF-8 byte count, and live IME composition status
         // refresh immediately on every keystroke, cursor move, and NSTextInputClient preedit.
@@ -274,43 +343,20 @@ impl PgSqlEditorView {
     /// implementation so Korean composition behavior (including UTF-16 selected_range offsets) can
     /// be observed and verified directly inside the editor.
     pub fn run_korean_ime_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let probe_res = self.sql_input.update(cx, |input, cx| {
-            let doc_utf16_end = input.value().encode_utf16().count();
-            let before_len = input.value().len();
-            // Append a Korean IME test comment at the end of the SQL buffer.
-            let prefix = "\n-- IME 테스트: ";
-            input.replace_text_in_range(Some(doc_utf16_end..doc_utf16_end), prefix, window, cx);
-            // Simulate macOS 2-set Korean IME sequence: ㅎ -> 하 -> 한 -> commit "한" -> 글
-            input.replace_and_mark_text_in_range(None, "ㅎ", Some(0..1), window, cx);
-            let marked_1 = input.marked_text_range(window, cx);
-            let sel_1 = input.selected_text_range(false, window, cx).map(|s| s.range);
-            input.replace_and_mark_text_in_range(None, "하", Some(0..1), window, cx);
-            let marked_2 = input.marked_text_range(window, cx);
-            let sel_2 = input.selected_text_range(false, window, cx).map(|s| s.range);
-            input.replace_and_mark_text_in_range(None, "한", Some(0..1), window, cx);
-            input.replace_text_in_range(None, "한", window, cx);
-            input.replace_and_mark_text_in_range(None, "글", Some(0..1), window, cx);
-            input.replace_text_in_range(None, "글", window, cx);
-            let final_marked = input.marked_text_range(window, cx);
-            let after_val = input.value();
-            let inserted_ok = after_val.ends_with("-- IME 테스트: 한글");
-            let sel_bug = marked_2
-                .as_ref()
-                .zip(sel_2.as_ref())
-                .is_some_and(|(m, s)| s.end > m.end);
-            let msg = format!(
-                "IME(ㅎ→하→한→글): {} | marked2={marked_2:?} sel2={sel_2:?}{} | +{}B",
-                if inserted_ok { "텍스트 OK" } else { "MISMATCH" },
-                if sel_bug { " [!]0.5.1 sel_end초과" } else { "" },
-                after_val.len().saturating_sub(before_len)
-            );
-            input.set_highlighter("sql", cx);
-            eprintln!(
-                "[IME_PROBE] {msg} (marked1={marked_1:?}, sel1={sel_1:?}, final={final_marked:?})"
-            );
-            msg
-        });
-        self.ime_probe_note = Some(probe_res);
+        let probe = self
+            .sql_input
+            .update(cx, |input, cx| run_korean_ime_sequence(input, window, cx));
+        let probe_ok = probe.inserted_ok && !probe.sel_overshoot_bug;
+        eprintln!(
+            "[IME_PROBE] {} (ok={probe_ok}, marked1={:?}, sel1={:?}, marked2={:?}, sel2={:?}, final={:?})",
+            probe.summary,
+            probe.marked_1,
+            probe.sel_1,
+            probe.marked_2,
+            probe.sel_2,
+            probe.final_marked
+        );
+        self.ime_probe_note = Some((probe.summary, probe_ok));
         cx.notify();
     }
 }
@@ -494,7 +540,7 @@ impl Render for PgSqlEditorView {
                                             .w_full()
                                             .p_1p5()
                                             .child(
-                                                Input::new(&self.sql_input)
+                                                Editor::new(&self.sql_input)
                                                     .h_full()
                                                     .bordered(false),
                                             ),
@@ -557,11 +603,15 @@ impl Render for PgSqlEditorView {
                                                     .gap_2()
                                                     .when_some(
                                                         self.ime_probe_note.clone(),
-                                                        |row, note| {
+                                                        |row, (note, ok)| {
                                                             row.child(
                                                                 div()
                                                                     .text_size(px(10.5))
-                                                                    .text_color(palette.success_fg)
+                                                                    .text_color(if ok {
+                                                                        palette.success_fg
+                                                                    } else {
+                                                                        palette.prod_fg
+                                                                    })
                                                                     .child(note),
                                                             )
                                                         },
@@ -627,7 +677,7 @@ impl Render for PgSqlEditorView {
                                 })
                                 .child(div().flex_1().min_h_0().w_full().child(
                                     if self.has_result {
-                                        Table::new(&self.result_table)
+                                        DataTable::new(&self.result_table)
                                             .stripe(true)
                                             .bordered(false)
                                             .small()

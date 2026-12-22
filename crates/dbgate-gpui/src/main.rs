@@ -9,12 +9,13 @@ use crate::tokio_bridge::TokioBridge;
 use crate::ui::{DemoScene, WorkbenchApp};
 use gpui::*;
 use gpui_component::{Root, TitleBar};
-use gpui_component_assets::Assets;
+use gpui_kit_assets::Assets;
 use std::sync::Arc;
 
 fn main() {
+    dbgate_core::init_crypto_provider();
     let demo_scene = DemoScene::from_args();
-    let app = Application::new().with_assets(Assets);
+    let app = gpui_platform::application().with_assets(Assets);
 
     app.run(move |cx| {
         gpui_component::init(cx);
@@ -29,16 +30,16 @@ fn main() {
         ));
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
-            titlebar: Some(TitleBar::title_bar_options()),
             window_min_size: Some(size(px(960.), px(620.))),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
 
         cx.spawn(async move |cx| {
-            cx.open_window(options, |window, cx| {
+            cx.open_window(options, move |window, cx| {
                 let workbench = cx.new(|cx| WorkbenchApp::new(backend, demo_scene, window, cx));
                 cx.new(|cx| Root::new(workbench, window, cx))
-            })?;
+            })
+            .await?;
             Ok::<_, anyhow::Error>(())
         })
         .detach();
@@ -245,5 +246,204 @@ mod tests {
         // Empty session list returns None rather than a hardcoded dead ID.
         assert_eq!(pick_connection_for_engine(&[], None, EngineKind::Postgres), None);
         assert_eq!(pick_connection_for_engine(&[], None, EngineKind::Redis), None);
+    }
+
+    #[test]
+    fn sidebar_partition_includes_root_and_orphan_profiles() {
+        use super::backend::{SavedFolder, SavedProfile};
+        use super::ui::sidebar::partition_profiles_by_folder;
+
+        let folders = vec![SavedFolder {
+            id: "folder-prod".into(),
+            name: "운영".into(),
+            collapsed: false,
+            sort_order: 0,
+        }];
+        let make_profile = |id: &str, folder_id: Option<&str>| SavedProfile {
+            id: id.into(),
+            name: id.into(),
+            engine: EngineKind::Postgres,
+            host: "127.0.0.1".into(),
+            port: 5432,
+            database: Some("postgres".into()),
+            db: None,
+            user: Some("postgres".into()),
+            folder_id: folder_id.map(str::to_owned),
+            ssh_tunnel: false,
+            is_production: false,
+            accent_hex: 0x52a8ff,
+        };
+        let profiles = vec![
+            make_profile("root-pg", None),
+            make_profile("prod-pg", Some("folder-prod")),
+            make_profile("orphan-pg", Some("deleted-folder")),
+        ];
+
+        let (root, grouped) = partition_profiles_by_folder(&folders, &profiles);
+        let root_ids: Vec<&str> = root.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(root_ids, vec!["root-pg", "orphan-pg"]);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].0.id, "folder-prod");
+        let prod_ids: Vec<&str> = grouped[0].1.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(prod_ids, vec!["prod-pg"]);
+    }
+
+    #[gpui::test]
+    fn korean_ime_replace_and_mark_text_in_range_preserves_utf16_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::ui::pg_sql_editor::{DEFAULT_SQL_QUERY, run_korean_ime_sequence};
+        use gpui::{AppContext as _, Render};
+        use gpui_component::input::EditorState;
+
+        struct ProbeHarness {
+            editor: gpui::Entity<EditorState>,
+        }
+        impl Render for ProbeHarness {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("sql")
+                    .line_number(true)
+                    .soft_wrap(false)
+                    .default_value(DEFAULT_SQL_QUERY)
+            });
+            ProbeHarness { editor }
+        });
+
+        let result = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.editor
+                    .update(cx, |editor, cx| run_korean_ime_sequence(editor, window, cx))
+            })
+        });
+
+        assert!(
+            result.inserted_ok,
+            "Korean IME commit must append exact Hangul text; summary={}",
+            result.summary
+        );
+        assert!(
+            !result.sel_overshoot_bug,
+            "gpui-base 1.1.0 replace_and_mark_text_in_range must not overshoot marked_range.end (marked1={:?}, sel1={:?}, marked2={:?}, sel2={:?})",
+            result.marked_1,
+            result.sel_1,
+            result.marked_2,
+            result.sel_2
+        );
+        assert_eq!(result.marked_1, result.sel_1);
+        assert_eq!(result.marked_2, result.sel_2);
+        assert!(result.marked_2.is_some());
+        assert_eq!(result.final_marked, None);
+    }
+
+    #[gpui::test]
+    fn pg_data_grid_uses_cell_selectable_data_table(cx: &mut gpui::TestAppContext) {
+        use super::tokio_bridge::TokioBridge;
+        use super::ui::pg_data_grid::PgDataGridView;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (grid, vcx) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        // Wait for the TokioBridge load task to deliver all 50,000 rows cleanly before teardown.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut config = vcx.update(|_window, cx| grid.read(cx).table_selection_config(cx));
+        while config.3 < ORDERS_ROW_COUNT && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+            config = vcx.update(|_window, cx| grid.read(cx).table_selection_config(cx));
+        }
+        vcx.run_until_parked();
+
+        let (cell_selectable, row_header, selected_cell, shown_rows) = config;
+        assert!(cell_selectable, "DataTable must enable cell_selectable");
+        assert!(
+            !row_header,
+            "DataTable hides built-in row_header in favor of custom row action column"
+        );
+        assert_eq!(shown_rows, ORDERS_ROW_COUNT);
+        assert_eq!(selected_cell, Some((0, 1)));
+    }
+
+    #[gpui::test]
+    fn sidebar_renders_root_and_folder_profiles_headlessly(cx: &mut gpui::TestAppContext) {
+        use super::backend::{SavedFolder, SavedProfile};
+        use super::ui::sidebar::ConnectionSidebar;
+
+        cx.update(gpui_component::init);
+        let (sb, vcx) = cx.add_window_view(ConnectionSidebar::new);
+        vcx.update(|_window, cx| {
+            sb.update(cx, |sb, cx| {
+                sb.set_layout(
+                    vec![SavedFolder {
+                        id: "f1".into(),
+                        name: "운영".into(),
+                        collapsed: false,
+                        sort_order: 0,
+                    }],
+                    vec![
+                        SavedProfile {
+                            id: "root-p".into(),
+                            name: "Root Postgres".into(),
+                            engine: EngineKind::Postgres,
+                            host: "localhost".into(),
+                            port: 5432,
+                            database: Some("app".into()),
+                            db: None,
+                            user: Some("postgres".into()),
+                            folder_id: None,
+                            ssh_tunnel: false,
+                            is_production: false,
+                            accent_hex: 0x52a8ff,
+                        },
+                        SavedProfile {
+                            id: "folder-p".into(),
+                            name: "Prod Redis".into(),
+                            engine: EngineKind::Redis,
+                            host: "redis.internal".into(),
+                            port: 6379,
+                            database: None,
+                            db: Some(0),
+                            user: None,
+                            folder_id: Some("f1".into()),
+                            ssh_tunnel: false,
+                            is_production: true,
+                            accent_hex: 0xff846e,
+                        },
+                    ],
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
     }
 }

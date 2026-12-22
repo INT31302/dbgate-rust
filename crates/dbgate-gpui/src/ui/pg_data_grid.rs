@@ -7,8 +7,8 @@ use crate::tokio_bridge::TokioBridge;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::table::{Column, ColumnSort, Table, TableDelegate, TableState};
+use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -245,8 +245,8 @@ impl TableDelegate for PgGridDelegate {
         self.total_row_count()
     }
 
-    fn column(&self, col_ix: usize, _cx: &App) -> &Column {
-        &self.columns[col_ix]
+    fn column(&self, col_ix: usize, _cx: &App) -> Column {
+        self.columns[col_ix].clone()
     }
 
     fn perform_sort(
@@ -444,6 +444,7 @@ impl TableDelegate for PgGridDelegate {
             let owner_null = self.owner.clone();
             let nullable = meta.nullable;
             return h_flex()
+                .id(("cell-edit", row_ix * 64 + data_col_ix))
                 .size_full()
                 .px_1()
                 .gap_1()
@@ -452,6 +453,9 @@ impl TableDelegate for PgGridDelegate {
                 .border_1()
                 .border_color(palette.selected_cell_border)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
                 .child(
@@ -487,7 +491,6 @@ impl TableDelegate for PgGridDelegate {
                 .into_any_element();
         }
 
-        let owner = self.owner.clone();
         let is_numeric = matches!(
             meta.type_name.as_str(),
             "bigint" | "integer" | "numeric" | "int4" | "int8"
@@ -564,9 +567,6 @@ impl TableDelegate for PgGridDelegate {
             .when(is_dirty, |this| {
                 this.border_l_2().border_color(palette.dirty_border)
             })
-            .when(is_selected, |this| {
-                this.border_1().border_color(palette.selected_cell_border)
-            })
             .when(can_edit_cell, |this| this.cursor_pointer())
             .child(div().flex_1().min_w_0().overflow_hidden().child(content))
             .when(is_dirty && !is_insert, |this| {
@@ -578,14 +578,6 @@ impl TableDelegate for PgGridDelegate {
                         .bg(palette.dirty_border)
                         .flex_shrink_0(),
                 )
-            })
-            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                if let Some(owner) = owner.upgrade() {
-                    let click_count = event.click_count;
-                    owner.update(cx, |view, cx| {
-                        view.handle_cell_click(row_ix, data_col_ix, click_count >= 2, window, cx);
-                    });
-                }
             })
             .into_any_element()
     }
@@ -609,7 +601,7 @@ pub struct PgDataGridView {
     table_state: Entity<TableState<PgGridDelegate>>,
     filter_input: Entity<InputState>,
     inline_input: Entity<InputState>,
-    ddl_input: Entity<InputState>,
+    ddl_input: Entity<EditorState>,
     ddl_loaded: bool,
     ddl_elapsed_ms: Option<u64>,
     demo_dirty_on_load: bool,
@@ -635,8 +627,8 @@ impl PgDataGridView {
         });
         let inline_input = cx.new(|cx| InputState::new(window, cx));
         let ddl_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("sql")
+            EditorState::new(window, cx)
+                .language("sql")
                 .line_number(true)
                 .soft_wrap(false)
                 .default_value("-- DDL 불러오는 중...")
@@ -650,9 +642,31 @@ impl PgDataGridView {
                 .col_movable(false)
                 .sortable(true)
                 .row_selectable(true)
+                .cell_selectable(true)
+                .row_header(false)
         });
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &table_state,
+            window,
+            |this, _, event: &TableEvent, window, cx| match *event {
+                TableEvent::SelectCell(row_ix, col_ix) if col_ix >= 1 => {
+                    this.handle_cell_click(row_ix, col_ix - 1, false, window, cx);
+                }
+                TableEvent::DoubleClickedCell(row_ix, col_ix) if col_ix >= 1 => {
+                    this.handle_cell_click(row_ix, col_ix - 1, true, window, cx);
+                }
+                TableEvent::ClearSelection => {
+                    this.commit_inline_edit(window, cx);
+                    this.table_state.update(cx, |table, cx| {
+                        table.delegate_mut().selected_cell = None;
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &filter_input,
             window,
@@ -707,6 +721,17 @@ impl PgDataGridView {
 
     pub fn dirty_count(&self, cx: &App) -> usize {
         self.table_state.read(cx).delegate().dirty_change_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_selection_config(&self, cx: &App) -> (bool, bool, Option<(usize, usize)>, usize) {
+        let state = self.table_state.read(cx);
+        (
+            state.cell_selectable,
+            state.row_header,
+            state.selected_cell(),
+            self.shown_rows,
+        )
     }
 
     pub fn kind_badge(&self) -> &'static str {
@@ -791,7 +816,11 @@ impl PgDataGridView {
                         view.table_state.update(cx, |table, cx| {
                             table.delegate_mut().editing_cell = None;
                             table.delegate_mut().set_table_data(data, active_sort);
+                            let initial_cell = table.delegate().selected_cell;
                             table.refresh(cx);
+                            if let Some((row_ix, data_col_ix)) = initial_cell {
+                                table.set_selected_cell(row_ix, data_col_ix + 1, cx);
+                            }
                             cx.notify();
                         });
                         if view.demo_dirty_on_load {
@@ -922,6 +951,7 @@ impl PgDataGridView {
         self.table_state.update(cx, |table, cx| {
             table.delegate_mut().editing_cell = Some(active);
             table.delegate_mut().selected_cell = Some((row_ix, data_col_ix));
+            table.set_selected_cell(row_ix, data_col_ix + 1, cx);
             cx.notify();
         });
     }
@@ -1465,7 +1495,7 @@ impl Render for PgDataGridView {
             })
             // Main body: Virtualized 50k Table or SQL DDL Editor
             .child(div().flex_1().min_h_0().w_full().child(match self.view_mode {
-                GridViewMode::Data => Table::new(&self.table_state)
+                GridViewMode::Data => DataTable::new(&self.table_state)
                     .stripe(true)
                     .bordered(false)
                     .small()
@@ -1473,7 +1503,12 @@ impl Render for PgDataGridView {
                 GridViewMode::Ddl => div()
                     .size_full()
                     .p_2()
-                    .child(Input::new(&self.ddl_input).h_full().bordered(true))
+                    .child(
+                        Editor::new(&self.ddl_input)
+                            .h_full()
+                            .bordered(true)
+                            .readonly(true),
+                    )
                     .into_any_element(),
             }))
     }

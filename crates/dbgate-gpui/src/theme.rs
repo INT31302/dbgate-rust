@@ -183,100 +183,101 @@ pub fn apply_dbgate_theme(mode: ThemeMode, mut window: Option<&mut Window>, cx: 
         DbGatePalette::light()
     };
 
-    let theme = Theme::global_mut(cx);
-    theme.font_size = px(13.);
-    theme.mono_font_size = px(13.);
-    theme.radius = px(6.);
-    theme.radius_lg = px(8.);
+    Theme::update(cx, |theme| {
+        theme.font_size = px(13.);
+        theme.mono_font_size = px(13.);
+        theme.radius = px(6.);
+        theme.radius_lg = px(8.);
 
-    let c = &mut theme.colors;
-    c.background = palette.canvas;
-    c.foreground = palette.text;
-    c.border = palette.line;
-    c.input = palette.line;
-    c.muted = palette.control;
-    c.muted_foreground = palette.text_muted;
-    c.accent = palette.control_hover;
-    c.accent_foreground = palette.text;
-    c.popover = palette.panel;
-    c.popover_foreground = palette.text;
-    c.primary = palette.accent_blue;
-    c.primary_hover = if palette.is_dark {
-        rgb(0x6eb8ff).into()
-    } else {
-        rgb(0x1f7fe8).into()
-    };
-    c.primary_active = if palette.is_dark {
-        rgb(0x3a93eb).into()
-    } else {
-        rgb(0x125fb5).into()
-    };
-    c.primary_foreground = if palette.is_dark {
-        rgb(0x0b1420).into()
-    } else {
-        rgb(0xffffff).into()
-    };
-    c.secondary = palette.control;
-    c.secondary_hover = palette.control_hover;
-    c.secondary_active = palette.line;
-    c.secondary_foreground = palette.text;
-    c.sidebar = palette.panel;
-    c.sidebar_foreground = palette.text;
-    c.sidebar_border = palette.line;
-    c.sidebar_accent = palette.control;
-    c.sidebar_accent_foreground = palette.text;
-    c.title_bar = palette.panel;
-    c.title_bar_border = palette.line;
-    c.tab_bar = palette.canvas;
-    c.tab = palette.canvas;
-    c.tab_active = palette.control;
-    c.tab_foreground = palette.text_secondary;
-    c.tab_active_foreground = palette.text;
-    c.table = palette.canvas;
-    c.table_even = if palette.is_dark {
-        rgb(0x161b22).into()
-    } else {
-        rgb(0xf9fafc).into()
-    };
-    c.table_head = palette.panel;
-    c.table_head_foreground = palette.text;
-    c.table_hover = if palette.is_dark {
-        rgb(0x1c2530).into()
-    } else {
-        rgb(0xedf4fc).into()
-    };
-    c.table_active = palette.selected_cell_bg;
-    c.table_active_border = palette.selected_cell_border;
-    c.table_row_border = palette.line_subtle;
-    c.list = palette.panel;
-    c.list_even = palette.panel;
-    c.list_hover = palette.control;
-    c.list_active = palette.accent_blue_bg;
-    c.list_active_border = palette.accent_blue;
-    c.ring = palette.accent_blue;
-    c.caret = palette.accent_blue;
-    c.selection = if palette.is_dark {
-        rgb(0x26466d).into()
-    } else {
-        rgb(0xb8daff).into()
-    };
-    c.scrollbar = palette.canvas;
-    c.scrollbar_thumb = if palette.is_dark {
-        rgb(0x394656).into()
-    } else {
-        rgb(0xb8c4d2).into()
-    };
-    c.scrollbar_thumb_hover = if palette.is_dark {
-        rgb(0x4d5f75).into()
-    } else {
-        rgb(0x95a5b8).into()
-    };
+        let c = &mut theme.colors;
+        c.background = palette.canvas;
+        c.foreground = palette.text;
+        c.border = palette.line;
+        c.input = palette.line;
+        c.muted = palette.control;
+        c.muted_foreground = palette.text_muted;
+        c.accent = palette.control_hover;
+        c.accent_foreground = palette.text;
+        c.popover = palette.panel;
+        c.popover_foreground = palette.text;
+        c.primary = palette.accent_blue;
+        c.primary_hover = if palette.is_dark {
+            rgb(0x6eb8ff).into()
+        } else {
+            rgb(0x1f7fe8).into()
+        };
+        c.primary_active = if palette.is_dark {
+            rgb(0x3a93eb).into()
+        } else {
+            rgb(0x125fb5).into()
+        };
+        c.primary_foreground = if palette.is_dark {
+            rgb(0x0b1420).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        c.secondary = palette.control;
+        c.secondary_hover = palette.control_hover;
+        c.secondary_active = palette.line;
+        c.secondary_foreground = palette.text;
+        c.sidebar = palette.panel;
+        c.sidebar_foreground = palette.text;
+        c.sidebar_border = palette.line;
+        c.sidebar_accent = palette.control;
+        c.sidebar_accent_foreground = palette.text;
+        c.title_bar = palette.panel;
+        c.title_bar_border = palette.line;
+        c.tab_bar = palette.canvas;
+        c.tab = palette.canvas;
+        c.tab_active = palette.control;
+        c.tab_foreground = palette.text_secondary;
+        c.tab_active_foreground = palette.text;
+        c.table = palette.canvas;
+        c.table_even = if palette.is_dark {
+            rgb(0x161b22).into()
+        } else {
+            rgb(0xf9fafc).into()
+        };
+        c.table_head = palette.panel;
+        c.table_head_foreground = palette.text;
+        c.table_hover = if palette.is_dark {
+            rgb(0x1c2530).into()
+        } else {
+            rgb(0xedf4fc).into()
+        };
+        c.table_active = palette.selected_cell_bg;
+        c.table_active_border = palette.selected_cell_border;
+        c.table_row_border = palette.line_subtle;
+        c.list = palette.panel;
+        c.list_even = palette.panel;
+        c.list_hover = palette.control;
+        c.list_active = palette.accent_blue_bg;
+        c.list_active_border = palette.accent_blue;
+        c.ring = palette.accent_blue;
+        c.caret = palette.accent_blue;
+        c.selection = if palette.is_dark {
+            rgb(0x26466d).into()
+        } else {
+            rgb(0xb8daff).into()
+        };
+        c.scrollbar = palette.canvas;
+        c.scrollbar_thumb = if palette.is_dark {
+            rgb(0x394656).into()
+        } else {
+            rgb(0xb8c4d2).into()
+        };
+        c.scrollbar_thumb_hover = if palette.is_dark {
+            rgb(0x4d5f75).into()
+        } else {
+            rgb(0x95a5b8).into()
+        };
 
-    let hl = std::sync::Arc::make_mut(&mut theme.highlight_theme);
-    hl.style.editor_background = Some(palette.canvas);
-    hl.style.editor_active_line = Some(palette.panel);
-    hl.style.editor_line_number = Some(palette.text_muted);
-    hl.style.editor_active_line_number = Some(palette.text);
+        let hl = std::sync::Arc::make_mut(&mut theme.highlight_theme);
+        hl.style.editor_background = Some(palette.canvas);
+        hl.style.editor_active_line = Some(palette.panel);
+        hl.style.editor_line_number = Some(palette.text_muted);
+        hl.style.editor_active_line_number = Some(palette.text);
+    });
 
     if let Some(window) = window {
         window.refresh();

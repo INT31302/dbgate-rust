@@ -7,7 +7,9 @@ use crate::tokio_bridge::TokioBridge;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{
+    Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState,
+};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
 use std::sync::Arc;
@@ -37,14 +39,14 @@ pub struct RedisBrowserView {
     // Inputs for key browser & editors
     pattern_input: Entity<InputState>,
     ttl_input: Entity<InputState>,
-    string_editor: Entity<InputState>,
+    string_editor: Entity<EditorState>,
     add_field_input: Entity<InputState>,
     add_value_input: Entity<InputState>,
     editing_hash_field: Option<String>,
     editing_list_index: Option<usize>,
 
     // Inputs & state for Redis console mode
-    console_input: Entity<InputState>,
+    console_input: Entity<TextareaState>,
     console_history: Vec<RedisCommandOutput>,
 
     _subscriptions: Vec<Subscription>,
@@ -66,16 +68,15 @@ impl RedisBrowserView {
         });
         let ttl_input = cx.new(|cx| InputState::new(window, cx).placeholder("TTL (초)"));
         let string_editor = cx.new(|cx| {
-            InputState::new(window, cx)
-                .code_editor("json")
+            EditorState::new(window, cx)
+                .language("json")
                 .line_number(true)
                 .soft_wrap(true)
         });
         let add_field_input = cx.new(|cx| InputState::new(window, cx).placeholder("필드 / 점수"));
         let add_value_input = cx.new(|cx| InputState::new(window, cx).placeholder("값 / 멤버"));
         let console_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .placeholder("Redis 명령 입력 (예: HGETALL session:user:1042, PING, DBSIZE) · ⌘Enter 실행")
                 .default_value("HGETALL session:user:1042")
         });
@@ -462,7 +463,7 @@ impl RedisBrowserView {
                         }),
                     )
                     .size_full()
-                    .track_scroll(self.key_list_scroll.clone()),
+                    .track_scroll(&self.key_list_scroll),
                 ),
             )
     }
@@ -672,7 +673,7 @@ impl RedisBrowserView {
                     div()
                         .flex_1()
                         .min_h_0()
-                        .child(Input::new(&self.string_editor).h_full()),
+                        .child(Editor::new(&self.string_editor).h_full()),
                 )
                 .into_any_element(),
 
@@ -1344,7 +1345,7 @@ impl RedisBrowserView {
                     .p_2()
                     .border_b_1()
                     .border_color(palette.line)
-                    .child(Input::new(&self.console_input).h_full()),
+                    .child(Textarea::new(&self.console_input).h_full()),
             )
             .child(
                 div()

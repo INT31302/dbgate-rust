@@ -103,6 +103,176 @@ impl ConnectionSidebar {
             .find(|s| s.profile_id() == profile_id)
     }
 
+    fn render_profile_card(
+        &self,
+        profile: &SavedProfile,
+        query: &str,
+        palette: DbGatePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let session = self.session_for_profile(&profile.id);
+        let is_pg = profile.engine == EngineKind::Postgres;
+        let engine_color = if is_pg {
+            palette.pg_color
+        } else {
+            palette.redis_color
+        };
+        let engine_bg = if is_pg {
+            palette.pg_badge_bg
+        } else {
+            palette.redis_badge_bg
+        };
+        let pid_connect = profile.id.clone();
+
+        v_flex()
+            .p_2()
+            .gap_1()
+            .rounded(px(6.))
+            .bg(palette.panel)
+            .border_1()
+            .border_color(if session.is_some() {
+                palette.line
+            } else {
+                palette.line_subtle
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(engine_bg)
+                                    .text_color(engine_color)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(if is_pg { "PG" } else { "RD" }),
+                            )
+                            .when(profile.ssh_tunnel, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(palette.ssh_bg)
+                                        .text_color(palette.ssh_fg)
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("SSH"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(engine_color)
+                                    .truncate()
+                                    .child(profile.name.clone()),
+                            )
+                            .when(profile.is_production, |r| {
+                                r.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(palette.prod_fg)
+                                        .child("▲ 운영"),
+                                )
+                            }),
+                    )
+                    .child(match session {
+                        Some(sess) => {
+                            let cid = sess.connection_id().to_string();
+                            let cid_disc = cid.clone();
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded(px(99.))
+                                        .bg(palette.success_fg),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("quick-new-{cid}")))
+                                        .label(if is_pg { "+ SQL" } else { "+ 콘솔" })
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if is_pg {
+                                                cx.emit(SidebarEvent::NewPgSql {
+                                                    connection_id: cid.clone(),
+                                                });
+                                            } else {
+                                                cx.emit(SidebarEvent::NewRedisConsole {
+                                                    connection_id: cid.clone(),
+                                                });
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "disc-btn-{cid_disc}"
+                                    )))
+                                    .label("×")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SidebarEvent::DisconnectSession(cid_disc.clone()));
+                                    })),
+                                )
+                                .into_any_element()
+                        }
+                        None => Button::new(SharedString::from(format!(
+                            "conn-btn-{pid_connect}"
+                        )))
+                        .label("연결")
+                        .xsmall()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SidebarEvent::ConnectProfile(pid_connect.clone()));
+                        }))
+                        .into_any_element(),
+                    }),
+            )
+            .when_some(session, |card, sess| match sess {
+                ConnectSession::Postgres {
+                    connection_id,
+                    info,
+                    relations,
+                    databases,
+                    ..
+                } => card.child(self.render_pg_tree(
+                    connection_id,
+                    &info.database,
+                    databases,
+                    relations,
+                    query,
+                    palette,
+                    cx,
+                )),
+                ConnectSession::Redis {
+                    connection_id,
+                    info,
+                    keys,
+                    ..
+                } => card.child(self.render_redis_tree(
+                    connection_id,
+                    info.db,
+                    keys,
+                    query,
+                    palette,
+                    cx,
+                )),
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_pg_tree(
         &self,
@@ -499,6 +669,8 @@ impl Render for ConnectionSidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
         let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let (root_profiles, folder_groups) =
+            partition_profiles_by_folder(&self.folders, &self.profiles);
 
         v_flex()
             .size_full()
@@ -553,7 +725,7 @@ impl Render for ConnectionSidebar {
                         ),
                     ),
             )
-            // Scrollable folders + connections tree
+            // Scrollable root profiles + folder-grouped connections tree
             .child(
                 div()
                     .id("sidebar-tree-scroll")
@@ -562,279 +734,123 @@ impl Render for ConnectionSidebar {
                     .overflow_y_scroll()
                     .p_2()
                     .child(
-                        v_flex().gap_2().children(self.folders.iter().map(|folder| {
-                            let fid = folder.id.clone();
-                            let collapsed =
-                                self.collapsed_folders.contains(&fid) && query.is_empty();
-                            let folder_profiles: Vec<&SavedProfile> = self
-                                .profiles
-                                .iter()
-                                .filter(|p| p.folder_id.as_deref() == Some(fid.as_str()))
-                                .collect();
-                            let connected_count = folder_profiles
-                                .iter()
-                                .filter(|p| self.session_for_profile(&p.id).is_some())
-                                .count();
-                            let fid_toggle = fid.clone();
+                        v_flex()
+                            .gap_2()
+                            .when(!root_profiles.is_empty(), |tree| {
+                                tree.children(root_profiles.into_iter().map(|profile| {
+                                    self.render_profile_card(profile, &query, palette, cx)
+                                }))
+                            })
+                            .children(folder_groups.into_iter().map(|(folder, folder_profiles)| {
+                                let fid = folder.id.clone();
+                                let collapsed =
+                                    self.collapsed_folders.contains(&fid) && query.is_empty();
+                                let connected_count = folder_profiles
+                                    .iter()
+                                    .filter(|p| self.session_for_profile(&p.id).is_some())
+                                    .count();
+                                let fid_toggle = fid.clone();
 
-                            v_flex()
-                                .rounded(px(7.))
-                                .bg(palette.canvas)
-                                .border_1()
-                                .border_color(palette.line)
-                                .child(
-                                    h_flex()
-                                        .id(SharedString::from(format!("folder-hdr-{fid}")))
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .justify_between()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                if this.collapsed_folders.contains(&fid_toggle) {
-                                                    this.collapsed_folders.remove(&fid_toggle);
-                                                } else {
-                                                    this.collapsed_folders
-                                                        .insert(fid_toggle.clone());
-                                                }
-                                                cx.notify();
+                                v_flex()
+                                    .rounded(px(7.))
+                                    .bg(palette.canvas)
+                                    .border_1()
+                                    .border_color(palette.line)
+                                    .child(
+                                        h_flex()
+                                            .id(SharedString::from(format!("folder-hdr-{fid}")))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .justify_between()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if this.collapsed_folders.contains(&fid_toggle)
+                                                    {
+                                                        this.collapsed_folders.remove(&fid_toggle);
+                                                    } else {
+                                                        this.collapsed_folders
+                                                            .insert(fid_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(palette.text_muted)
+                                                            .child(if collapsed {
+                                                                "▸"
+                                                            } else {
+                                                                "▾"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text)
+                                                            .child(folder.name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!(
+                                                        "{connected_count}/{}",
+                                                        folder_profiles.len()
+                                                    )),
+                                            ),
+                                    )
+                                    .when(!collapsed, |card| {
+                                        card.child(v_flex().px_2().pb_2().gap_2().children(
+                                            folder_profiles.into_iter().map(|profile| {
+                                                self.render_profile_card(
+                                                    profile, &query, palette, cx,
+                                                )
                                             }),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(palette.text_muted)
-                                                        .child(if collapsed { "▸" } else { "▾" }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(palette.text)
-                                                        .child(folder.name.clone()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(palette.text_muted)
-                                                .child(format!(
-                                                    "{connected_count}/{}",
-                                                    folder_profiles.len()
-                                                )),
-                                        ),
-                                )
-                                .when(!collapsed, |card| {
-                                    card.child(v_flex().px_2().pb_2().gap_2().children(
-                                        folder_profiles.into_iter().map(|profile| {
-                                            let session = self.session_for_profile(&profile.id);
-                                            let is_pg = profile.engine == EngineKind::Postgres;
-                                            let engine_color = if is_pg {
-                                                palette.pg_color
-                                            } else {
-                                                palette.redis_color
-                                            };
-                                            let engine_bg = if is_pg {
-                                                palette.pg_badge_bg
-                                            } else {
-                                                palette.redis_badge_bg
-                                            };
-                                            let pid_connect = profile.id.clone();
-
-                                            v_flex()
-                                                .p_2()
-                                                .gap_1()
-                                                .rounded(px(6.))
-                                                .bg(palette.panel)
-                                                .border_1()
-                                                .border_color(if session.is_some() {
-                                                    palette.line
-                                                } else {
-                                                    palette.line_subtle
-                                                })
-                                                .child(
-                                                    h_flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_1()
-                                                        .child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .gap_1()
-                                                                .min_w_0()
-                                                                .child(
-                                                                    div()
-                                                                        .px(px(4.))
-                                                                        .py(px(1.))
-                                                                        .rounded(px(3.))
-                                                                        .bg(engine_bg)
-                                                                        .text_color(engine_color)
-                                                                        .text_size(px(9.5))
-                                                                        .font_weight(
-                                                                            FontWeight::BOLD,
-                                                                        )
-                                                                        .child(if is_pg {
-                                                                            "PG"
-                                                                        } else {
-                                                                            "RD"
-                                                                        }),
-                                                                )
-                                                                .when(profile.ssh_tunnel, |r| {
-                                                                    r.child(
-                                                                        div()
-                                                                            .px(px(4.))
-                                                                            .py(px(1.))
-                                                                            .rounded(px(3.))
-                                                                            .bg(palette.ssh_bg)
-                                                                            .text_color(
-                                                                                palette.ssh_fg,
-                                                                            )
-                                                                            .text_size(px(9.))
-                                                                            .font_weight(
-                                                                                FontWeight::BOLD,
-                                                                            )
-                                                                            .child("SSH"),
-                                                                    )
-                                                                })
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_weight(
-                                                                            FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(engine_color)
-                                                                        .truncate()
-                                                                        .child(
-                                                                            profile.name.clone(),
-                                                                        ),
-                                                                )
-                                                                .when(profile.is_production, |r| {
-                                                                    r.child(
-                                                                        div()
-                                                                            .text_size(px(10.))
-                                                                            .text_color(
-                                                                                palette.prod_fg,
-                                                                            )
-                                                                            .child("▲ 운영"),
-                                                                    )
-                                                                }),
-                                                        )
-                                                        .child(match session {
-                                                            Some(sess) => {
-                                                                let cid = sess
-                                                                    .connection_id()
-                                                                    .to_string();
-                                                                let cid_disc = cid.clone();
-                                                                h_flex()
-                                                                    .items_center()
-                                                                    .gap_1()
-                                                                    .child(
-                                                                        div()
-                                                                            .w(px(6.))
-                                                                            .h(px(6.))
-                                                                            .rounded(px(99.))
-                                                                            .bg(palette.success_fg),
-                                                                    )
-                                                                    .child(
-                                                                        Button::new(SharedString::from(
-                                                                            format!("quick-new-{cid}"),
-                                                                        ))
-                                                                        .label(if is_pg {
-                                                                            "+ SQL"
-                                                                        } else {
-                                                                            "+ 콘솔"
-                                                                        })
-                                                                        .xsmall()
-                                                                        .ghost()
-                                                                        .on_click(cx.listener(
-                                                                            move |_, _, _, cx| {
-                                                                                if is_pg {
-                                                                                    cx.emit(SidebarEvent::NewPgSql {
-                                                                                        connection_id: cid.clone(),
-                                                                                    });
-                                                                                } else {
-                                                                                    cx.emit(SidebarEvent::NewRedisConsole {
-                                                                                        connection_id: cid.clone(),
-                                                                                    });
-                                                                                }
-                                                                            },
-                                                                        )),
-                                                                    )
-                                                                    .child(
-                                                                        Button::new(SharedString::from(
-                                                                            format!("disc-btn-{cid_disc}"),
-                                                                        ))
-                                                                        .label("×")
-                                                                        .xsmall()
-                                                                        .ghost()
-                                                                        .on_click(cx.listener(
-                                                                            move |_, _, _, cx| {
-                                                                                cx.emit(SidebarEvent::DisconnectSession(
-                                                                                    cid_disc.clone(),
-                                                                                ));
-                                                                            },
-                                                                        )),
-                                                                    )
-                                                                    .into_any_element()
-                                                            }
-                                                            None => Button::new(SharedString::from(
-                                                                format!("conn-btn-{pid_connect}"),
-                                                            ))
-                                                            .label("연결")
-                                                            .xsmall()
-                                                            .on_click(cx.listener(
-                                                                move |_, _, _, cx| {
-                                                                    cx.emit(
-                                                                        SidebarEvent::ConnectProfile(
-                                                                            pid_connect.clone(),
-                                                                        ),
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .into_any_element(),
-                                                        }),
-                                                )
-                                                .when_some(session, |card, sess| match sess {
-                                                    ConnectSession::Postgres {
-                                                        connection_id,
-                                                        info,
-                                                        relations,
-                                                        databases,
-                                                        ..
-                                                    } => card.child(self.render_pg_tree(
-                                                        connection_id,
-                                                        &info.database,
-                                                        databases,
-                                                        relations,
-                                                        &query,
-                                                        palette,
-                                                        cx,
-                                                    )),
-                                                    ConnectSession::Redis {
-                                                        connection_id,
-                                                        info,
-                                                        keys,
-                                                        ..
-                                                    } => card.child(self.render_redis_tree(
-                                                        connection_id,
-                                                        info.db,
-                                                        keys,
-                                                        &query,
-                                                        palette,
-                                                        cx,
-                                                    )),
-                                                })
-                                        }),
-                                    ))
-                                })
-                        })),
+                                        ))
+                                    })
+                            })),
                     ),
             )
     }
+}
+
+/// Splits saved profiles into root-level profiles (`folder_id: None` or referencing a
+/// non-existent folder) and folder-grouped profiles preserving `folders` order.
+pub(crate) fn partition_profiles_by_folder<'a>(
+    folders: &'a [SavedFolder],
+    profiles: &'a [SavedProfile],
+) -> (
+    Vec<&'a SavedProfile>,
+    Vec<(&'a SavedFolder, Vec<&'a SavedProfile>)>,
+) {
+    let known_folder_ids: HashSet<&str> = folders.iter().map(|f| f.id.as_str()).collect();
+    let root_profiles: Vec<&SavedProfile> = profiles
+        .iter()
+        .filter(|p| {
+            p.folder_id
+                .as_deref()
+                .is_none_or(|fid| !known_folder_ids.contains(fid))
+        })
+        .collect();
+    let folder_groups: Vec<(&SavedFolder, Vec<&SavedProfile>)> = folders
+        .iter()
+        .map(|folder| {
+            let members = profiles
+                .iter()
+                .filter(|p| p.folder_id.as_deref() == Some(folder.id.as_str()))
+                .collect();
+            (folder, members)
+        })
+        .collect();
+    (root_profiles, folder_groups)
 }

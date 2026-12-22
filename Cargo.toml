@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/dbgate-core",
+    "crates/dbgate-gpui",
     "src-tauri",
 ]
 
