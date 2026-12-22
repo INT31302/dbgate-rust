@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = 'INT31302/dbgate-rust';
 const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -56,6 +56,134 @@ function resolveMacArch() {
   throw new Error(`Unsupported macOS architecture: ${process.arch}`);
 }
 
+export function resolveCargoTargetDir(options = {}) {
+  const { cwd = rootDir, env = process.env, runCommand = spawnSync } = options;
+  const resolvedCwd = resolve(cwd);
+
+  const envTargetDir = env?.CARGO_TARGET_DIR?.trim();
+  if (envTargetDir) {
+    return resolve(resolvedCwd, envTargetDir);
+  }
+
+  try {
+    const res = runCommand('cargo', ['metadata', '--no-deps', '--format-version', '1'], {
+      cwd: resolvedCwd,
+      env,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (!res?.error && res?.status === 0 && typeof res.stdout === 'string' && res.stdout.trim()) {
+      const metadata = JSON.parse(res.stdout);
+      if (typeof metadata?.target_directory === 'string' && metadata.target_directory.trim()) {
+        return resolve(resolvedCwd, metadata.target_directory.trim());
+      }
+    }
+  } catch {
+    // Fall back to workspace root target directory below.
+  }
+
+  return join(resolvedCwd, 'target');
+}
+
+export function resolveBundleDir(options = {}) {
+  const { profile = 'release', targetTriple = '', targetDir, ...targetDirOptions } = options;
+  const resolvedTargetDir = targetDir
+    ? resolve(targetDirOptions.cwd || rootDir, targetDir)
+    : resolveCargoTargetDir(targetDirOptions);
+
+  return targetTriple
+    ? join(resolvedTargetDir, targetTriple, profile, 'bundle')
+    : join(resolvedTargetDir, profile, 'bundle');
+}
+
+function archAliases(arch) {
+  if (arch === 'x86_64') return ['x86_64', 'x64'];
+  if (arch === 'aarch64') return ['aarch64', 'arm64'];
+  return arch ? [arch] : [];
+}
+
+export function selectReleaseDmg(dmgFiles, options = {}) {
+  const { version, arch = '', productName = '', dmgDir = '' } = options;
+  if (typeof version !== 'string' || !version.trim()) {
+    throw new Error('Release version is required to select a .dmg bundle.');
+  }
+
+  const normalizedVersion = version.trim();
+  const normalizedArch = typeof arch === 'string' ? arch.trim() : '';
+  const candidates = Array.isArray(dmgFiles)
+    ? dmgFiles.filter(f => typeof f === 'string' && f.endsWith('.dmg'))
+    : [];
+
+  const location = dmgDir ? ` in ${dmgDir}` : '';
+  if (candidates.length === 0) {
+    const archSuffix = normalizedArch ? ` (${normalizedArch})` : '';
+    throw new Error(`No .dmg bundle found${location} for version ${normalizedVersion}${archSuffix}.`);
+  }
+
+  const aliases = archAliases(normalizedArch);
+  if (aliases.length > 0) {
+    if (productName) {
+      for (const alias of aliases) {
+        const exactProductMatch = candidates.find(
+          f => f === `${productName}_${normalizedVersion}_${alias}.dmg`,
+        );
+        if (exactProductMatch) return exactProductMatch;
+      }
+    }
+
+    for (const alias of aliases) {
+      const suffixMatch = candidates.find(f => f.endsWith(`_${normalizedVersion}_${alias}.dmg`));
+      if (suffixMatch) return suffixMatch;
+    }
+  } else {
+    const versionTokenMatch = candidates.find(
+      f => f.includes(`_${normalizedVersion}_`) && f.endsWith('.dmg'),
+    );
+    if (versionTokenMatch) return versionTokenMatch;
+  }
+
+  const archSuffix = normalizedArch ? ` (${normalizedArch})` : '';
+  throw new Error(
+    `No .dmg bundle matching version ${normalizedVersion}${archSuffix} found${location}. Found: ${candidates.join(', ')}`,
+  );
+}
+
+export function findReleaseArtifacts({ bundleDir, version, arch, productName }) {
+  if (!existsSync(bundleDir)) {
+    throw new Error(`Tauri bundle directory not found: ${bundleDir}`);
+  }
+
+  const dmgDir = join(bundleDir, 'dmg');
+  if (!existsSync(dmgDir)) {
+    throw new Error(`DMG bundle directory not found: ${dmgDir}`);
+  }
+
+  const dmgFiles = readdirSync(dmgDir).filter(f => f.endsWith('.dmg'));
+  const dmgFile = selectReleaseDmg(dmgFiles, { version, arch, productName, dmgDir });
+
+  const macosDir = join(bundleDir, 'macos');
+  const tarName = `${productName}.app.tar.gz`;
+  const sigName = `${tarName}.sig`;
+  const tarSrc = join(macosDir, tarName);
+  const sigSrc = join(macosDir, sigName);
+  if (!existsSync(tarSrc) || !existsSync(sigSrc)) {
+    throw new Error(
+      `Missing OTA updater artifacts in ${macosDir} (expected ${tarName} and ${sigName})`,
+    );
+  }
+
+  return {
+    dmgDir,
+    macosDir,
+    dmgFile,
+    dmgSrc: join(dmgDir, dmgFile),
+    tarName,
+    sigName,
+    tarSrc,
+    sigSrc,
+  };
+}
+
 function main() {
   if (process.platform !== 'darwin') {
     throw new Error('scripts/build-release.mjs currently supports macOS builds only.');
@@ -89,26 +217,13 @@ function main() {
     }
   }
 
-  const bundleDir = join(rootDir, 'src-tauri', 'target', 'release', 'bundle');
-  const dmgDir = join(bundleDir, 'dmg');
-  const macosDir = join(bundleDir, 'macos');
-
-  const dmgFiles = existsSync(dmgDir) ? readdirSync(dmgDir).filter(f => f.endsWith('.dmg')) : [];
-  const dmgFile =
-    dmgFiles.find(f => f.includes(`_${version}_${arch}.dmg`)) ||
-    dmgFiles.find(f => f.includes(version)) ||
-    dmgFiles[0];
-  if (!dmgFile) {
-    throw new Error(`No .dmg bundle found in ${dmgDir}`);
-  }
-
-  const tarName = `${productName}.app.tar.gz`;
-  const sigName = `${tarName}.sig`;
-  const tarSrc = join(macosDir, tarName);
-  const sigSrc = join(macosDir, sigName);
-  if (!existsSync(tarSrc) || !existsSync(sigSrc)) {
-    throw new Error(`Missing OTA updater artifacts in ${macosDir} (expected ${tarName} and ${sigName})`);
-  }
+  const bundleDir = resolveBundleDir({ cwd: rootDir });
+  const { dmgSrc, tarSrc, sigSrc } = findReleaseArtifacts({
+    bundleDir,
+    version,
+    arch,
+    productName,
+  });
 
   const outDir = join(bundleDir, 'release-assets');
   rmSync(outDir, { recursive: true, force: true });
@@ -118,7 +233,7 @@ function main() {
   const outTarName = `${productName}_${version}_${arch}.app.tar.gz`;
   const outSigName = `${outTarName}.sig`;
 
-  copyFileSync(join(dmgDir, dmgFile), join(outDir, outDmgName));
+  copyFileSync(dmgSrc, join(outDir, outDmgName));
   copyFileSync(tarSrc, join(outDir, outTarName));
   copyFileSync(sigSrc, join(outDir, outSigName));
 
@@ -144,4 +259,6 @@ function main() {
   console.log(' - latest.json');
 }
 
-main();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main();
+}

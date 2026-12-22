@@ -14,9 +14,18 @@
 import { spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { defaultCertDir, generateEphemeralCerts } from './docker/generate-certs.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  cleanupEphemeralCertDir,
+  clearKeepCertState,
+  defaultCertBaseDir,
+  defaultKeepStatePath,
+  generateEphemeralCerts,
+  readKeepCertState,
+  writeKeepCertState,
+} from './docker/generate-certs.mjs';
 import { seedRedis } from './docker/seed-redis.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -99,10 +108,10 @@ function runStep(label, command, args, extraEnv = {}) {
   }
 }
 
-function composeEnv(certDir, pgPass, redisPass) {
+export function composeEnv(certDir, pgPass, redisPass) {
   return {
     ...process.env,
-    DBGATE_DOCKER_CERT_DIR: certDir,
+    DBGATE_DOCKER_CERT_DIR: certDir || os.tmpdir(),
     DBGATE_TEST_PG_PORT: String(PG_PORT),
     DBGATE_TEST_REDIS_PORT: String(REDIS_PORT),
     DBGATE_TEST_REDIS_TLS_PORT: String(REDIS_TLS_PORT),
@@ -113,16 +122,47 @@ function composeEnv(certDir, pgPass, redisPass) {
   };
 }
 
-function tearDownDocker(certDir) {
+export function cleanupPersistedCertDir(statePath = defaultKeepStatePath()) {
+  const savedCertDir = readKeepCertState(statePath);
+  if (!savedCertDir) {
+    return false;
+  }
+  try {
+    return cleanupEphemeralCertDir(savedCertDir);
+  } catch (err) {
+    console.warn(
+      `[WARN] Skipping persisted certificate directory cleanup (${savedCertDir}): ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    return false;
+  } finally {
+    clearKeepCertState(statePath);
+  }
+}
+
+export function tearDownDocker(certDir = null, options = {}) {
+  const { cleanPersistedState = true, statePath = defaultKeepStatePath() } = options;
   console.log('\n==> Tearing down disposable Docker services');
-  const env = composeEnv(certDir, 'cleanup', 'cleanup');
+  const env = composeEnv(certDir || os.tmpdir(), 'cleanup', 'cleanup');
   spawnSync('docker', ['compose', '-f', composeFile, 'down', '-v', '--remove-orphans'], {
     cwd: repoRoot,
     env,
     stdio: 'inherit',
   });
-  if (fs.existsSync(certDir)) {
-    fs.rmSync(certDir, { recursive: true, force: true });
+  if (certDir) {
+    try {
+      cleanupEphemeralCertDir(certDir);
+    } catch (err) {
+      console.warn(
+        `[WARN] Skipping certificate directory cleanup (${certDir}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+  if (cleanPersistedState) {
+    cleanupPersistedCertDir(statePath);
   }
 }
 
@@ -219,9 +259,8 @@ async function main() {
     return;
   }
 
-  const certDir = defaultCertDir();
   if (opts.down) {
-    tearDownDocker(certDir);
+    tearDownDocker(null, { cleanPersistedState: true });
     console.log('\nCleanly stopped disposable Docker services and removed temp certs.');
     return;
   }
@@ -258,27 +297,31 @@ async function main() {
     return;
   }
 
+  const certBaseDir = defaultCertBaseDir();
+
   // Generate fresh ephemeral credentials & certs for this disposable test run (never committed)
   const pgPass =
     process.env.DBGATE_TEST_PG_PASS || `pg_${crypto.randomBytes(12).toString('hex')}`;
   const redisPass =
     process.env.DBGATE_TEST_REDIS_PASS || `rd_${crypto.randomBytes(12).toString('hex')}`;
 
-  // Ensure any stale stack is down before regenerating certs & starting fresh
-  tearDownDocker(certDir);
+  // Ensure any stale stack and previously kept run certs are cleaned up before starting fresh
+  tearDownDocker(null, { cleanPersistedState: true });
 
+  let activeCertDir = null;
+  let keptRunning = false;
   let cleanedUp = false;
   const cleanup = () => {
-    if (cleanedUp || opts.keep) return;
+    if (cleanedUp || keptRunning) return;
     cleanedUp = true;
-    tearDownDocker(certDir);
+    tearDownDocker(activeCertDir, { cleanPersistedState: false });
   };
 
   const onSignal = sig => {
     console.error(`\nReceived ${sig}, cleaning up...`);
-    if (!opts.keep) {
-      tearDownDocker(certDir);
+    if (!keptRunning && !cleanedUp) {
       cleanedUp = true;
+      tearDownDocker(activeCertDir, { cleanPersistedState: false });
     }
     process.exit(130);
   };
@@ -287,9 +330,10 @@ async function main() {
 
   try {
     console.log('\n==> Generating ephemeral TLS/mTLS certificates in temp directory');
-    const certs = generateEphemeralCerts({ certDir, mtlsUser: MTLS_USER });
+    const certs = generateEphemeralCerts({ baseDir: certBaseDir, mtlsUser: MTLS_USER });
+    activeCertDir = certs.certDir;
 
-    const env = composeEnv(certDir, pgPass, redisPass);
+    const env = composeEnv(certs.certDir, pgPass, redisPass);
     runStep(
       'Starting disposable Docker PostgreSQL 16 + Redis 7 services',
       'docker',
@@ -298,7 +342,7 @@ async function main() {
     );
 
     console.log('\n==> Waiting for PostgreSQL and Redis healthchecks');
-    await waitForDockerHealth(certDir, pgPass, redisPass);
+    await waitForDockerHealth(certs.certDir, pgPass, redisPass);
     console.log('Both services are healthy.');
 
     console.log('\n==> Seeding Redis DB 0 and DB 1 fixtures');
@@ -310,6 +354,11 @@ async function main() {
     console.log(
       `Seeded Redis fixtures (db0=${redisSummary.db0Keys} keys, db1=${redisSummary.db1Keys} keys).`,
     );
+
+    if (opts.keep) {
+      writeKeepCertState(certs.certDir);
+      keptRunning = true;
+    }
 
     if (opts.live) {
       const liveEnv = {
@@ -373,7 +422,9 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error(`\n[ERROR] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch(err => {
+    console.error(`\n[ERROR] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

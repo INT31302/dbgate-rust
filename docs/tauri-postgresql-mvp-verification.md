@@ -6,19 +6,28 @@
 
 ```sh
 npm ci
+npm run test:web
 npm run build:web
 npm run test:rust
 ```
 
-기본 테스트는 외부 서비스가 필요한 항목을 건너뜁니다. 어떤 테스트가 포함되는지는 현재 소스에서 확인합니다.
+`npm run test:rust`는 `cargo test --workspace`를 실행해 `dbgate-core`, `dbgate-gpui`, `dbgate-tauri` 워크스페이스 전체의 단위 테스트를 검증합니다.
+
+기본 테스트는 외부 서비스가 필요한 항목을 건너뜁니다. 어떤 통합 테스트가 포함되는지는 현재 소스에서 확인합니다.
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml -- --ignored --list
+cargo test -p dbgate-core -- --ignored --list
 ```
 
 ## 통합 테스트
 
-**반드시 폐기할 수 있는 전용 서버를 사용하세요.** 테스트는 PostgreSQL 스키마를 삭제하거나 다시 만들고 Redis 키를 변경합니다. 일부 테스트는 macOS 키체인에도 임시 항목을 만듭니다.
+Docker가 설치된 환경에서는 다음 명령으로 일회용 PostgreSQL 16과 Redis 7(TLS·상호 TLS 포함)을 띄우고 단위 테스트, 프런트엔드 빌드, 워크스페이스의 `#[ignore]` 통합 테스트를 한 번에 실행한 뒤 컨테이너와 임시 인증서를 자동 정리할 수 있습니다.
+
+```sh
+npm run test:live
+```
+
+직접 서버를 준비해 실행할 때는 **반드시 폐기할 수 있는 전용 서버를 사용하세요.** 테스트는 PostgreSQL 스키마를 삭제하거나 다시 만들고 Redis 키를 변경합니다. 일부 테스트는 macOS 키체인에도 임시 항목을 만듭니다.
 
 연결 정보와 암호는 테스트 프로세스의 환경 변수로 전달합니다. 비밀번호, 개인 키, 실제 접속 주소를 저장소나 공개 로그에 기록하지 마세요.
 
@@ -33,7 +42,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored --list
 실행할 테스트의 계정 권한, 대상 데이터베이스, TLS 인증서의 호스트 이름을 먼저 확인합니다. 목록에서 준비한 테스트 하나를 선택해 다음과 같이 실행합니다.
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml redis_db::tests::live_redis_key_mutations -- --ignored --exact --test-threads=1
+cargo test -p dbgate-core redis_db::tests::live_redis_key_mutations -- --ignored --exact --test-threads=1
 ```
 
 테스트 후에는 생성된 데이터와 키체인 항목을 확인하고 테스트 서버와 임시 인증서를 정리합니다.
