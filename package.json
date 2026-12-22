@@ -13,6 +13,7 @@
     "build": "npm run build:web && cargo build --manifest-path src-tauri/Cargo.toml --release",
     "build:dmg": "CI=true OPENSSL_STATIC=1 APPLE_SIGNING_IDENTITY=- tauri build --bundles dmg --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'",
     "build:release": "node scripts/build-release.mjs",
+    "release:macos": "node scripts/release-macos.mjs",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {

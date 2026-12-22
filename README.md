@@ -139,23 +139,26 @@ npm install
 | `npm run build` | Build the frontend and Rust release binary (`--release`) |
 | `npm run build:dmg` | Create an unsigned macOS DMG for local testing without OTA updates |
 | `npm run build:release` | Generate release assets with OTA signing (`.dmg`, `.app.tar.gz`, `.sig`, `latest.json`) |
+| `npm run release:macos` | Run macOS tests, build/sign release assets, push `v<version>` tag, and create a draft GitHub Release |
 | `npm run test:rust` | Run Rust unit tests |
 
-### Build an OTA release
+### Build and upload an OTA release (macOS)
 
 To sign update packages, set the `TAURI_SIGNING_PRIVATE_KEY` environment variable or place your key at `~/.tauri/dbgate-rs.key`.
 
 ```bash
-TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --notes "Release notes"
+# Dry-run checks, macOS tests, and local build without tagging or uploading
+npm run release:macos -- --dry-run
+
+# Run checks/tests, build, push v<version> tag, and create a draft GitHub Release
+npm run release:macos -- --notes "Release notes"
 ```
 
-Upload the files from `src-tauri/target/release/bundle/release-assets/` to a GitHub Release so existing installations can discover the update.
+Review the uploaded assets in the draft GitHub Release and publish it so existing installations can discover the OTA update.
 
 ### GitHub Actions
 
-Pull requests to `main` run fast version checks, web builds, and core Rust tests on Linux (`ubuntu-latest`), while version tags (`v*.*.*`) and manual workflow runs (`workflow_dispatch`) also run the full macOS test suite on `macos-15`. To prepare an Apple Silicon release, store the contents of the existing updater key in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. For an encrypted key, also set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-
-Push a tag matching both package versions (for example, `v0.1.1`). After tests pass, the workflow attaches the DMG, updater archive, signature and `latest.json` to a draft GitHub Release. Review the assets and publish the draft to make the update available.
+Pull requests to `main` and version tag pushes run version checks, web builds, and core Rust tests on Linux (`ubuntu-latest`) for fast, queue-free feedback. Apple Silicon `.dmg` and signed OTA releases are built and uploaded locally via `npm run release:macos` so signing keys never leave your Mac.
 
 </details>
 

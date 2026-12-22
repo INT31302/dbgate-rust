@@ -136,23 +136,26 @@ npm install
 | `npm run build` | 프런트엔드 + Rust 릴리스 바이너리 빌드 (`--release`) |
 | `npm run build:dmg` | 로컬 테스트용 미서명(OTA 제외) macOS DMG 생성 |
 | `npm run build:release` | OTA 서명된 `.dmg`, `.app.tar.gz`, `.sig`, `latest.json` 릴리스 패키지 생성 |
+| `npm run release:macos` | macOS 테스트, 릴리스 빌드·서명, `v<version>` 태그 푸시, 드래프트 GitHub Release 업로드 일괄 실행 |
 | `npm run test:rust` | Rust 단위 테스트 실행 |
 
-### OTA 릴리스 패키지 빌드
+### OTA 릴리스 빌드 및 업로드 (macOS)
 
 OTA 업데이트 패키지를 서명하려면 `TAURI_SIGNING_PRIVATE_KEY` 환경 변수(또는 `~/.tauri/dbgate-rs.key`)가 필요합니다.
 
 ```bash
-TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --notes "릴리스 변경 사항"
+# 태그/업로드 없이 사전 점검, macOS 테스트, 릴리스 빌드만 검증
+npm run release:macos -- --dry-run
+
+# 점검·테스트·빌드·v<version> 태그 푸시 후 드래프트 GitHub Release 생성
+npm run release:macos -- --notes "릴리스 변경 사항"
 ```
 
-생성된 파일은 `src-tauri/target/release/bundle/release-assets/`에 모이며, 이를 GitHub Release에 업로드하면 기존 사용자 앱에서 OTA 업데이트가 감지됩니다.
+생성된 GitHub Release 초안의 파일을 확인하고 공개하면 기존 사용자 앱에서 OTA 업데이트가 감지됩니다.
 
 ### GitHub Actions
 
-`main`을 대상으로 PR을 열거나 커밋을 추가하면 Linux(`ubuntu-latest`)에서 버전 검사, 웹 빌드, 핵심 Rust 테스트를 빠르게 실행합니다. 버전 태그(`v*.*.*`) 푸시나 수동 실행(`workflow_dispatch`) 시에는 `macos-15`에서 전체 macOS 테스트까지 함께 검증합니다. Apple Silicon용 릴리스를 준비하려면 기존 업데이트 서명 키 파일의 내용을 Actions 시크릿 `TAURI_SIGNING_PRIVATE_KEY`에 등록합니다. 키가 암호화되어 있으면 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`도 등록합니다.
-
-두 패키지의 버전과 일치하는 태그(예: `v0.1.1`)를 푸시하면 테스트를 통과한 뒤 GitHub Release 초안에 DMG, 업데이트 압축 파일, 서명, `latest.json`을 첨부합니다. 파일을 확인하고 초안을 공개하면 기존 사용자가 업데이트를 받을 수 있습니다.
+`main` 대상 PR과 버전 태그 푸시 시 Linux(`ubuntu-latest`)에서 버전 검사, 웹 빌드, 핵심 Rust 테스트를 빠르게 실행합니다. Apple Silicon `.dmg` 및 OTA 서명 릴리스는 서명 키가 외부에 노출되지 않고 macOS 러너 대기열 영향도 받지 않도록 로컬 Mac에서 `npm run release:macos`로 빌드·업로드합니다.
 
 </details>
 
