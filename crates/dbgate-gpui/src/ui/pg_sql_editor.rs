@@ -314,6 +314,17 @@ impl PgSqlEditorView {
         view
     }
 
+    pub fn set_target_label(
+        &mut self,
+        target_label: String,
+        is_production: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.target_label = target_label;
+        self.is_production = is_production;
+        cx.notify();
+    }
+
     pub fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sql_input.update(cx, |input, cx| {
             input.focus(window, cx);

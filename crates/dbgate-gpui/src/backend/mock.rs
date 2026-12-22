@@ -1382,11 +1382,18 @@ impl DbGateBackend for MockBackend {
         profile_id: &str,
         appearance: ProfileAppearance,
     ) -> BackendResult<()> {
+        let trimmed = profile_id.trim();
+        if trimmed.is_empty() {
+            return Err(CommandError::validation(
+                "프로필 ID가 비어 있어 표시 설정을 저장할 수 없습니다.",
+                false,
+            ));
+        }
         let mut state = self.state.write().await;
         if let Some(p) = state
             .profiles
             .iter_mut()
-            .find(|p| p.profile.id == profile_id)
+            .find(|p| p.profile.id == trimmed)
         {
             p.is_production = appearance.is_production;
             p.accent_hex = appearance.accent_hex;

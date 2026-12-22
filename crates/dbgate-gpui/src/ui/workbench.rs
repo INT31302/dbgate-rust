@@ -448,6 +448,10 @@ impl WorkbenchApp {
                     this.reload_workspace_layout(window, cx);
                     cx.notify();
                 }
+                ConnectModalEvent::ProfilePersisted { .. } => {
+                    this.reload_workspace_layout(window, cx);
+                    cx.notify();
+                }
                 ConnectModalEvent::Connected {
                     session,
                     reload_layout,
@@ -671,21 +675,46 @@ impl WorkbenchApp {
                         Ok(session) => {
                             let label =
                                 format!("{} / {}", session.profile_name(), session.db_label());
-                            if let ConnectSession::Redis {
-                                ref info,
-                                ref databases,
-                                ..
-                            } = session
-                            {
-                                let db = info.db;
-                                let dbs = databases.clone();
-                                for tab in &app.tabs {
-                                    if tab.connection_id == connection_id
-                                        && let WorkTabContent::Redis(ref view) = tab.content
+                            let is_prod = session.is_production();
+                            match &session {
+                                ConnectSession::Postgres { .. } => {
+                                    // Update open SQL editor target badges to the new database and
+                                    // close table-grid tabs bound to the previous database.
+                                    for tab in &app.tabs {
+                                        if tab.connection_id == connection_id
+                                            && let WorkTabContent::PgSql(ref editor) = tab.content
+                                        {
+                                            let next_label = label.clone();
+                                            editor.update(cx, |ed, cx| {
+                                                ed.set_target_label(next_label, is_prod, cx);
+                                            });
+                                        }
+                                    }
+                                    app.tabs.retain(|t| {
+                                        !(t.connection_id == connection_id
+                                            && matches!(t.content, WorkTabContent::PgData(_)))
+                                    });
+                                    if app
+                                        .active_tab_id
+                                        .as_deref()
+                                        .is_some_and(|id| !app.tabs.iter().any(|t| t.id == id))
                                     {
-                                        view.update(cx, |v, cx| {
-                                            v.sync_db_state(db, dbs.clone(), window, cx);
-                                        });
+                                        app.active_tab_id = app.tabs.first().map(|t| t.id.clone());
+                                    }
+                                }
+                                ConnectSession::Redis {
+                                    info, databases, ..
+                                } => {
+                                    let db = info.db;
+                                    let dbs = databases.clone();
+                                    for tab in &app.tabs {
+                                        if tab.connection_id == connection_id
+                                            && let WorkTabContent::Redis(ref view) = tab.content
+                                        {
+                                            view.update(cx, |v, cx| {
+                                                v.sync_db_state(db, dbs.clone(), window, cx);
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -1902,17 +1931,27 @@ impl Render for WorkbenchApp {
                         cx.stop_propagation();
                         window.prevent_default();
                         this.cancel_quit_confirm(cx);
-                    } else if this.connect_modal.is_some() {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                        this.connect_modal = None;
-                        this.connect_modal_sub = None;
-                        cx.notify();
+                    } else if let Some(ref modal) = this.connect_modal {
+                        let busy = modal.read(cx).is_busy();
+                        let ime_composing =
+                            modal.update(cx, |m, cx| m.has_active_ime_composition(window, cx));
+                        if !busy && !ime_composing {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.connect_modal = None;
+                            this.connect_modal_sub = None;
+                            cx.notify();
+                        }
                     } else if this.finder_open {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                        this.finder_open = false;
-                        cx.notify();
+                        let ime_composing = this
+                            .finder_input
+                            .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
+                        if !ime_composing {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.finder_open = false;
+                            cx.notify();
+                        }
                     }
                 } else if cmd && event.keystroke.key == "n" {
                     cx.stop_propagation();

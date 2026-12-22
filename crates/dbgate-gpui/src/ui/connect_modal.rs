@@ -1,8 +1,8 @@
 use crate::backend::{
-    APPEARANCE_COLORS, ConnectInput, ConnectSession, DbGateBackend, EngineKind,
-    PostgresConnectInput, ProfileAppearance, RedisConnectInput, SaveConnectionInput, SavedFolder,
-    SavedProfile, SshAuthMode, SshTunnelConfig, SslCertConfig, TestConnectionResponse,
-    default_accent_for_engine,
+    APPEARANCE_COLORS, CommandError, ConnectInput, ConnectSecretsOverride, ConnectSession,
+    DbGateBackend, EngineKind, PostgresConnectInput, ProfileAppearance, RedisConnectInput,
+    SaveConnectionInput, SavedFolder, SavedProfile, SshAuthMode, SshTunnelConfig, SslCertConfig,
+    TestConnectionResponse, default_accent_for_engine,
 };
 use crate::export_flow::pick_file_with_dialog;
 use crate::theme::DbGatePalette;
@@ -22,6 +22,9 @@ pub enum ConnectModalEvent {
     Close,
     Saved {
         profile: SavedProfile,
+    },
+    ProfilePersisted {
+        profile_id: String,
     },
     Connected {
         session: ConnectSession,
@@ -206,6 +209,41 @@ pub fn build_connect_input(form: &ConnectFormData) -> Result<ConnectInput, Strin
                 ssh_tunnel,
             }))
         }
+    }
+}
+
+/// Extracts non-empty ephemeral secrets from the form so `connect_saved_connection`
+/// works even when `save_secrets == false` (keychain persistence disabled).
+pub fn build_connect_secrets_override(form: &ConnectFormData) -> Option<ConnectSecretsOverride> {
+    let password = if form.password.is_empty() {
+        None
+    } else {
+        Some(form.password.clone())
+    };
+    let ssh_password = if form.ssh_enabled {
+        non_empty_opt(&form.ssh_password)
+    } else {
+        None
+    };
+    let ssh_passphrase = if form.ssh_enabled {
+        non_empty_opt(&form.ssh_passphrase)
+    } else {
+        None
+    };
+    let client_key_password = non_empty_opt(&form.client_key_password);
+    if password.is_none()
+        && ssh_password.is_none()
+        && ssh_passphrase.is_none()
+        && client_key_password.is_none()
+    {
+        None
+    } else {
+        Some(ConnectSecretsOverride {
+            password,
+            ssh_password,
+            ssh_passphrase,
+            client_key_password,
+        })
     }
 }
 
@@ -521,6 +559,42 @@ impl ConnectModal {
         }
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Returns `true` if any text input inside the modal currently has an active IME preedit
+    /// composition (so `Escape` cancels composition rather than closing the modal).
+    pub fn has_active_ime_composition(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let inputs = [
+            &self.name_input,
+            &self.host_input,
+            &self.port_input,
+            &self.database_input,
+            &self.pg_user_input,
+            &self.redis_db_input,
+            &self.redis_username_input,
+            &self.password_input,
+            &self.ca_cert_input,
+            &self.client_cert_input,
+            &self.client_key_input,
+            &self.client_key_pass_input,
+            &self.ssh_host_input,
+            &self.ssh_port_input,
+            &self.ssh_user_input,
+            &self.ssh_key_path_input,
+            &self.ssh_password_input,
+            &self.ssh_passphrase_input,
+        ];
+        inputs
+            .iter()
+            .any(|input| input.update(cx, |s, cx| s.marked_text_range(window, cx).is_some()))
+    }
+
     fn snapshot_form(&self, cx: &App) -> ConnectFormData {
         ConnectFormData {
             editing_profile_id: self.editing_profile_id.clone(),
@@ -723,15 +797,33 @@ impl ConnectModal {
                     return;
                 }
             };
+            let secrets_override = build_connect_secrets_override(&form);
+            let saved_pw_flag = form.save_secrets && !form.password.is_empty();
+
+            enum SaveConnectOutcome {
+                Connected(Box<ConnectSession>),
+                SavedButConnectFailed {
+                    profile_id: String,
+                    error: CommandError,
+                },
+            }
+
             let task = TokioBridge::spawn(cx, async move {
                 let saved = backend.save_connection(save_input).await?;
                 backend
                     .set_profile_appearance(&saved.profile.id, appearance)
                     .await?;
-                let session = backend
-                    .connect_saved_connection(&saved.profile.id, None, None)
-                    .await?;
-                Ok((session, true))
+                let saved_id = saved.profile.id.clone();
+                match backend
+                    .connect_saved_connection(&saved_id, secrets_override, None)
+                    .await
+                {
+                    Ok(session) => Ok(SaveConnectOutcome::Connected(Box::new(session))),
+                    Err(error) => Ok(SaveConnectOutcome::SavedButConnectFailed {
+                        profile_id: saved_id,
+                        error,
+                    }),
+                }
             });
 
             cx.spawn_in(window, async move |this, cx| {
@@ -739,11 +831,21 @@ impl ConnectModal {
                 let _ = this.update_in(cx, |modal, _, cx| {
                     modal.busy = false;
                     match res {
-                        Ok((session, reload_layout)) => {
+                        Ok(SaveConnectOutcome::Connected(session)) => {
                             cx.emit(ConnectModalEvent::Connected {
-                                session,
-                                reload_layout,
+                                session: *session,
+                                reload_layout: true,
                             });
+                        }
+                        Ok(SaveConnectOutcome::SavedButConnectFailed { profile_id, error }) => {
+                            // Record the persisted profile ID so retrying "연결" updates it
+                            // instead of creating duplicate profiles on disk.
+                            modal.editing_profile_id = Some(profile_id.clone());
+                            if saved_pw_flag {
+                                modal.has_saved_password = true;
+                            }
+                            modal.error_message = Some(error.message);
+                            cx.emit(ConnectModalEvent::ProfilePersisted { profile_id });
                         }
                         Err(err) => {
                             modal.error_message = Some(err.message);

@@ -98,11 +98,12 @@ mod tests {
         prepare_pg_query_export, prepare_pg_table_export, write_export_to_path,
     };
     use dbgate_gpui::ui::connect_modal::{
-        ConnectFormData, build_connect_input, build_save_connection_input,
+        ConnectFormData, build_connect_input, build_connect_secrets_override,
+        build_save_connection_input,
     };
     use dbgate_gpui::ui::pg_data_grid::{
         StagedInsertRow, build_effective_updates, build_pg_table_changes_input,
-        compute_dirty_change_count, next_staged_insert_id,
+        compute_dirty_change_count, next_staged_insert_id, resolve_inline_text_commit,
     };
     use dbgate_gpui::ui::sidebar::partition_profiles_by_folder;
     use dbgate_gpui::ui::workbench::{
@@ -636,6 +637,23 @@ mod tests {
         assert_eq!(save_in.folder_id.as_deref(), Some("f1"));
         assert!(matches!(save_in.connect_input, ConnectInput::Postgres(_)));
 
+        // Secrets override carries typed secrets even when `save_secrets == false`
+        pg_form.save_secrets = false;
+        pg_form.ssh_passphrase = "ssh-pass".into();
+        pg_form.client_key_password = "mtls-key-pass".into();
+        let secrets = build_connect_secrets_override(&pg_form).expect("secrets override present");
+        assert_eq!(secrets.password.as_deref(), Some("secret"));
+        assert_eq!(secrets.ssh_passphrase.as_deref(), Some("ssh-pass"));
+        assert_eq!(secrets.client_key_password.as_deref(), Some("mtls-key-pass"));
+        assert_eq!(secrets.ssh_password, None);
+
+        // Empty secrets yield None
+        let mut empty_secrets_form = pg_form.clone();
+        empty_secrets_form.password.clear();
+        empty_secrets_form.ssh_passphrase.clear();
+        empty_secrets_form.client_key_password.clear();
+        assert!(build_connect_secrets_override(&empty_secrets_form).is_none());
+
         // Missing host fails validation
         pg_form.host = "   ".into();
         assert!(build_connect_input(&pg_form).is_err());
@@ -653,6 +671,56 @@ mod tests {
             build_connect_input(&rd_form).unwrap(),
             ConnectInput::Redis(_)
         ));
+    }
+
+    #[test]
+    fn inline_edit_preserves_untouched_null_and_default_cells() {
+        // Untouched NULL stays Null (never coerced to "" on Blur/Enter)
+        assert_eq!(
+            resolve_inline_text_commit(&PgCellValue::Null, "", ""),
+            PgCellValue::Null
+        );
+        // Untouched DEFAULT stays Default
+        assert_eq!(
+            resolve_inline_text_commit(&PgCellValue::Default, "", ""),
+            PgCellValue::Default
+        );
+        // Typing into a NULL cell produces a Value
+        assert_eq!(
+            resolve_inline_text_commit(&PgCellValue::Null, "", "42"),
+            PgCellValue::Value { value: "42".into() }
+        );
+        // Clearing an existing Value cell produces empty string Value
+        assert_eq!(
+            resolve_inline_text_commit(&PgCellValue::Value { value: "abc".into() }, "abc", ""),
+            PgCellValue::Value {
+                value: String::new()
+            }
+        );
+
+        // Untouched NULL on a nullable integer column validates cleanly without trapping editor
+        let nullable_int = PgColumnMeta {
+            name: "age".into(),
+            type_name: "integer".into(),
+            type_oid: 23,
+            nullable: true,
+            has_default: true,
+            is_primary_key: false,
+            is_foreign_key: false,
+            is_generated: false,
+            is_identity: false,
+            editable: true,
+        };
+        let resolved_null = resolve_inline_text_commit(&PgCellValue::Null, "", "");
+        assert_eq!(
+            dbgate_core::validate_and_normalize_pg_cell(&nullable_int, &resolved_null).unwrap(),
+            PgCellValue::Null
+        );
+        let resolved_def = resolve_inline_text_commit(&PgCellValue::Default, "", "");
+        assert_eq!(
+            dbgate_core::validate_and_normalize_pg_cell(&nullable_int, &resolved_def).unwrap(),
+            PgCellValue::Default
+        );
     }
 
     #[test]

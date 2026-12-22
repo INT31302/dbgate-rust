@@ -171,8 +171,9 @@ pub(crate) fn convert_pg_table_data(
         .collect();
 
     let hit_core_cap = offset.saturating_add(requested_page_size) >= MAX_CORE_TABLE_LIMIT;
-    let has_more =
-        fetched_len > offset.saturating_add(requested_page_size) || (resp.truncated && !hit_core_cap);
+    let byte_capped = resp.truncation_reason == Some(TruncationReason::Bytes);
+    let has_more = fetched_len > offset.saturating_add(requested_page_size)
+        || (resp.truncated && !byte_capped && !hit_core_cap);
 
     PgTableData {
         schema: resp.schema,
@@ -400,15 +401,22 @@ impl DbGateBackend for CoreBackend {
         profile_id: &str,
         appearance: ProfileAppearance,
     ) -> BackendResult<()> {
+        let trimmed = profile_id.trim();
+        if trimmed.is_empty() {
+            return Err(CommandError::validation(
+                "프로필 ID가 비어 있어 표시 설정을 저장할 수 없습니다.",
+                false,
+            ));
+        }
         self.appearances
             .write()
             .await
-            .insert(profile_id.to_owned(), appearance);
+            .insert(trimmed.to_owned(), appearance);
         // Also update any live session bound to this profile.
         {
             let mut metas = self.session_meta.write().await;
             for meta in metas.values_mut() {
-                if meta.profile_id.as_deref() == Some(profile_id) {
+                if meta.profile_id.as_deref() == Some(trimmed) {
                     meta.is_production = appearance.is_production;
                     meta.accent_hex = appearance.accent_hex;
                 }
@@ -736,6 +744,49 @@ mod tests {
         assert_eq!(page2.rows[1].row_id, "4");
         assert!(page2.has_more);
         assert_eq!(page2.elapsed_ms, 7);
+
+        // Byte-capped truncation must NOT advertise `has_more = true` past fetched rows
+        let byte_capped_resp = PgTableDataResponse {
+            schema: "public".into(),
+            name: "blobs".into(),
+            kind: "table".into(),
+            editable: true,
+            identity_mode: PgIdentityMode::PrimaryKey,
+            primary_key_columns: vec!["id".into()],
+            read_only_reason: None,
+            columns: vec![],
+            foreign_keys: vec![],
+            limit: 100,
+            rows: vec![PgDataRow {
+                row_id: "1".into(),
+                identity: PgRowIdentity::PrimaryKey {
+                    values: vec!["1".into()],
+                },
+                cells: vec![Some("1".into())],
+            }],
+            truncated: true,
+            truncation_reason: Some(TruncationReason::Bytes),
+        };
+        let byte_page = convert_pg_table_data(byte_capped_resp, 0, 100, 3);
+        assert!(byte_page.truncated);
+        assert!(!byte_page.has_more);
+    }
+
+    #[tokio::test]
+    async fn set_profile_appearance_rejects_empty_profile_id() {
+        let backend = CoreBackend::from_service(DbGateService::new(None));
+        let err = backend
+            .set_profile_appearance(
+                "   ",
+                ProfileAppearance {
+                    is_production: true,
+                    accent_hex: 0xff8585,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert!(!err.disconnected);
     }
 
     #[test]

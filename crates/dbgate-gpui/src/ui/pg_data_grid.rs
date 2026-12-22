@@ -114,6 +114,26 @@ struct ActiveEditCell {
     col_name: String,
     nullable: bool,
     can_default: bool,
+    initial_cell_value: PgCellValue,
+    initial_text: String,
+}
+
+/// Resolves an inline text submission against the cell's initial value so leaving an
+/// unmodified `NULL` or `DEFAULT` cell on Blur/Enter preserves `NULL`/`DEFAULT` instead of
+/// coercing it into `""` (which would fail non-text validation or dirty a text column).
+pub fn resolve_inline_text_commit(
+    initial_cell: &PgCellValue,
+    initial_text: &str,
+    submitted_text: &str,
+) -> PgCellValue {
+    if submitted_text == initial_text
+        && matches!(initial_cell, PgCellValue::Null | PgCellValue::Default)
+    {
+        return initial_cell.clone();
+    }
+    PgCellValue::Value {
+        value: submitted_text.to_owned(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -614,8 +634,9 @@ impl TableDelegate for PgGridDelegate {
             let owner_def = self.owner.clone();
             let nullable = meta.nullable;
             let can_default = meta.has_default || meta.is_identity;
+            let cell_elem_id = row_ix * 2048 + data_col_ix;
             return h_flex()
-                .id(("cell-edit", row_ix * 64 + data_col_ix))
+                .id(("cell-edit", cell_elem_id))
                 .size_full()
                 .px_1()
                 .gap_1()
@@ -639,7 +660,7 @@ impl TableDelegate for PgGridDelegate {
                 .when(nullable, |this| {
                     this.child(
                         div()
-                            .id(("set-null", row_ix * 32 + data_col_ix))
+                            .id(("set-null", cell_elem_id))
                             .px(px(4.))
                             .py(px(1.))
                             .rounded(px(3.))
@@ -666,7 +687,7 @@ impl TableDelegate for PgGridDelegate {
                 .when(can_default, |this| {
                     this.child(
                         div()
-                            .id(("set-def", row_ix * 32 + data_col_ix))
+                            .id(("set-def", cell_elem_id))
                             .px(px(4.))
                             .py(px(1.))
                             .rounded(px(3.))
@@ -785,7 +806,7 @@ impl TableDelegate for PgGridDelegate {
         };
 
         h_flex()
-            .id(("cell", row_ix * 64 + data_col_ix))
+            .id(("cell", row_ix * 2048 + data_col_ix))
             .size_full()
             .px_2()
             .items_center()
@@ -1370,9 +1391,10 @@ impl PgDataGridView {
                 return;
             }
             let (current_val, _) = delegate.effective_cell_value(row_ix, data_col_ix);
-            let initial_text = match current_val {
-                Some(PgCellValue::Value { value }) => value,
-                _ => String::new(),
+            let initial_cell_value = current_val.unwrap_or(PgCellValue::Null);
+            let initial_text = match &initial_cell_value {
+                PgCellValue::Value { value } => value.clone(),
+                PgCellValue::Null | PgCellValue::Default => String::new(),
             };
             (
                 ActiveEditCell {
@@ -1382,6 +1404,8 @@ impl PgDataGridView {
                     col_name: meta.name.clone(),
                     nullable: meta.nullable,
                     can_default: meta.has_default || meta.is_identity,
+                    initial_cell_value,
+                    initial_text: initial_text.clone(),
                 },
                 initial_text,
             )
@@ -1402,7 +1426,14 @@ impl PgDataGridView {
 
     fn commit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new_val = self.inline_input.read(cx).value().to_string();
-        self.commit_inline_edit_value(PgCellValue::Value { value: new_val }, window, cx);
+        let candidate = {
+            let table = self.table_state.read(cx);
+            let Some(active) = table.delegate().editing_cell.as_ref() else {
+                return;
+            };
+            resolve_inline_text_commit(&active.initial_cell_value, &active.initial_text, &new_val)
+        };
+        self.commit_inline_edit_value(candidate, window, cx);
     }
 
     fn commit_inline_edit_special(
@@ -1735,9 +1766,16 @@ impl Render for PgDataGridView {
             .bg(palette.canvas)
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && is_editing {
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    this.cancel_inline_edit(cx);
+                    // Pre-GPUI F-02 guard: let Escape cancel active Korean IME preedit
+                    // composition instead of discarding the inline cell editor.
+                    let ime_composing = this
+                        .inline_input
+                        .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
+                    if !ime_composing {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.cancel_inline_edit(cx);
+                    }
                 } else if event.keystroke.key == "enter"
                     && !event.keystroke.modifiers.modified()
                     && !is_editing
