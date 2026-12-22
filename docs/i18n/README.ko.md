@@ -150,7 +150,7 @@ TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --note
 
 ### GitHub Actions
 
-`main`을 대상으로 PR을 열거나 해당 PR에 커밋을 추가하면 macOS에서 웹 빌드와 Rust 테스트를 실행합니다. Apple Silicon용 릴리스를 준비하려면 기존 업데이트 서명 키 파일의 내용을 Actions 시크릿 `TAURI_SIGNING_PRIVATE_KEY`에 등록합니다. 키가 암호화되어 있으면 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`도 등록합니다.
+`main`을 대상으로 PR을 열거나 커밋을 추가하면 Linux(`ubuntu-latest`)에서 버전 검사, 웹 빌드, 핵심 Rust 테스트를 빠르게 실행합니다. 버전 태그(`v*.*.*`) 푸시나 수동 실행(`workflow_dispatch`) 시에는 `macos-15`에서 전체 macOS 테스트까지 함께 검증합니다. Apple Silicon용 릴리스를 준비하려면 기존 업데이트 서명 키 파일의 내용을 Actions 시크릿 `TAURI_SIGNING_PRIVATE_KEY`에 등록합니다. 키가 암호화되어 있으면 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`도 등록합니다.
 
 두 패키지의 버전과 일치하는 태그(예: `v0.1.1`)를 푸시하면 테스트를 통과한 뒤 GitHub Release 초안에 DMG, 업데이트 압축 파일, 서명, `latest.json`을 첨부합니다. 파일을 확인하고 초안을 공개하면 기존 사용자가 업데이트를 받을 수 있습니다.
 

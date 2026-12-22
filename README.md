@@ -153,7 +153,7 @@ Upload the files from `src-tauri/target/release/bundle/release-assets/` to a Git
 
 ### GitHub Actions
 
-Pull requests to `main` run the web build and Rust tests on macOS. To prepare an Apple Silicon release, store the contents of the existing updater key in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. For an encrypted key, also set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+Pull requests to `main` run fast version checks, web builds, and core Rust tests on Linux (`ubuntu-latest`), while version tags (`v*.*.*`) and manual workflow runs (`workflow_dispatch`) also run the full macOS test suite on `macos-15`. To prepare an Apple Silicon release, store the contents of the existing updater key in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. For an encrypted key, also set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
 Push a tag matching both package versions (for example, `v0.1.1`). After tests pass, the workflow attaches the DMG, updater archive, signature and `latest.json` to a draft GitHub Release. Review the assets and publish the draft to make the update available.
 
