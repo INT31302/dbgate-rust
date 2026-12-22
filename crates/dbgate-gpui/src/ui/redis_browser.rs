@@ -119,10 +119,9 @@ impl RedisBrowserView {
         };
 
         view.scan_keys(window, cx);
-        if let Some(key) = initial_key {
+        if initial_mode == RedisViewMode::KeyBrowser {
+            let key = initial_key.unwrap_or_else(|| "session:user:1042".into());
             view.select_key(key, window, cx);
-        } else {
-            view.select_key("session:user:1042".into(), window, cx);
         }
         view
     }

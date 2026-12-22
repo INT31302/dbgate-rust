@@ -5,7 +5,7 @@ use crate::theme::DbGatePalette;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 use std::collections::{BTreeMap, HashSet};
 
@@ -44,6 +44,7 @@ pub struct ConnectionSidebar {
     pg_kind_filter: &'static str,
     search_input: Entity<InputState>,
     active_target: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<SidebarEvent> for ConnectionSidebar {}
@@ -53,6 +54,15 @@ impl ConnectionSidebar {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("테이블, 뷰, 키 검색...")
         });
+        let sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         Self {
             folders: Vec::new(),
             profiles: Vec::new(),
@@ -62,6 +72,7 @@ impl ConnectionSidebar {
             pg_kind_filter: "all",
             search_input,
             active_target: None,
+            _subscriptions: vec![sub],
         }
     }
 
@@ -534,10 +545,12 @@ impl Render for ConnectionSidebar {
                     .border_b_1()
                     .border_color(palette.line)
                     .child(
-                        Input::new(&self.search_input)
-                            .w_full()
-                            .small()
-                            .cleanable(true),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.search_input)
+                                .w_full()
+                                .small()
+                                .cleanable(true),
+                        ),
                     ),
             )
             // Scrollable folders + connections tree

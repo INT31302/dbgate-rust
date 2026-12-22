@@ -49,10 +49,14 @@ fn main() {
 mod tests {
     use super::backend::mock::{MockBackend, ORDERS_ROW_COUNT, REDIS_GENERATED_KEY_COUNT};
     use super::backend::{
-        DbGateBackend, PgCellEditValue, PgSortDirection, PgTableChanges, PgTableQueryOptions,
-        RedisKeyType, RedisMutation, RedisValuePayload,
+        DbGateBackend, EngineKind, PgCellEditValue, PgSortDirection, PgTableChanges,
+        PgTableQueryOptions, RedisKeyType, RedisMutation, RedisValuePayload,
     };
-    use std::collections::BTreeMap;
+    use super::ui::pg_data_grid::{
+        build_effective_updates, compute_dirty_change_count, next_staged_insert_id,
+    };
+    use super::ui::workbench::pick_connection_for_engine;
+    use std::collections::{BTreeMap, HashSet};
 
     #[tokio::test]
     async fn mock_backend_serves_50k_rows_filter_sort_and_apply_changes() {
@@ -165,5 +169,81 @@ mod tests {
             }
             _ => panic!("expected Hash payload"),
         }
+    }
+
+    #[test]
+    fn dirty_changes_exclude_deleted_rows_and_insert_ids_are_monotonic() {
+        let mut updates: BTreeMap<String, BTreeMap<usize, PgCellEditValue>> = BTreeMap::new();
+        updates
+            .entry("90421".into())
+            .or_default()
+            .insert(3, PgCellEditValue::Value("delivered".into()));
+        updates
+            .entry("90421".into())
+            .or_default()
+            .insert(7, PgCellEditValue::Null);
+        updates
+            .entry("90420".into())
+            .or_default()
+            .insert(4, PgCellEditValue::Value("77000".into()));
+
+        let mut deletes = HashSet::new();
+        assert_eq!(compute_dirty_change_count(&updates, &deletes, 1), 4);
+
+        // Staging row 90421 for deletion excludes its 2 cell edits from both count and payload.
+        deletes.insert("90421".to_string());
+        assert_eq!(compute_dirty_change_count(&updates, &deletes, 1), 3);
+        let effective = build_effective_updates(&updates, &deletes);
+        assert!(!effective.contains_key("90421"));
+        assert_eq!(effective.len(), 1);
+        assert!(effective.contains_key("90420"));
+
+        // Un-deleting row 90421 restores its 2 staged cell edits.
+        deletes.remove("90421");
+        assert_eq!(compute_dirty_change_count(&updates, &deletes, 1), 4);
+
+        // Monotonic temp IDs never collide even after removing earlier staged inserts.
+        let mut seq = 1usize;
+        let id1 = next_staged_insert_id(&mut seq);
+        let id2 = next_staged_insert_id(&mut seq);
+        let id3 = next_staged_insert_id(&mut seq);
+        assert_eq!(id1, "new-1");
+        assert_eq!(id2, "new-2");
+        assert_eq!(id3, "new-3");
+    }
+
+    #[tokio::test]
+    async fn pick_connection_prefers_active_then_falls_back_by_engine() {
+        let backend = MockBackend::new();
+        let pg_prod = backend.connect_profile("prof-shop-pg").await.unwrap();
+        let pg_dev = backend.connect_profile("prof-dev-pg").await.unwrap();
+        let redis_prod = backend.connect_profile("prof-cache-redis").await.unwrap();
+        let sessions = vec![pg_prod, pg_dev, redis_prod];
+
+        // Active Postgres connection wins when requesting Postgres.
+        assert_eq!(
+            pick_connection_for_engine(&sessions, Some("conn-prof-dev-pg"), EngineKind::Postgres)
+                .as_deref(),
+            Some("conn-prof-dev-pg")
+        );
+        // Active Redis connection falls back to first Postgres session when requesting Postgres.
+        assert_eq!(
+            pick_connection_for_engine(
+                &sessions,
+                Some("conn-prof-cache-redis"),
+                EngineKind::Postgres
+            )
+            .as_deref(),
+            Some("conn-prof-shop-pg")
+        );
+        // Requesting Redis when active is Postgres falls back to first Redis session.
+        assert_eq!(
+            pick_connection_for_engine(&sessions, Some("conn-prof-shop-pg"), EngineKind::Redis)
+                .as_deref(),
+            Some("conn-prof-cache-redis")
+        );
+        // Empty session list returns None rather than a hardcoded dead ID.
+        assert_eq!(pick_connection_for_engine(&[], None, EngineKind::Postgres), None);
+        assert_eq!(pick_connection_for_engine(&[], None, EngineKind::Redis), None);
     }
 }

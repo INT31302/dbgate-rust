@@ -67,7 +67,7 @@ impl QueryResultDelegate {
                 Column::new(name.clone(), name.clone())
                     .width(width)
                     .resizable(true)
-                    .movable(true)
+                    .movable(false)
                     .p_0()
             })
             .collect();
@@ -163,6 +163,7 @@ pub struct PgSqlEditorView {
     running: bool,
     error_message: Option<String>,
     ime_probe_note: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl PgSqlEditorView {
@@ -185,9 +186,12 @@ impl PgSqlEditorView {
         let result_table = cx.new(|cx| {
             TableState::new(QueryResultDelegate::empty(), window, cx)
                 .col_resizable(true)
-                .col_movable(true)
+                .col_movable(false)
                 .row_selectable(true)
         });
+        // Observe InputState so Ln/Col, UTF-8 byte count, and live IME composition status
+        // refresh immediately on every keystroke, cursor move, and NSTextInputClient preedit.
+        let observe_sql = cx.observe(&sql_input, |_, _, cx| cx.notify());
 
         let mut view = Self {
             backend,
@@ -202,6 +206,7 @@ impl PgSqlEditorView {
             running: false,
             error_message: None,
             ime_probe_note: None,
+            _subscriptions: vec![observe_sql],
         };
         // Execute the default query once so the initial SQL view immediately demonstrates results.
         view.execute_sql(window, cx);

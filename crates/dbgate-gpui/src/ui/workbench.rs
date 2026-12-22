@@ -10,7 +10,7 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{ActiveTheme, IconName, Sizable, ThemeMode, TitleBar, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, ThemeMode, TitleBar, h_flex, v_flex};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,6 +80,24 @@ pub struct WorkbenchApp {
     _subscriptions: Vec<Subscription>,
 }
 
+pub(crate) fn pick_connection_for_engine(
+    sessions: &[ConnectSession],
+    active_connection_id: Option<&str>,
+    engine: EngineKind,
+) -> Option<String> {
+    if let Some(active_id) = active_connection_id
+        && sessions
+            .iter()
+            .any(|s| s.connection_id() == active_id && s.engine() == engine)
+    {
+        return Some(active_id.to_string());
+    }
+    sessions
+        .iter()
+        .find(|s| s.engine() == engine)
+        .map(|s| s.connection_id().to_string())
+}
+
 impl WorkbenchApp {
     pub fn new(
         backend: Arc<dyn DbGateBackend>,
@@ -110,10 +128,14 @@ impl WorkbenchApp {
         subscriptions.push(cx.subscribe_in(
             &finder_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     this.open_first_finder_match(window, cx);
                 }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         ));
 
@@ -443,10 +465,16 @@ impl WorkbenchApp {
                 return existing.id.clone();
             }
 
+        let console_num = self
+            .tabs
+            .iter()
+            .filter(|t| t.badge == "CLI")
+            .count()
+            + 1;
         let id = self.next_id("redis");
         let backend = self.backend.clone();
         let title = match (&mode, &key) {
-            (RedisViewMode::Console, _) => "콘솔 1".to_string(),
+            (RedisViewMode::Console, _) => format!("콘솔 {console_num}"),
             (RedisViewMode::KeyBrowser, Some(k)) => format!("키 {k}"),
             (RedisViewMode::KeyBrowser, None) => "Redis 키 브라우저".to_string(),
         };
@@ -991,7 +1019,17 @@ impl WorkbenchApp {
                                     )
                             })),
                     )
-                    .child(
+                    .child({
+                        let target_pg = pick_connection_for_engine(
+                            &self.sessions,
+                            active_conn_id.as_deref(),
+                            EngineKind::Postgres,
+                        );
+                        let target_redis = pick_connection_for_engine(
+                            &self.sessions,
+                            active_conn_id.as_deref(),
+                            EngineKind::Redis,
+                        );
                         h_flex()
                             .items_center()
                             .gap_1()
@@ -1000,10 +1038,12 @@ impl WorkbenchApp {
                                     .label("+ SQL")
                                     .xsmall()
                                     .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let id =
-                                            this.open_pg_sql_tab("conn-prof-shop-pg", window, cx);
-                                        this.select_tab(&id, cx);
+                                    .disabled(target_pg.is_none())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(cid) = target_pg.clone() {
+                                            let id = this.open_pg_sql_tab(&cid, window, cx);
+                                            this.select_tab(&id, cx);
+                                        }
                                     })),
                             )
                             .child(
@@ -1011,18 +1051,21 @@ impl WorkbenchApp {
                                     .label("+ Redis")
                                     .xsmall()
                                     .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let id = this.open_redis_browser_tab(
-                                            "conn-prof-cache-redis",
-                                            None,
-                                            RedisViewMode::KeyBrowser,
-                                            window,
-                                            cx,
-                                        );
-                                        this.select_tab(&id, cx);
+                                    .disabled(target_redis.is_none())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(cid) = target_redis.clone() {
+                                            let id = this.open_redis_browser_tab(
+                                                &cid,
+                                                None,
+                                                RedisViewMode::KeyBrowser,
+                                                window,
+                                                cx,
+                                            );
+                                            this.select_tab(&id, cx);
+                                        }
                                     })),
-                            ),
-                    ),
+                            )
+                    }),
             )
     }
 
@@ -1060,11 +1103,19 @@ impl WorkbenchApp {
                         cx.stop_propagation();
                     })
                     .child(
-                        div()
+                        h_flex()
+                            .w_full()
                             .p_2()
                             .border_b_1()
                             .border_color(palette.line)
-                            .child(Input::new(&self.finder_input).small().cleanable(true)),
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.finder_input)
+                                        .w_full()
+                                        .small()
+                                        .cleanable(true),
+                                ),
+                            ),
                     )
                     .child(
                         div()

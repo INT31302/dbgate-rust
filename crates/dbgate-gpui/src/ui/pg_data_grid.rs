@@ -64,6 +64,37 @@ pub struct PgGridDelegate {
     staged_updates: BTreeMap<String, BTreeMap<usize, PgCellEditValue>>,
     staged_deletes: HashSet<String>,
     staged_inserts: Vec<PgDataRow>,
+    next_insert_seq: usize,
+}
+
+pub(crate) fn compute_dirty_change_count(
+    staged_updates: &BTreeMap<String, BTreeMap<usize, PgCellEditValue>>,
+    staged_deletes: &HashSet<String>,
+    staged_inserts_len: usize,
+) -> usize {
+    let cell_updates: usize = staged_updates
+        .iter()
+        .filter(|(row_id, _)| !staged_deletes.contains(row_id.as_str()))
+        .map(|(_, cols)| cols.len())
+        .sum();
+    cell_updates + staged_deletes.len() + staged_inserts_len
+}
+
+pub(crate) fn build_effective_updates(
+    staged_updates: &BTreeMap<String, BTreeMap<usize, PgCellEditValue>>,
+    staged_deletes: &HashSet<String>,
+) -> BTreeMap<String, BTreeMap<usize, PgCellEditValue>> {
+    staged_updates
+        .iter()
+        .filter(|(row_id, cols)| !staged_deletes.contains(row_id.as_str()) && !cols.is_empty())
+        .map(|(row_id, cols)| (row_id.clone(), cols.clone()))
+        .collect()
+}
+
+pub(crate) fn next_staged_insert_id(next_seq: &mut usize) -> String {
+    let seq = *next_seq;
+    *next_seq += 1;
+    format!("new-{seq}")
 }
 
 impl PgGridDelegate {
@@ -83,6 +114,7 @@ impl PgGridDelegate {
             staged_updates: BTreeMap::new(),
             staged_deletes: HashSet::new(),
             staged_inserts: Vec::new(),
+            next_insert_seq: 1,
         }
     }
 
@@ -138,8 +170,11 @@ impl PgGridDelegate {
     }
 
     fn dirty_change_count(&self) -> usize {
-        let cell_updates: usize = self.staged_updates.values().map(|m| m.len()).sum();
-        cell_updates + self.staged_deletes.len() + self.staged_inserts.len()
+        compute_dirty_change_count(
+            &self.staged_updates,
+            &self.staged_deletes,
+            self.staged_inserts.len(),
+        )
     }
 }
 
@@ -188,7 +223,7 @@ fn build_table_columns(
             .width(default_col_width(meta))
             .sort(sort_state)
             .resizable(true)
-            .movable(true)
+            .movable(false)
             .p_0();
         if matches!(
             meta.type_name.as_str(),
@@ -612,7 +647,7 @@ impl PgDataGridView {
         let table_state = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .col_resizable(true)
-                .col_movable(true)
+                .col_movable(false)
                 .sortable(true)
                 .row_selectable(true)
         });
@@ -622,10 +657,9 @@ impl PgDataGridView {
             &filter_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Change)
-                    && matches!(event, InputEvent::PressEnter { .. }) {
-                        this.reload_data(window, cx);
-                    }
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.reload_data(window, cx);
+                }
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -981,7 +1015,7 @@ impl PgDataGridView {
             if !delegate.editable {
                 return;
             }
-            let temp_id = format!("new-{}", delegate.staged_inserts.len() + 1);
+            let temp_id = next_staged_insert_id(&mut delegate.next_insert_seq);
             let mut cells = Vec::with_capacity(delegate.col_meta.len());
             for (ix, col) in delegate.col_meta.iter().enumerate() {
                 if col.editable && first_editable_col == 1 && ix > 0 {
@@ -1059,7 +1093,10 @@ impl PgDataGridView {
             PgTableChanges {
                 schema: self.schema.clone(),
                 name: self.table_name.clone(),
-                updates: delegate.staged_updates.clone(),
+                updates: build_effective_updates(
+                    &delegate.staged_updates,
+                    &delegate.staged_deletes,
+                ),
                 inserts: delegate
                     .staged_inserts
                     .iter()
