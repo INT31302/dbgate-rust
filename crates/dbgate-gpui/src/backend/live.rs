@@ -20,6 +20,16 @@ pub(crate) struct SessionMeta {
     pub profile_name: String,
     pub is_production: bool,
     pub accent_hex: u32,
+    pub endpoint: ConnectionEndpoint,
+    pub reconnect_required: bool,
+}
+
+/// Swap boundary matching `dbgate_core::RedisMutationOutcome` so wiring to
+/// `DbGateService::redis_mutate_key_outcome_in_db` during integration is a drop-in swap.
+#[derive(Debug, Clone)]
+struct CoreRedisMutationOutcome {
+    preview: Option<RedisKeyPreview>,
+    reload_error: Option<CommandError>,
 }
 
 /// Production live backend wrapping [`dbgate_core::DbGateService`].
@@ -225,6 +235,22 @@ impl CoreBackend {
             .await
     }
 
+    async fn redis_mutate_key_outcome_in_service(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        mutation: RedisKeyMutationInput,
+    ) -> BackendResult<CoreRedisMutationOutcome> {
+        let preview = self
+            .service
+            .redis_mutate_key_in_db(connection_id, expected_db, mutation)
+            .await?;
+        Ok(CoreRedisMutationOutcome {
+            preview: Some(preview),
+            reload_error: None,
+        })
+    }
+
     async fn redis_execute_in_service(
         &self,
         connection_id: &str,
@@ -307,6 +333,13 @@ pub(crate) fn derive_connect_label(resp: &ConnectResponse, override_label: Optio
     }
 }
 
+pub(crate) fn endpoint_from_connect_response(resp: &ConnectResponse) -> ConnectionEndpoint {
+    match resp {
+        ConnectResponse::Postgres { info, .. } => ConnectionEndpoint::from_pg_info(info),
+        ConnectResponse::Redis { info, .. } => ConnectionEndpoint::from_redis_info(info),
+    }
+}
+
 pub(crate) fn convert_connect_response(
     resp: ConnectResponse,
     meta: &SessionMeta,
@@ -323,6 +356,8 @@ pub(crate) fn convert_connect_response(
             profile_name: meta.profile_name.clone(),
             is_production: meta.is_production,
             accent_hex: meta.accent_hex,
+            endpoint: meta.endpoint.clone(),
+            reconnect_required: meta.reconnect_required,
             info,
             relations: relations.into_iter().map(PgRelation::from).collect(),
             databases,
@@ -340,6 +375,9 @@ pub(crate) fn convert_connect_response(
             profile_name: meta.profile_name.clone(),
             is_production: meta.is_production,
             accent_hex: meta.accent_hex,
+            endpoint: meta.endpoint.clone(),
+            reconnect_required: meta.reconnect_required,
+            keys_stale: false,
             info,
             keys: keys
                 .into_iter()
@@ -550,11 +588,21 @@ impl DbGateBackend for CoreBackend {
     async fn save_connection(&self, input: SaveConnectionInput) -> BackendResult<SavedProfile> {
         let saved = self.service.save_connection(input).await?;
         let app = self.appearances.read().await.get(&saved.id).copied();
+        let saved_endpoint = ConnectionEndpoint::from_saved_profile(&saved);
         {
             let mut metas = self.session_meta.write().await;
             for meta in metas.values_mut() {
                 if meta.profile_id.as_deref() == Some(saved.id.as_str()) {
-                    meta.profile_name = saved.name.clone();
+                    if meta.endpoint == saved_endpoint {
+                        meta.profile_name = saved.name.clone();
+                        meta.reconnect_required = false;
+                        if let Some(appearance) = app {
+                            meta.is_production = appearance.is_production;
+                            meta.accent_hex = appearance.accent_hex;
+                        }
+                    } else {
+                        meta.reconnect_required = true;
+                    }
                 }
             }
         }
@@ -659,11 +707,12 @@ impl DbGateBackend for CoreBackend {
         };
         self.persist_appearances_snapshot(&next_snapshot).await?;
         *self.appearances.write().await = next_snapshot;
-        // Also update any live session bound to this profile.
+        // Only propagate appearance to live sessions whose connected endpoint still matches
+        // the saved profile; never strip PROD warnings from a session still pointing at the old host.
         {
             let mut metas = self.session_meta.write().await;
             for meta in metas.values_mut() {
-                if meta.profile_id.as_deref() == Some(trimmed) {
+                if meta.profile_id.as_deref() == Some(trimmed) && !meta.reconnect_required {
                     meta.is_production = appearance.is_production;
                     meta.accent_hex = appearance.accent_hex;
                 }
@@ -689,6 +738,8 @@ impl DbGateBackend for CoreBackend {
             profile_name: derive_connect_label(&resp, label.as_deref()),
             is_production: app.is_production,
             accent_hex: app.accent_hex,
+            endpoint: endpoint_from_connect_response(&resp),
+            reconnect_required: false,
         };
         let session = convert_connect_response(resp, &meta);
         self.session_meta
@@ -741,6 +792,8 @@ impl DbGateBackend for CoreBackend {
             profile_name,
             is_production: app.is_production,
             accent_hex: app.accent_hex,
+            endpoint: endpoint_from_connect_response(&resp),
+            reconnect_required: false,
         };
         let session = convert_connect_response(resp, &meta);
         self.session_meta
@@ -792,6 +845,8 @@ impl DbGateBackend for CoreBackend {
                     profile_name: derive_connect_label(&resp, None),
                     is_production: app.is_production,
                     accent_hex: app.accent_hex,
+                    endpoint: endpoint_from_connect_response(&resp),
+                    reconnect_required: false,
                 }
             });
         Ok(convert_connect_response(resp, &meta))
@@ -1016,6 +1071,34 @@ impl DbGateBackend for CoreBackend {
             preview,
             started.elapsed().as_millis() as u64,
         ))
+    }
+
+    async fn redis_mutate_key_outcome_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        mutation: RedisKeyMutationInput,
+    ) -> BackendResult<RedisMutationResult> {
+        let started = Instant::now();
+        let res = self
+            .redis_mutate_key_outcome_in_service(connection_id, expected_db, mutation)
+            .await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let outcome = res?;
+        if outcome
+            .reload_error
+            .as_ref()
+            .is_some_and(|err| err.disconnected)
+        {
+            self.session_meta.write().await.remove(connection_id);
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(RedisMutationResult {
+            preview: outcome
+                .preview
+                .map(|p| convert_redis_preview(p, elapsed_ms)),
+            reload_error: outcome.reload_error,
+        })
     }
 
     async fn redis_execute(
@@ -1493,6 +1576,172 @@ mod tests {
             layout_after.profiles.is_empty(),
             "saved profile must already be deleted from connections.json"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn live_backend_preserves_session_prod_metadata_when_saved_endpoint_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dbgate_gpui_endpoint_guard_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        #[derive(Default)]
+        struct NoopSecrets;
+        impl dbgate_core::SecretStore for NoopSecrets {
+            fn get(&self, _: &str) -> Result<Option<dbgate_core::SecretBundle>, CommandError> {
+                Ok(None)
+            }
+            fn set(&self, _: &str, _: &dbgate_core::SecretBundle) -> Result<(), CommandError> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> Result<(), CommandError> {
+                Ok(())
+            }
+        }
+
+        let store = dbgate_core::ProfileStore::with_secret_store(std::sync::Arc::new(NoopSecrets));
+        let service = DbGateService::with_profile_store(Some(tmp_dir.clone()), store);
+        let backend = CoreBackend::from_service(service);
+
+        let saved = backend
+            .save_connection(SaveConnectionInput {
+                id: None,
+                name: Some("Prod Orders".into()),
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "prod-db.internal".into(),
+                    port: Some(5432),
+                    database: Some("commerce".into()),
+                    user: "admin".into(),
+                    password: None,
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                folder_id: None,
+                save_secrets: false,
+                keep_existing_secrets: false,
+            })
+            .await
+            .unwrap();
+        backend
+            .set_profile_appearance(
+                saved.id(),
+                ProfileAppearance {
+                    is_production: true,
+                    accent_hex: 0xff8585,
+                },
+            )
+            .await
+            .unwrap();
+
+        let prod_endpoint = ConnectionEndpoint::from_saved_profile(&saved.profile);
+        backend.session_meta.write().await.insert(
+            "conn-live-prod".into(),
+            SessionMeta {
+                profile_id: Some(saved.id().to_owned()),
+                profile_name: "Prod Orders".into(),
+                is_production: true,
+                accent_hex: 0xff8585,
+                endpoint: prod_endpoint.clone(),
+                reconnect_required: false,
+            },
+        );
+
+        // Editing host from prod to dev + unchecking PROD must keep live SessionMeta locked to PROD.
+        backend
+            .save_connection(SaveConnectionInput {
+                id: Some(saved.id().to_owned()),
+                name: Some("Dev Orders".into()),
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "dev-db.local".into(),
+                    port: Some(5432),
+                    database: Some("commerce".into()),
+                    user: "admin".into(),
+                    password: None,
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                folder_id: None,
+                save_secrets: false,
+                keep_existing_secrets: true,
+            })
+            .await
+            .unwrap();
+        backend
+            .set_profile_appearance(
+                saved.id(),
+                ProfileAppearance {
+                    is_production: false,
+                    accent_hex: 0x60d6b0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let meta_after_drift = backend
+            .session_meta
+            .read()
+            .await
+            .get("conn-live-prod")
+            .cloned()
+            .unwrap();
+        assert_eq!(meta_after_drift.profile_name, "Prod Orders");
+        assert!(meta_after_drift.is_production);
+        assert_eq!(meta_after_drift.accent_hex, 0xff8585);
+        assert!(meta_after_drift.reconnect_required);
+        assert_eq!(meta_after_drift.endpoint, prod_endpoint);
+
+        // Reverting host back to prod clears reconnect_required and resumes metadata sync.
+        backend
+            .save_connection(SaveConnectionInput {
+                id: Some(saved.id().to_owned()),
+                name: Some("Prod Orders Primary".into()),
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "prod-db.internal".into(),
+                    port: Some(5432),
+                    database: Some("commerce".into()),
+                    user: "admin".into(),
+                    password: None,
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                folder_id: None,
+                save_secrets: false,
+                keep_existing_secrets: true,
+            })
+            .await
+            .unwrap();
+        backend
+            .set_profile_appearance(
+                saved.id(),
+                ProfileAppearance {
+                    is_production: true,
+                    accent_hex: 0xbf9cff,
+                },
+            )
+            .await
+            .unwrap();
+
+        let meta_after_revert = backend
+            .session_meta
+            .read()
+            .await
+            .get("conn-live-prod")
+            .cloned()
+            .unwrap();
+        assert_eq!(meta_after_revert.profile_name, "Prod Orders Primary");
+        assert!(meta_after_revert.is_production);
+        assert_eq!(meta_after_revert.accent_hex, 0xbf9cff);
+        assert!(!meta_after_revert.reconnect_required);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

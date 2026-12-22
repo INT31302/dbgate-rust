@@ -121,6 +121,10 @@ impl ConnectionSidebar {
         cx.notify();
     }
 
+    pub fn sessions(&self) -> &[ConnectSession] {
+        &self.sessions
+    }
+
     pub fn set_switching_connections(
         &mut self,
         switching: HashSet<String>,
@@ -340,6 +344,7 @@ impl ConnectionSidebar {
                     .into_any_element(),
                 ConnectSession::Redis {
                     connection_id,
+                    keys_stale,
                     info,
                     keys,
                     databases,
@@ -349,6 +354,7 @@ impl ConnectionSidebar {
                         connection_id,
                         info.db,
                         info.db_size,
+                        *keys_stale,
                         databases,
                         keys,
                         query,
@@ -385,6 +391,17 @@ impl ConnectionSidebar {
         let profile_delete = profile.clone();
         let profile_edit = profile.clone();
         let profile_edit_conn = profile.clone();
+        let display_name = session
+            .map(|s| s.profile_name())
+            .unwrap_or_else(|| profile.name())
+            .to_string();
+        let display_is_production = session
+            .map(|s| s.is_production())
+            .unwrap_or(profile.is_production);
+        let display_ssh_tunnel = session
+            .map(|s| s.ssh_tunnel())
+            .unwrap_or_else(|| profile.has_ssh_tunnel());
+        let reconnect_required = session.is_some_and(|s| s.reconnect_required());
 
         v_flex()
             .p_2()
@@ -392,7 +409,9 @@ impl ConnectionSidebar {
             .rounded(px(6.))
             .bg(palette.panel)
             .border_1()
-            .border_color(if session.is_some() {
+            .border_color(if reconnect_required {
+                palette.dirty_border
+            } else if session.is_some() {
                 palette.line
             } else {
                 palette.line_subtle
@@ -418,7 +437,7 @@ impl ConnectionSidebar {
                                     .font_weight(FontWeight::BOLD)
                                     .child(if is_pg { "PG" } else { "RD" }),
                             )
-                            .when(profile.has_ssh_tunnel(), |r| {
+                            .when(display_ssh_tunnel, |r| {
                                 r.child(
                                     div()
                                         .px(px(4.))
@@ -437,14 +456,27 @@ impl ConnectionSidebar {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(engine_color)
                                     .truncate()
-                                    .child(profile.name().to_string()),
+                                    .child(display_name),
                             )
-                            .when(profile.is_production, |r| {
+                            .when(display_is_production, |r| {
                                 r.child(
                                     div()
                                         .text_size(px(10.))
                                         .text_color(palette.prod_fg)
                                         .child("▲ 운영"),
+                                )
+                            })
+                            .when(reconnect_required, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(palette.dirty_bg)
+                                        .text_color(palette.dirty_fg)
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("재연결 필요"),
                                 )
                             }),
                     )
@@ -579,6 +611,20 @@ impl ConnectionSidebar {
                         .child(err),
                 )
             })
+            .when(reconnect_required, |card| {
+                card.child(
+                    div()
+                        .px_1p5()
+                        .py_1()
+                        .rounded(px(4.))
+                        .bg(palette.dirty_bg)
+                        .border_1()
+                        .border_color(palette.dirty_border)
+                        .text_color(palette.dirty_fg)
+                        .text_size(px(10.5))
+                        .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                )
+            })
             .when_some(session, |card, sess| match sess {
                 ConnectSession::Postgres {
                     connection_id,
@@ -597,6 +643,7 @@ impl ConnectionSidebar {
                 )),
                 ConnectSession::Redis {
                     connection_id,
+                    keys_stale,
                     info,
                     keys,
                     databases,
@@ -605,6 +652,7 @@ impl ConnectionSidebar {
                     connection_id,
                     info.db,
                     info.db_size,
+                    *keys_stale,
                     databases,
                     keys,
                     query,
@@ -890,6 +938,7 @@ impl ConnectionSidebar {
         connection_id: &str,
         db_idx: i64,
         db_size: u64,
+        keys_stale: bool,
         databases: &[i64],
         keys: &[crate::backend::RedisKeyEntry],
         query: &str,
@@ -974,8 +1023,16 @@ impl ConnectionSidebar {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(palette.text_muted)
-                            .child(format!("db{db_idx} · {db_size} keys")),
+                            .text_color(if keys_stale {
+                                palette.prod_fg
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(if keys_stale {
+                                format!("db{db_idx} · 조회 실패 (재시도)")
+                            } else {
+                                format!("db{db_idx} · {db_size} keys")
+                            }),
                     )
                     .child(
                         div()

@@ -18,6 +18,7 @@ pub struct PgRebindTarget {
     pub connection_id: String,
     pub label: String,
     pub is_production: bool,
+    pub reconnect_required: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +267,7 @@ pub struct PgSqlEditorView {
     expected_database: Option<String>,
     target_label: String,
     is_production: bool,
+    reconnect_required: bool,
     sql_input: Entity<EditorState>,
     result_table: Entity<TableState<QueryResultDelegate>>,
     last_result: Option<PgQueryResult>,
@@ -278,6 +280,7 @@ pub struct PgSqlEditorView {
     disconnected: bool,
     available_pg_targets: Vec<PgRebindTarget>,
     request_seq: u64,
+    settled_responses: u64,
     session_generation: u64,
     status_notice: Option<String>,
     error_message: Option<String>,
@@ -351,6 +354,7 @@ impl PgSqlEditorView {
             expected_database,
             target_label,
             is_production,
+            reconnect_required: false,
             sql_input,
             result_table,
             last_result: None,
@@ -363,6 +367,7 @@ impl PgSqlEditorView {
             disconnected: false,
             available_pg_targets: Vec::new(),
             request_seq: 0,
+            settled_responses: 0,
             session_generation: initial_session_generation,
             status_notice: None,
             error_message: None,
@@ -415,6 +420,14 @@ impl PgSqlEditorView {
         self.is_production
     }
 
+    pub fn reconnect_required(&self) -> bool {
+        self.reconnect_required
+    }
+
+    pub fn settled_response_count(&self) -> u64 {
+        self.settled_responses
+    }
+
     pub fn target_label(&self) -> &str {
         &self.target_label
     }
@@ -433,6 +446,12 @@ impl PgSqlEditorView {
     ) {
         self.target_label = target_label;
         self.is_production = is_production;
+        self.reconnect_required = false;
+        cx.notify();
+    }
+
+    pub fn set_reconnect_required(&mut self, reconnect_required: bool, cx: &mut Context<Self>) {
+        self.reconnect_required = reconnect_required;
         cx.notify();
     }
 
@@ -541,6 +560,7 @@ impl PgSqlEditorView {
         self.expected_database = expected_database;
         self.target_label = target_label;
         self.is_production = is_production;
+        self.reconnect_required = false;
         self.disconnected = false;
         self.db_switching = false;
         self.running = false;
@@ -591,7 +611,9 @@ impl PgSqlEditorView {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |view, _, cx| {
+                view.settled_responses = view.settled_responses.wrapping_add(1);
                 if view.request_seq != req_seq || view.session_generation != expected_gen {
+                    cx.notify();
                     return;
                 }
                 view.running = false;
@@ -852,6 +874,22 @@ impl Render for PgSqlEditorView {
                                                                         .child("▲ 운영"),
                                                                 )
                                                             })
+                                                            .when(
+                                                                !self.disconnected
+                                                                    && self.reconnect_required,
+                                                                |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .text_color(
+                                                                                palette.dirty_fg,
+                                                                            )
+                                                                            .font_weight(
+                                                                                FontWeight::BOLD,
+                                                                            )
+                                                                            .child("재연결 필요 ·"),
+                                                                    )
+                                                                },
+                                                            )
                                                             .child(
                                                                 div()
                                                                     .text_color(palette.text)
@@ -884,6 +922,19 @@ impl Render for PgSqlEditorView {
                                                     ),
                                             ),
                                     )
+                                    .when(!self.disconnected && self.reconnect_required, |pane| {
+                                        pane.child(
+                                            div()
+                                                .px_3()
+                                                .py_1p5()
+                                                .bg(palette.dirty_bg)
+                                                .border_b_1()
+                                                .border_color(palette.dirty_border)
+                                                .text_xs()
+                                                .text_color(palette.dirty_fg)
+                                                .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                                        )
+                                    })
                                     .when(self.disconnected, |pane| {
                                         let targets = self.available_pg_targets.clone();
                                         pane.child(
@@ -918,11 +969,14 @@ impl Render for PgSqlEditorView {
                                                             .children(targets.into_iter().enumerate().map(
                                                                 |(ix, target)| {
                                                                     let target_cid = target.connection_id;
-                                                                    let btn_label = if target.is_production {
+                                                                    let mut btn_label = if target.is_production {
                                                                         format!("▲ {}", target.label)
                                                                     } else {
                                                                         target.label
                                                                     };
+                                                                    if target.reconnect_required {
+                                                                        btn_label.push_str(" (재연결 필요)");
+                                                                    }
                                                                     Button::new((
                                                                         "rebind-pg-target",
                                                                         ix,

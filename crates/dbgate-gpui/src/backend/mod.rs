@@ -141,6 +141,137 @@ impl From<dbgate_core::Relation> for PgRelation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionEndpoint {
+    pub engine: EngineKind,
+    pub host: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub ssh_host: Option<String>,
+    pub ssh_port: Option<u16>,
+    pub ssh_user: Option<String>,
+    pub ssl_mode: Option<String>,
+    pub ca_cert_path: Option<String>,
+    pub client_cert_path: Option<String>,
+}
+
+fn normalize_optional_str(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn normalize_host(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn normalize_pg_ssl_mode(raw: Option<&str>) -> Option<String> {
+    let mode = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("prefer")
+        .to_ascii_lowercase();
+    Some(mode)
+}
+
+fn normalize_redis_ssl_mode(tls_active: bool, tls_verified: bool) -> Option<String> {
+    let label = if tls_active {
+        if tls_verified { "tls-verify" } else { "tls" }
+    } else {
+        "plain"
+    };
+    Some(label.to_owned())
+}
+
+impl ConnectionEndpoint {
+    pub fn from_pg_info(info: &ConnectionInfo) -> Self {
+        Self {
+            engine: EngineKind::Postgres,
+            host: normalize_host(&info.host),
+            port: info.port,
+            user: normalize_optional_str(Some(&info.user)),
+            ssh_host: info.ssh_tunnel.as_ref().map(|s| normalize_host(&s.host)),
+            ssh_port: info.ssh_tunnel.as_ref().map(|s| s.port),
+            ssh_user: info
+                .ssh_tunnel
+                .as_ref()
+                .and_then(|s| normalize_optional_str(Some(&s.user))),
+            ssl_mode: normalize_pg_ssl_mode(Some(&info.ssl_mode)),
+            ca_cert_path: info
+                .ssl_certs
+                .as_ref()
+                .and_then(|c| normalize_optional_str(c.ca_cert_path.as_deref())),
+            client_cert_path: info
+                .ssl_certs
+                .as_ref()
+                .and_then(|c| normalize_optional_str(c.client_cert_path.as_deref())),
+        }
+    }
+
+    pub fn from_redis_info(info: &RedisConnectionInfo) -> Self {
+        Self {
+            engine: EngineKind::Redis,
+            host: normalize_host(&info.host),
+            port: info.port,
+            user: normalize_optional_str(info.username.as_deref()),
+            ssh_host: info.ssh_tunnel.as_ref().map(|s| normalize_host(&s.host)),
+            ssh_port: info.ssh_tunnel.as_ref().map(|s| s.port),
+            ssh_user: info
+                .ssh_tunnel
+                .as_ref()
+                .and_then(|s| normalize_optional_str(Some(&s.user))),
+            ssl_mode: normalize_redis_ssl_mode(info.tls_active, info.tls_verified),
+            ca_cert_path: info
+                .ssl_certs
+                .as_ref()
+                .and_then(|c| normalize_optional_str(c.ca_cert_path.as_deref())),
+            client_cert_path: info
+                .ssl_certs
+                .as_ref()
+                .and_then(|c| normalize_optional_str(c.client_cert_path.as_deref())),
+        }
+    }
+
+    pub fn from_saved_profile(profile: &SavedConnectionProfile) -> Self {
+        let (user, ssl_mode) = match profile.engine {
+            EngineKind::Postgres => (
+                normalize_optional_str(profile.user.as_deref()),
+                normalize_pg_ssl_mode(profile.ssl_mode.as_deref()),
+            ),
+            EngineKind::Redis => {
+                let tls = profile.tls.unwrap_or(false);
+                let tls_verify = profile.tls_verify.unwrap_or(true);
+                (
+                    normalize_optional_str(profile.username.as_deref()),
+                    normalize_redis_ssl_mode(tls, tls_verify),
+                )
+            }
+        };
+        Self {
+            engine: profile.engine,
+            host: normalize_host(&profile.host),
+            port: profile.port,
+            user,
+            ssh_host: profile.ssh_tunnel.as_ref().map(|s| normalize_host(&s.host)),
+            ssh_port: profile.ssh_tunnel.as_ref().map(|s| s.port),
+            ssh_user: profile
+                .ssh_tunnel
+                .as_ref()
+                .and_then(|s| normalize_optional_str(Some(&s.user))),
+            ssl_mode,
+            ca_cert_path: profile
+                .ssl_certs
+                .as_ref()
+                .and_then(|c| normalize_optional_str(c.ca_cert_path.as_deref())),
+            client_cert_path: profile
+                .ssl_certs
+                .as_ref()
+                .and_then(|c| normalize_optional_str(c.client_cert_path.as_deref())),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ConnectSession {
     Postgres {
@@ -149,6 +280,8 @@ pub enum ConnectSession {
         profile_name: String,
         is_production: bool,
         accent_hex: u32,
+        endpoint: ConnectionEndpoint,
+        reconnect_required: bool,
         info: ConnectionInfo,
         relations: Vec<PgRelation>,
         databases: Vec<String>,
@@ -159,6 +292,9 @@ pub enum ConnectSession {
         profile_name: String,
         is_production: bool,
         accent_hex: u32,
+        endpoint: ConnectionEndpoint,
+        reconnect_required: bool,
+        keys_stale: bool,
         info: RedisConnectionInfo,
         keys: Vec<RedisKeyEntry>,
         cursor: u64,
@@ -222,6 +358,30 @@ impl ConnectSession {
     pub fn accent_hex(&self) -> u32 {
         match self {
             Self::Postgres { accent_hex, .. } | Self::Redis { accent_hex, .. } => *accent_hex,
+        }
+    }
+
+    pub fn endpoint(&self) -> &ConnectionEndpoint {
+        match self {
+            Self::Postgres { endpoint, .. } | Self::Redis { endpoint, .. } => endpoint,
+        }
+    }
+
+    pub fn reconnect_required(&self) -> bool {
+        match self {
+            Self::Postgres {
+                reconnect_required, ..
+            }
+            | Self::Redis {
+                reconnect_required, ..
+            } => *reconnect_required,
+        }
+    }
+
+    pub fn keys_stale(&self) -> bool {
+        match self {
+            Self::Postgres { .. } => false,
+            Self::Redis { keys_stale, .. } => *keys_stale,
         }
     }
 }
@@ -391,6 +551,17 @@ pub struct RedisKeyDetail {
     pub truncation_reason: Option<TruncationReason>,
     pub payload: RedisValuePayload,
     pub elapsed_ms: u64,
+}
+
+/// Result of a Redis key mutation separating the write outcome from the follow-up detail reload.
+///
+/// When a write commits on Redis (`Ok(outcome)`) but the subsequent preview reload fails,
+/// `preview` is `None` and `reload_error` carries the reload error so the UI can clear
+/// submitted inputs and lock positional edits until the user refreshes.
+#[derive(Debug, Clone)]
+pub struct RedisMutationResult {
+    pub preview: Option<RedisKeyDetail>,
+    pub reload_error: Option<CommandError>,
 }
 
 #[derive(Debug, Clone)]
@@ -564,6 +735,20 @@ pub trait DbGateBackend: Send + Sync + 'static {
         mutation: RedisKeyMutationInput,
     ) -> BackendResult<RedisKeyDetail> {
         self.redis_mutate_key(connection_id, mutation).await
+    }
+    async fn redis_mutate_key_outcome_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        mutation: RedisKeyMutationInput,
+    ) -> BackendResult<RedisMutationResult> {
+        let detail = self
+            .redis_mutate_key_in_db(connection_id, expected_db, mutation)
+            .await?;
+        Ok(RedisMutationResult {
+            preview: Some(detail),
+            reload_error: None,
+        })
     }
     async fn redis_execute(
         &self,
@@ -793,5 +978,91 @@ mod tests {
         assert_eq!(with_high.len(), 17);
         assert!(with_high.contains(&15));
         assert!(with_high.contains(&20));
+    }
+
+    #[test]
+    fn connection_endpoint_matches_identical_targets_and_detects_target_changes() {
+        let pg_info = ConnectionInfo {
+            host: "Shop-DB.Prod.Internal".into(),
+            port: 5432,
+            database: "commerce".into(),
+            user: "commerce_admin".into(),
+            ssl_mode: "verify-full".into(),
+            ssl_active: true,
+            server_version: "16.4".into(),
+            ssh_tunnel: Some(SshTunnelInfo {
+                host: "bastion.prod.internal".into(),
+                port: 22,
+                user: "ec2-user".into(),
+                auth_mode: SshAuthMode::KeyFile,
+            }),
+            ssl_certs: Some(SslCertSummary {
+                ca_cert_path: Some("/certs/ca.pem".into()),
+                client_cert_path: Some("/certs/client.pem".into()),
+                client_key_path: None,
+            }),
+        };
+        let mut profile = SavedConnectionProfile {
+            id: "prof-1".into(),
+            name: "Shop".into(),
+            engine: EngineKind::Postgres,
+            host: "shop-db.prod.internal".into(),
+            port: 5432,
+            database: Some("other_db".into()),
+            user: Some("commerce_admin".into()),
+            ssl_mode: Some("VERIFY-FULL".into()),
+            ssh_tunnel: Some(SavedSshTunnelProfile {
+                host: "bastion.prod.internal".into(),
+                port: 22,
+                user: "ec2-user".into(),
+                auth_mode: SshAuthMode::KeyFile,
+                private_key_path: Some("~/.ssh/id_ed25519".into()),
+                strict_host_key_check: true,
+            }),
+            db: None,
+            username: None,
+            tls: None,
+            tls_verify: None,
+            ssl_certs: Some(SslCertSummary {
+                ca_cert_path: Some("/certs/ca.pem".into()),
+                client_cert_path: Some("/certs/client.pem".into()),
+                client_key_path: None,
+            }),
+            folder_id: None,
+            sort_order: 0,
+            save_secrets: true,
+            has_saved_password: true,
+            has_saved_ssh_password: false,
+            has_saved_ssh_passphrase: false,
+            has_saved_client_key_password: false,
+            updated_at: 0,
+        };
+
+        let live_ep = ConnectionEndpoint::from_pg_info(&pg_info);
+        assert_eq!(live_ep, ConnectionEndpoint::from_saved_profile(&profile));
+
+        // Changing host, port, user, ssh host, ssl mode, or cert path alters the endpoint.
+        let mut host_changed = profile.clone();
+        host_changed.host = "dev-db.local".into();
+        assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&host_changed));
+
+        let mut port_changed = profile.clone();
+        port_changed.port = 5433;
+        assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&port_changed));
+
+        let mut user_changed = profile.clone();
+        user_changed.user = Some("readonly_user".into());
+        assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&user_changed));
+
+        let mut ssl_changed = profile.clone();
+        ssl_changed.ssl_mode = Some("disable".into());
+        assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&ssl_changed));
+
+        let mut cert_changed = profile.clone();
+        cert_changed.ssl_certs.as_mut().unwrap().ca_cert_path = Some("/certs/other-ca.pem".into());
+        assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&cert_changed));
+
+        profile.ssh_tunnel = None;
+        assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&profile));
     }
 }

@@ -6,7 +6,7 @@ use crate::backend::{
     default_accent_for_engine, EngineKind,
 };
 use crate::export_flow::{
-    ExportPayload, prepare_pg_table_response_export, save_export_with_dialog,
+    ExportCellValue, ExportPayload, prepare_pg_table_cells_export, save_export_with_dialog,
 };
 use crate::theme::DbGatePalette;
 use crate::tokio_bridge::TokioBridge;
@@ -942,6 +942,7 @@ pub struct PgDataGridView {
     expected_database: Option<String>,
     is_production: bool,
     accent_hex: u32,
+    reconnect_required: bool,
     schema: String,
     table_name: String,
     kind: String,
@@ -966,6 +967,7 @@ pub struct PgDataGridView {
     disconnected: bool,
     session_generation: u64,
     load_seq: u64,
+    settled_loads: u64,
     ddl_seq: u64,
     ddl_loading: bool,
     exporting: bool,
@@ -1129,6 +1131,7 @@ impl PgDataGridView {
             expected_database,
             is_production,
             accent_hex,
+            reconnect_required: false,
             schema,
             table_name,
             kind,
@@ -1153,6 +1156,7 @@ impl PgDataGridView {
             disconnected: false,
             session_generation: initial_session_generation,
             load_seq: 0,
+            settled_loads: 0,
             ddl_seq: 0,
             ddl_loading: false,
             exporting: false,
@@ -1268,6 +1272,22 @@ impl PgDataGridView {
         self.accent_hex
     }
 
+    pub fn reconnect_required(&self) -> bool {
+        self.reconnect_required
+    }
+
+    pub fn settled_load_count(&self) -> u64 {
+        self.settled_loads
+    }
+
+    pub fn export_disabled(&self) -> bool {
+        self.exporting
+            || self.applying
+            || self.loading
+            || self.pending_post_apply_reload
+            || self.last_loaded_data.is_none()
+    }
+
     pub fn update_session_metadata(
         &mut self,
         is_production: bool,
@@ -1276,6 +1296,12 @@ impl PgDataGridView {
     ) {
         self.is_production = is_production;
         self.accent_hex = accent_hex;
+        self.reconnect_required = false;
+        cx.notify();
+    }
+
+    pub fn set_reconnect_required(&mut self, reconnect_required: bool, cx: &mut Context<Self>) {
+        self.reconnect_required = reconnect_required;
         cx.notify();
     }
 
@@ -1530,7 +1556,9 @@ impl PgDataGridView {
         self._load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                view.settled_loads = view.settled_loads.wrapping_add(1);
                 if view.load_seq != req_seq || view.session_generation != expected_gen {
+                    cx.notify();
                     return;
                 }
                 view.loading = false;
@@ -1569,7 +1597,14 @@ impl PgDataGridView {
                     }
                     Err(err) => {
                         view.sync_delegate_lock(cx);
-                        view.error_message = Some(format!("데이터 로드 실패: {}", err.message));
+                        if view.pending_post_apply_reload {
+                            view.error_message = Some(format!(
+                                "데이터 로드 실패: {} (적용 후 최신 데이터를 다시 불러온 뒤 내보낼 수 있습니다.)",
+                                err.message
+                            ));
+                        } else {
+                            view.error_message = Some(format!("데이터 로드 실패: {}", err.message));
+                        }
                         cx.emit(PgDataGridEvent::BackendError {
                             connection_id: view.connection_id.clone(),
                             error: err,
@@ -1773,15 +1808,31 @@ impl PgDataGridView {
         }
     }
 
-    /// Builds an export snapshot reflecting the currently loaded rows merged with any staged
-    /// updates, staged deletes, staged inserts, and active uncommitted inline cell edit.
-    ///
-    /// When there are no unsaved edits (`dirty_count == 0`), returns `last_loaded_data` verbatim.
-    pub fn build_effective_export_table_data(&self, cx: &App) -> Option<PgTableDataResponse> {
+    /// Builds an effective tri-state export snapshot (`Value` / `Null` / `Default`) reflecting
+    /// the currently loaded rows merged with staged updates, staged deletes, staged inserts,
+    /// and any active uncommitted inline cell edit.
+    pub fn build_effective_export_cells(
+        &self,
+        cx: &App,
+    ) -> Option<(PgTableDataResponse, Vec<Vec<ExportCellValue>>)> {
         let base = self.last_loaded_data.as_ref()?;
-        let mut resp = base.to_core_response();
+        let resp = base.to_core_response();
+        let col_count = resp.columns.len();
+
+        let loaded_row_to_cells = |row: &PgDataRow| -> Vec<ExportCellValue> {
+            let mut cells: Vec<ExportCellValue> = (0..col_count)
+                .map(|idx| match row.cells.get(idx).and_then(|c| c.as_ref()) {
+                    Some(v) => ExportCellValue::Value(v.clone()),
+                    None => ExportCellValue::Null,
+                })
+                .collect();
+            cells.resize(col_count, ExportCellValue::Null);
+            cells
+        };
+
         if self.dirty_count(cx) == 0 {
-            return Some(resp);
+            let rows = resp.rows.iter().map(loaded_row_to_cells).collect();
+            return Some((resp, rows));
         }
 
         let table = self.table_state.read(cx);
@@ -1818,35 +1869,33 @@ impl PgDataGridView {
             }
         }
 
-        let cell_to_opt = |val: &PgCellValue| -> Option<String> {
+        let cell_to_export = |val: &PgCellValue| -> ExportCellValue {
             match val {
-                PgCellValue::Value { value } => Some(value.clone()),
-                PgCellValue::Null | PgCellValue::Default => None,
+                PgCellValue::Value { value } => ExportCellValue::Value(value.clone()),
+                PgCellValue::Null => ExportCellValue::Null,
+                PgCellValue::Default => ExportCellValue::Default,
             }
         };
 
-        let col_count = resp.columns.len();
         let mut seen_keys = HashSet::new();
         let mut merged_rows = Vec::with_capacity(resp.rows.len() + inserts.len());
 
         // Apply staged updates and drop staged deletes on loaded rows.
-        for mut row in resp.rows {
-            let row_key = stable_row_edit_key(&row);
+        for row in &resp.rows {
+            let row_key = stable_row_edit_key(row);
             seen_keys.insert(row_key.clone());
             if deletes.contains(&row_key) {
                 continue;
             }
+            let mut cells = loaded_row_to_cells(row);
             if let Some(col_edits) = updates.get(&row_key) {
-                if row.cells.len() < col_count {
-                    row.cells.resize(col_count, None);
-                }
                 for (col_ix, col) in resp.columns.iter().enumerate() {
                     if let Some(edit_val) = col_edits.get(&col.name) {
-                        row.cells[col_ix] = cell_to_opt(edit_val);
+                        cells[col_ix] = cell_to_export(edit_val);
                     }
                 }
             }
-            merged_rows.push(row);
+            merged_rows.push(cells);
         }
 
         // Preserve any off-page staged updates captured in row snapshots before pagination.
@@ -1854,41 +1903,86 @@ impl PgDataGridView {
             if seen_keys.contains(row_key) || deletes.contains(row_key) {
                 continue;
             }
-            if let Some(mut snap_row) = delegate.staged_row_snapshots.get(row_key).cloned() {
-                if snap_row.cells.len() < col_count {
-                    snap_row.cells.resize(col_count, None);
-                }
+            if let Some(snap_row) = delegate.staged_row_snapshots.get(row_key) {
+                let mut cells = loaded_row_to_cells(snap_row);
                 for (col_ix, col) in resp.columns.iter().enumerate() {
                     if let Some(edit_val) = col_edits.get(&col.name) {
-                        snap_row.cells[col_ix] = cell_to_opt(edit_val);
+                        cells[col_ix] = cell_to_export(edit_val);
                     }
                 }
-                merged_rows.push(snap_row);
+                merged_rows.push(cells);
             }
         }
 
-        // Append staged insert rows.
+        // Append staged insert rows, mapping omitted identity/default/read-only columns to Default
+        // and omitted nullable columns without defaults to Null.
         for ins in &inserts {
             let cells = resp
                 .columns
                 .iter()
-                .map(|col| ins.values.get(&col.name).and_then(cell_to_opt))
+                .map(|col| match ins.values.get(&col.name) {
+                    Some(val) => cell_to_export(val),
+                    None => {
+                        if col.is_identity || col.has_default || !col.editable {
+                            ExportCellValue::Default
+                        } else {
+                            ExportCellValue::Null
+                        }
+                    }
+                })
                 .collect();
-            merged_rows.push(PgDataRow {
-                row_id: ins.temp_id.clone(),
-                identity: PgRowIdentity::None,
-                cells,
-            });
+            merged_rows.push(cells);
         }
 
-        resp.rows = merged_rows;
+        Some((resp, merged_rows))
+    }
+
+    /// Builds an export snapshot reflecting the currently loaded rows merged with any staged
+    /// updates, staged deletes, staged inserts, and active uncommitted inline cell edit.
+    ///
+    /// When there are no unsaved edits (`dirty_count == 0`), returns `last_loaded_data` verbatim.
+    pub fn build_effective_export_table_data(&self, cx: &App) -> Option<PgTableDataResponse> {
+        let (mut resp, cell_rows) = self.build_effective_export_cells(cx)?;
+        if self.dirty_count(cx) == 0 {
+            return Some(resp);
+        }
+        resp.rows = cell_rows
+            .into_iter()
+            .enumerate()
+            .map(|(ix, row)| PgDataRow {
+                row_id: format!("export-{ix}"),
+                identity: PgRowIdentity::None,
+                cells: row
+                    .into_iter()
+                    .map(|c| match c {
+                        ExportCellValue::Value(v) => Some(v),
+                        ExportCellValue::Null | ExportCellValue::Default => None,
+                    })
+                    .collect(),
+            })
+            .collect();
         Some(resp)
     }
 
     /// Formats the effective table data (including any unsaved staged edits) into an export payload.
+    ///
+    /// Returns `None` while Apply, data load, or post-Apply reload is pending/failed so stale
+    /// pre-Apply rows cannot be exported.
     pub fn prepare_export_payload(&self, format: ExportFormat, cx: &App) -> Option<ExportPayload> {
-        let effective = self.build_effective_export_table_data(cx)?;
-        Some(prepare_pg_table_response_export(&effective, format))
+        if self.applying || self.loading || self.pending_post_apply_reload {
+            return None;
+        }
+        let (table, rows) = self.build_effective_export_cells(cx)?;
+        Some(prepare_pg_table_cells_export(&table, &rows, format))
+    }
+
+    pub fn export_data(
+        &mut self,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_current_table(format, window, cx);
     }
 
     fn export_current_table(
@@ -1898,6 +1992,22 @@ impl PgDataGridView {
         cx: &mut Context<Self>,
     ) {
         if self.exporting {
+            return;
+        }
+        if self.applying {
+            self.error_message = Some("변경 사항 적용이 완료된 뒤 내보낼 수 있습니다.".into());
+            cx.notify();
+            return;
+        }
+        if self.pending_post_apply_reload {
+            self.error_message =
+                Some("적용 후 최신 데이터를 다시 불러온 뒤 내보낼 수 있습니다.".into());
+            cx.notify();
+            return;
+        }
+        if self.loading {
+            self.error_message = Some("데이터 로드가 완료된 뒤 내보낼 수 있습니다.".into());
+            cx.notify();
             return;
         }
         let Some(payload) = self.prepare_export_payload(format, cx) else {
@@ -2054,7 +2164,7 @@ impl PgDataGridView {
         self.commit_inline_edit_value(candidate, window, cx)
     }
 
-    fn commit_inline_edit_special(
+    pub fn commit_inline_edit_special(
         &mut self,
         val: PgCellValue,
         window: &mut Window,
@@ -2478,6 +2588,7 @@ impl Render for PgDataGridView {
         let edit_locked = controls_locked || self.loading || self.pending_post_apply_reload;
         let discard_disabled =
             self.applying || self.db_switching || self.loading || self.pending_post_apply_reload;
+        let export_disabled = self.export_disabled();
         let refresh_disabled = controls_locked
             || (self.view_mode == GridViewMode::Data && self.loading)
             || (self.view_mode == GridViewMode::Ddl && self.ddl_loading);
@@ -2590,6 +2701,21 @@ impl Render for PgDataGridView {
                                         .child("▲ 운영"),
                                 )
                             })
+                            .when(!self.disconnected && self.reconnect_required, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.dirty_bg)
+                                        .border_1()
+                                        .border_color(palette.dirty_border)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette.dirty_fg)
+                                        .child("재연결 필요"),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .p(px(2.))
@@ -2664,7 +2790,7 @@ impl Render for PgDataGridView {
                                         .label("CSV")
                                         .xsmall()
                                         .ghost()
-                                        .disabled(self.last_loaded_data.is_none() || self.exporting)
+                                        .disabled(export_disabled)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.export_current_table(
                                                 ExportFormat::Csv,
@@ -2678,7 +2804,7 @@ impl Render for PgDataGridView {
                                         .label("JSON")
                                         .xsmall()
                                         .ghost()
-                                        .disabled(self.last_loaded_data.is_none() || self.exporting)
+                                        .disabled(export_disabled)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.export_current_table(
                                                 ExportFormat::Json,
@@ -2692,7 +2818,7 @@ impl Render for PgDataGridView {
                                         .label("SQL")
                                         .xsmall()
                                         .ghost()
-                                        .disabled(self.last_loaded_data.is_none() || self.exporting)
+                                        .disabled(export_disabled)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.export_current_table(
                                                 ExportFormat::SqlInsert,
@@ -2723,6 +2849,38 @@ impl Render for PgDataGridView {
                                     })),
                             ),
                     ),
+            )
+            .when(!self.disconnected && self.reconnect_required, |this| {
+                this.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .bg(palette.dirty_bg)
+                        .border_b_1()
+                        .border_color(palette.dirty_border)
+                        .text_xs()
+                        .text_color(palette.dirty_fg)
+                        .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                )
+            })
+            .when(
+                !self.disconnected
+                    && !self.loading
+                    && !self.applying
+                    && self.pending_post_apply_reload,
+                |this| {
+                    this.child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .bg(palette.dirty_bg)
+                            .border_b_1()
+                            .border_color(palette.dirty_border)
+                            .text_xs()
+                            .text_color(palette.dirty_fg)
+                            .child("적용 후 최신 데이터를 다시 불러온 뒤 내보낼 수 있습니다."),
+                    )
+                },
             )
             .when(self.disconnected, |this| {
                 this.child(

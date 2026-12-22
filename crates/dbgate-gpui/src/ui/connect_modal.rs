@@ -618,6 +618,18 @@ impl ConnectModal {
         cx.notify();
     }
 
+    pub fn set_host(
+        &mut self,
+        host: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = host.into();
+        self.host_input
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        cx.notify();
+    }
+
     /// Returns `true` if any text input inside the modal currently has an active IME preedit
     /// composition (so `Escape` cancels composition rather than closing the modal).
     pub fn has_active_ime_composition(

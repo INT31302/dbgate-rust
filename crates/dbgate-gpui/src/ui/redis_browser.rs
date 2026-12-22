@@ -41,6 +41,15 @@ pub enum RedisBrowserEvent {
         connection_id: String,
         script: String,
     },
+    KeysRefreshed {
+        connection_id: String,
+        db: i64,
+        keys: Vec<RedisKeyEntry>,
+        cursor: u64,
+        has_more: bool,
+        total_db_keys: u64,
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +100,7 @@ pub struct RedisBrowserView {
     connection_id: String,
     is_production: bool,
     accent_hex: u32,
+    reconnect_required: bool,
     current_db: i64,
     databases: Vec<i64>,
     mode: RedisViewMode,
@@ -116,6 +126,7 @@ pub struct RedisBrowserView {
     session_generation: u64,
     scan_seq: u64,
     key_load_seq: u64,
+    settled_key_loads: u64,
     key_mutate_seq: u64,
     console_seq: u64,
     key_list_scroll: UniformListScrollHandle,
@@ -227,6 +238,7 @@ impl RedisBrowserView {
             connection_id,
             is_production,
             accent_hex,
+            reconnect_required: false,
             current_db,
             databases: normalized_redis_databases(&databases, current_db),
             mode: initial_mode,
@@ -252,6 +264,7 @@ impl RedisBrowserView {
             session_generation: initial_session_generation,
             scan_seq: 0,
             key_load_seq: 0,
+            settled_key_loads: 0,
             key_mutate_seq: 0,
             console_seq: 0,
             key_list_scroll: UniformListScrollHandle::new(),
@@ -306,6 +319,18 @@ impl RedisBrowserView {
         self.accent_hex
     }
 
+    pub fn reconnect_required(&self) -> bool {
+        self.reconnect_required
+    }
+
+    pub fn settled_key_load_count(&self) -> u64 {
+        self.settled_key_loads
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
     pub fn update_session_metadata(
         &mut self,
         is_production: bool,
@@ -314,6 +339,12 @@ impl RedisBrowserView {
     ) {
         self.is_production = is_production;
         self.accent_hex = accent_hex;
+        self.reconnect_required = false;
+        cx.notify();
+    }
+
+    pub fn set_reconnect_required(&mut self, reconnect_required: bool, cx: &mut Context<Self>) {
+        self.reconnect_required = reconnect_required;
         cx.notify();
     }
 
@@ -536,6 +567,27 @@ impl RedisBrowserView {
         );
     }
 
+    pub fn submit_hash_delete(
+        &mut self,
+        field: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(key) = self.selected_key.clone() else {
+            return;
+        };
+        self.run_mutation(
+            RedisKeyMutationInput::HashDelete { key, field },
+            "Hash 필드를 삭제했습니다 (HDEL).",
+            None,
+            window,
+            cx,
+        );
+    }
+
     pub fn submit_list_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mutations_disabled() {
             return;
@@ -693,25 +745,12 @@ impl RedisBrowserView {
     }
 
     pub fn has_unsaved_collection_draft(&self, cx: &App) -> bool {
-        let Some(ref detail) = self.key_detail else {
-            return false;
-        };
-        if !detail.exists {
-            return false;
-        }
         let field_val = self.add_field_input.read(cx).value();
         let value_val = self.add_value_input.read(cx).value();
-        match detail.key_type {
-            RedisKeyType::Hash => {
-                self.editing_hash_field.is_some()
-                    || !field_val.trim().is_empty()
-                    || !value_val.is_empty()
-            }
-            RedisKeyType::List => self.editing_list_index.is_some() || !value_val.is_empty(),
-            RedisKeyType::Set => !value_val.trim().is_empty(),
-            RedisKeyType::ZSet => !field_val.trim().is_empty() || !value_val.trim().is_empty(),
-            _ => false,
-        }
+        self.editing_hash_field.is_some()
+            || self.editing_list_index.is_some()
+            || !field_val.is_empty()
+            || !value_val.is_empty()
     }
 
     pub fn has_unsaved_draft(&self, cx: &App) -> bool {
@@ -945,11 +984,13 @@ impl RedisBrowserView {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                view.settled_key_loads = view.settled_key_loads.wrapping_add(1);
                 if view.key_load_seq != req_seq
                     || view.session_generation != expected_gen
                     || view.current_db != expected_db
                     || view.selected_key.as_deref() != Some(expected_key.as_str())
                 {
+                    cx.notify();
                     return;
                 }
                 view.loading_detail = false;
@@ -1050,6 +1091,7 @@ impl RedisBrowserView {
         } else {
             Some(raw_pat)
         };
+        let is_unfiltered_reset = reset && pattern.is_none();
         let cursor = if reset { Some(0) } else { Some(self.scan_cursor) };
         let count = Some(self.scan_count);
 
@@ -1071,6 +1113,7 @@ impl RedisBrowserView {
                 view.loading_keys = false;
                 match res {
                     Ok(page) => {
+                        view.error_message = None;
                         if reset {
                             view.keys = page.keys;
                         } else {
@@ -1086,6 +1129,17 @@ impl RedisBrowserView {
                         view.scan_has_more = page.has_more;
                         view.total_db_keys = page.total_db_keys;
                         view.scan_elapsed_ms = page.elapsed_ms;
+                        if is_unfiltered_reset {
+                            cx.emit(RedisBrowserEvent::KeysRefreshed {
+                                connection_id: view.connection_id.clone(),
+                                db: view.current_db,
+                                keys: view.keys.clone(),
+                                cursor: view.scan_cursor,
+                                has_more: view.scan_has_more,
+                                total_db_keys: view.total_db_keys,
+                                generation: view.session_generation,
+                            });
+                        }
                         if reset
                             && view.mode == RedisViewMode::KeyBrowser
                             && view.selected_key.is_none()
@@ -1110,7 +1164,12 @@ impl RedisBrowserView {
     }
 
     pub fn switch_db(&mut self, db: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if db == self.current_db || self.db_switching || self.disconnected {
+        if db == self.current_db
+            || self.db_switching
+            || self.disconnected
+            || self.console_running
+            || self.mutating
+        {
             return;
         }
         self.db_switching = true;
@@ -1289,7 +1348,7 @@ impl RedisBrowserView {
         let conn_id = self.connection_id.clone();
         let task = TokioBridge::spawn(cx, async move {
             backend
-                .redis_mutate_key_in_db(&conn_id, Some(expected_db), mutation)
+                .redis_mutate_key_outcome_in_db(&conn_id, Some(expected_db), mutation)
                 .await
         });
 
@@ -1308,9 +1367,7 @@ impl RedisBrowserView {
                     return;
                 }
                 match res {
-                    Ok(detail) => {
-                        view.status_notice = Some(notice.to_string());
-                        view.error_message = None;
+                    Ok(outcome) => {
                         if let Some(submitted) = submitted_draft {
                             if let Some(expected_field) = submitted.field_text
                                 && view.add_field_input.read(cx).value().as_str()
@@ -1345,8 +1402,43 @@ impl RedisBrowserView {
                         {
                             view.editing_hash_field = None;
                         }
-                        view.apply_loaded_detail(detail, is_ttl_only, false, window, cx);
-                        view.scan_keys_now(true, window, cx);
+                        match (outcome.preview, outcome.reload_error) {
+                            (Some(detail), None) => {
+                                view.status_notice = Some(notice.to_string());
+                                view.error_message = None;
+                                view.apply_loaded_detail(detail, is_ttl_only, false, window, cx);
+                                view.scan_keys_now(true, window, cx);
+                            }
+                            (_, Some(reload_err)) => {
+                                // Write committed on Redis but detail reload failed: clear stale
+                                // key_detail and positional targets to prevent shifted LSET/double
+                                // writes until the user refreshes.
+                                view.editing_list_index = None;
+                                view.editing_hash_field = None;
+                                view.key_detail = None;
+                                view.loaded_string_value = None;
+                                view.status_notice = None;
+                                view.error_message = Some(format!(
+                                    "변경은 서버에 적용되었으나 상세 재조회에 실패했습니다: {} 새로고침해 주세요.",
+                                    reload_err.message
+                                ));
+                                cx.emit(RedisBrowserEvent::BackendError {
+                                    connection_id: view.connection_id.clone(),
+                                    error: reload_err,
+                                });
+                            }
+                            (None, None) => {
+                                view.editing_list_index = None;
+                                view.editing_hash_field = None;
+                                view.key_detail = None;
+                                view.loaded_string_value = None;
+                                view.status_notice = None;
+                                view.error_message = Some(
+                                    "변경은 서버에 적용되었으나 상세 재조회 결과를 받지 못했습니다. 새로고침해 주세요."
+                                        .into(),
+                                );
+                            }
+                        }
                     }
                     Err(err) => {
                         view.error_message = Some(format!("Redis 변경 실패: {}", err.message));
@@ -1735,15 +1827,92 @@ impl RedisBrowserView {
                 .into_any_element();
         };
         if !detail.exists {
+            let has_collection_draft = self.has_unsaved_collection_draft(cx);
+            let (draft_field, draft_value) = self.collection_draft_inputs(cx);
+            let editing_hash = self.editing_hash_field.clone();
+            let editing_list = self.editing_list_index;
             return v_flex()
                 .size_full()
                 .items_center()
                 .justify_center()
-                .text_color(palette.prod_fg)
-                .child(format!(
-                    "키 `{}` 가 존재하지 않거나 만료되었습니다.",
-                    detail.key
-                ))
+                .gap_3()
+                .p_4()
+                .child(
+                    div()
+                        .text_color(palette.prod_fg)
+                        .child(format!(
+                            "키 `{}` 가 존재하지 않거나 만료되었습니다.",
+                            detail.key
+                        )),
+                )
+                .when(has_collection_draft, |wrap| {
+                    wrap.child(
+                        v_flex()
+                            .w(px(440.))
+                            .p_3()
+                            .gap_2()
+                            .rounded(px(8.))
+                            .bg(palette.dirty_bg)
+                            .border_1()
+                            .border_color(palette.dirty_border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.dirty_fg)
+                                            .child("삭제된 키에 작성 중이던 미저장 초안"),
+                                    )
+                                    .child(
+                                        Button::new("redis-deleted-key-discard-draft")
+                                            .label("초안 폐기")
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.discard_draft(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .when_some(editing_hash, |card, field| {
+                                card.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .child(format!("편집 중이던 Hash 필드: {field}")),
+                                )
+                            })
+                            .when_some(editing_list, |card, ix| {
+                                card.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_secondary)
+                                        .child(format!("편집 중이던 List 인덱스: [{ix}]")),
+                                )
+                            })
+                            .when(!draft_field.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(palette.text)
+                                        .child(format!("필드/점수: {draft_field}")),
+                                )
+                            })
+                            .when(!draft_value.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(palette.text)
+                                        .child(format!("값/멤버: {draft_value}")),
+                                )
+                            }),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -2049,7 +2218,6 @@ impl RedisBrowserView {
                                 let f_edit = f.clone();
                                 let v_edit = v.clone();
                                 let f_del = f.clone();
-                                let key_del = key.clone();
                                 h_flex()
                                     .px_3()
                                     .py_1p5()
@@ -2112,13 +2280,8 @@ impl RedisBrowserView {
                                                     .disabled(mutations_disabled)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            this.run_mutation(
-                                                                RedisKeyMutationInput::HashDelete {
-                                                                    key: key_del.clone(),
-                                                                    field: f_del.clone(),
-                                                                },
-                                                                "Hash 필드를 삭제했습니다 (HDEL).",
-                                                                None,
+                                                            this.submit_hash_delete(
+                                                                f_del.clone(),
                                                                 window,
                                                                 cx,
                                                             );
@@ -2774,6 +2937,21 @@ impl Render for RedisBrowserView {
                                         .child("▲ 운영"),
                                 )
                             })
+                            .when(!self.disconnected && self.reconnect_required, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.dirty_bg)
+                                        .border_1()
+                                        .border_color(palette.dirty_border)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette.dirty_fg)
+                                        .child("재연결 필요"),
+                                )
+                            })
                             .when(
                                 self.db_switching || self.loading_keys || self.loading_detail,
                                 |row| {
@@ -2817,6 +2995,19 @@ impl Render for RedisBrowserView {
                             }))
                     }),
             )
+            .when(!self.disconnected && self.reconnect_required, |this| {
+                this.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .bg(palette.dirty_bg)
+                        .border_b_1()
+                        .border_color(palette.dirty_border)
+                        .text_xs()
+                        .text_color(palette.dirty_fg)
+                        .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                )
+            })
             .when(self.disconnected, |this| {
                 let has_draft = self.has_unsaved_draft(cx);
                 this.child(

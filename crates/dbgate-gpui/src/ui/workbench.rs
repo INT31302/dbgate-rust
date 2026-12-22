@@ -1,7 +1,8 @@
 use crate::backend::{
-    CommandError, ConnectSession, DbGateBackend, EngineKind, PgRelation, SaveFolderInput,
-    SavedFolder, SavedProfile, default_accent_for_engine, detect_redis_db_change_in_script,
-    normalized_redis_databases, sanitize_redis_command_for_history, script_may_change_redis_db,
+    CommandError, ConnectSession, ConnectionEndpoint, DbGateBackend, EngineKind, PgRelation,
+    SaveFolderInput, SavedFolder, SavedProfile, default_accent_for_engine,
+    detect_redis_db_change_in_script, normalized_redis_databases,
+    sanitize_redis_command_for_history, script_may_change_redis_db,
 };
 use crate::theme::{DbGatePalette, apply_dbgate_theme};
 use crate::tokio_bridge::TokioBridge;
@@ -58,6 +59,10 @@ const APPLY_IN_FLIGHT_MESSAGE: &str = "변경 사항 적용이 완료된 뒤 다
 const DB_SWITCH_IN_FLIGHT_MESSAGE: &str = "데이터베이스 전환이 완료된 뒤 다시 시도해 주세요.";
 const REDIS_CONSOLE_SWITCH_IN_FLIGHT_MESSAGE: &str =
     "Redis DB 변경 명령 실행이 완료된 뒤 다시 시도해 주세요.";
+const REDIS_OPS_IN_FLIGHT_MESSAGE: &str =
+    "진행 중인 Redis 명령 또는 변경 작업이 완료된 뒤 다시 시도해 주세요.";
+const PROFILE_ENDPOINT_CHANGED_WARNING: &str =
+    "프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요.";
 
 #[derive(Clone, Debug)]
 enum WorkbenchBanner {
@@ -113,15 +118,18 @@ struct WorkTab {
     content: WorkTabContent,
 }
 
-struct FinderItem {
-    connection_id: String,
-    engine: EngineKind,
-    badge: String,
-    label: String,
-    subtitle: String,
-    schema: Option<String>,
-    name: String,
-    kind: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinderItem {
+    pub connection_id: String,
+    pub engine: EngineKind,
+    pub badge: String,
+    pub label: String,
+    pub subtitle: String,
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub is_production: bool,
+    pub accent_hex: Option<u32>,
 }
 
 pub struct WorkbenchApp {
@@ -341,6 +349,23 @@ impl WorkbenchApp {
         })
     }
 
+    pub fn has_in_flight_redis_ops_for_connection(
+        &self,
+        connection_id: &str,
+        cx: &App,
+    ) -> bool {
+        self.tabs.iter().any(|t| {
+            t.connection_id == connection_id
+                && matches!(
+                    &t.content,
+                    WorkTabContent::Redis(view) if {
+                        let v = view.read(cx);
+                        v.is_console_running() || v.is_mutating()
+                    }
+                )
+        })
+    }
+
     fn reject_due_to_applying(&mut self, cx: &mut Context<Self>) {
         self.banner = Some(WorkbenchBanner::Warning(APPLY_IN_FLIGHT_MESSAGE.into()));
         cx.notify();
@@ -355,6 +380,11 @@ impl WorkbenchApp {
         self.banner = Some(WorkbenchBanner::Warning(
             REDIS_CONSOLE_SWITCH_IN_FLIGHT_MESSAGE.into(),
         ));
+        cx.notify();
+    }
+
+    fn reject_due_to_redis_ops(&mut self, cx: &mut Context<Self>) {
+        self.banner = Some(WorkbenchBanner::Warning(REDIS_OPS_IN_FLIGHT_MESSAGE.into()));
         cx.notify();
     }
 
@@ -402,6 +432,10 @@ impl WorkbenchApp {
                     self.reject_due_to_applying(cx);
                     return;
                 }
+                if self.has_in_flight_redis_ops_for_connection(&connection_id, cx) {
+                    self.reject_due_to_redis_ops(cx);
+                    return;
+                }
                 self.execute_switch_database(connection_id, database, window, cx);
             }
             PendingGuardAction::ExecuteRedisConsole {
@@ -410,6 +444,13 @@ impl WorkbenchApp {
                 script,
             } => {
                 if self.switching_connections.contains(&connection_id) {
+                    self.reject_due_to_db_switching(cx);
+                    return;
+                }
+                if script_may_change_redis_db(&script)
+                    && self.has_in_flight_redis_ops_for_connection(&connection_id, cx)
+                {
+                    self.reject_due_to_redis_ops(cx);
                     return;
                 }
                 self.execute_redis_console_on_tab(&tab_id, script, window, cx);
@@ -509,6 +550,10 @@ impl WorkbenchApp {
             self.reject_due_to_applying(cx);
             return false;
         }
+        if self.has_in_flight_redis_ops_for_connection(&connection_id, cx) {
+            self.reject_due_to_redis_ops(cx);
+            return false;
+        }
         let engine = self
             .sessions
             .iter()
@@ -550,6 +595,12 @@ impl WorkbenchApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.switching_connections.contains(&connection_id) {
+            return false;
+        }
+        if script_may_change_redis_db(&script)
+            && self.has_in_flight_redis_ops_for_connection(&connection_id, cx)
+        {
+            self.reject_due_to_redis_ops(cx);
             return false;
         }
         let affected = self.tabs.iter().filter(|t| {
@@ -608,6 +659,10 @@ impl WorkbenchApp {
         {
             return;
         }
+        if self.has_in_flight_redis_ops_for_connection(&connection_id, cx) {
+            self.reject_due_to_redis_ops(cx);
+            return;
+        }
 
         let previous_db = self
             .sessions
@@ -635,9 +690,10 @@ impl WorkbenchApp {
                 keys,
                 cursor,
                 has_more,
+                keys_stale,
                 ..
             } if cid == &connection_id => {
-                let saved = (std::mem::take(keys), *cursor, *has_more);
+                let saved = (std::mem::take(keys), *cursor, *has_more, *keys_stale);
                 *cursor = 0;
                 *has_more = false;
                 Some(saved)
@@ -701,12 +757,17 @@ impl WorkbenchApp {
                                 cx,
                             );
                         } else {
-                            if let Some((saved_keys, saved_cursor, saved_has_more)) =
-                                prev_redis_keys
+                            if let Some((
+                                saved_keys,
+                                saved_cursor,
+                                saved_has_more,
+                                saved_keys_stale,
+                            )) = prev_redis_keys
                                 && let Some(ConnectSession::Redis {
                                     keys,
                                     cursor,
                                     has_more,
+                                    keys_stale,
                                     ..
                                 }) = app
                                     .sessions
@@ -716,6 +777,7 @@ impl WorkbenchApp {
                                 *keys = saved_keys;
                                 *cursor = saved_cursor;
                                 *has_more = saved_has_more;
+                                *keys_stale = saved_keys_stale;
                                 app.sync_sidebar_sessions(cx);
                             }
                             app.set_connection_switching(
@@ -745,12 +807,17 @@ impl WorkbenchApp {
                                     cx,
                                 );
                             } else {
-                                if let Some((saved_keys, saved_cursor, saved_has_more)) =
-                                    prev_redis_keys
+                                if let Some((
+                                    saved_keys,
+                                    saved_cursor,
+                                    saved_has_more,
+                                    saved_keys_stale,
+                                )) = prev_redis_keys
                                     && let Some(ConnectSession::Redis {
                                         keys,
                                         cursor,
                                         has_more,
+                                        keys_stale,
                                         ..
                                     }) = app
                                         .sessions
@@ -760,6 +827,7 @@ impl WorkbenchApp {
                                     *keys = saved_keys;
                                     *cursor = saved_cursor;
                                     *has_more = saved_has_more;
+                                    *keys_stale = saved_keys_stale;
                                     app.sync_sidebar_sessions(cx);
                                 }
                                 app.set_connection_switching(
@@ -869,31 +937,49 @@ impl WorkbenchApp {
                 .await
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(page) = task.await {
-                let _ = this.update_in(cx, |app, _, cx| {
-                    if app.current_session_generation(&connection_id) != expected_gen {
-                        return;
+            let res = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.current_session_generation(&connection_id) != expected_gen {
+                    return;
+                }
+                match res {
+                    Ok(page) => {
+                        if let Some(ConnectSession::Redis {
+                            info,
+                            keys,
+                            cursor,
+                            has_more,
+                            keys_stale,
+                            ..
+                        }) = app
+                            .sessions
+                            .iter_mut()
+                            .find(|s| s.connection_id() == connection_id)
+                            && info.db == db
+                        {
+                            info.db_size = page.total_db_keys;
+                            *keys = page.keys;
+                            *cursor = page.cursor;
+                            *has_more = page.has_more;
+                            *keys_stale = false;
+                        }
                     }
-                    if let Some(ConnectSession::Redis {
-                        info,
-                        keys,
-                        cursor,
-                        has_more,
-                        ..
-                    }) = app
-                        .sessions
-                        .iter_mut()
-                        .find(|s| s.connection_id() == connection_id)
-                    {
-                        info.db_size = page.total_db_keys;
-                        *keys = page.keys;
-                        *cursor = page.cursor;
-                        *has_more = page.has_more;
+                    Err(_) => {
+                        if let Some(ConnectSession::Redis {
+                            info, keys_stale, ..
+                        }) = app
+                            .sessions
+                            .iter_mut()
+                            .find(|s| s.connection_id() == connection_id)
+                            && info.db == db
+                        {
+                            *keys_stale = true;
+                        }
                     }
-                    app.sync_sidebar_sessions(cx);
-                    cx.notify();
-                });
-            }
+                }
+                app.sync_sidebar_sessions(cx);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1106,6 +1192,26 @@ impl WorkbenchApp {
             .read(cx)
             .active_target()
             .map(str::to_owned)
+    }
+
+    pub fn sidebar_sessions(&self, cx: &App) -> Vec<ConnectSession> {
+        self.sidebar.read(cx).sessions().to_vec()
+    }
+
+    pub fn resolved_tab_accent_hex(&self, tab_id: &str, cx: &App) -> Option<u32> {
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        if let Some(sess) = self
+            .sessions
+            .iter()
+            .find(|s| s.connection_id() == tab.connection_id)
+        {
+            return Some(sess.accent_hex());
+        }
+        match &tab.content {
+            WorkTabContent::PgData(grid) => Some(grid.read(cx).accent_hex()),
+            WorkTabContent::Redis(view) => Some(view.read(cx).accent_hex()),
+            WorkTabContent::PgSql(_) => None,
+        }
     }
 
     pub fn open_edit_profile_modal(
@@ -1394,6 +1500,10 @@ impl WorkbenchApp {
         cx: &mut Context<Self>,
     ) {
         let mut updated_meta: HashMap<String, (String, bool, u32)> = HashMap::new();
+        let mut drifted_connections: HashSet<String> = HashSet::new();
+        let mut newly_drifted = false;
+        let mut any_changed = false;
+
         for session in &mut self.sessions {
             let Some(pid) = session.profile_id() else {
                 continue;
@@ -1401,86 +1511,144 @@ impl WorkbenchApp {
             let Some(profile) = updated_profiles.iter().find(|p| p.id() == pid) else {
                 continue;
             };
+            let saved_endpoint = ConnectionEndpoint::from_saved_profile(&profile.profile);
             match session {
                 ConnectSession::Postgres {
                     connection_id,
                     profile_name,
                     is_production,
                     accent_hex,
+                    endpoint,
+                    reconnect_required,
                     info,
                     ..
                 } => {
-                    *profile_name = profile.name().to_owned();
-                    *is_production = profile.is_production;
-                    *accent_hex = profile.accent_hex;
-                    updated_meta.insert(
-                        connection_id.clone(),
-                        (
-                            format!("{} / {}", profile_name, info.database),
-                            *is_production,
-                            *accent_hex,
-                        ),
-                    );
+                    if *endpoint == saved_endpoint {
+                        *profile_name = profile.name().to_owned();
+                        *is_production = profile.is_production;
+                        *accent_hex = profile.accent_hex;
+                        *reconnect_required = false;
+                        updated_meta.insert(
+                            connection_id.clone(),
+                            (
+                                format!("{} / {}", profile_name, info.database),
+                                *is_production,
+                                *accent_hex,
+                            ),
+                        );
+                        any_changed = true;
+                    } else {
+                        if !*reconnect_required {
+                            newly_drifted = true;
+                        }
+                        *reconnect_required = true;
+                        drifted_connections.insert(connection_id.clone());
+                        any_changed = true;
+                    }
                 }
                 ConnectSession::Redis {
                     connection_id,
                     profile_name,
                     is_production,
                     accent_hex,
+                    endpoint,
+                    reconnect_required,
                     info,
                     ..
                 } => {
-                    *profile_name = profile.name().to_owned();
-                    *is_production = profile.is_production;
-                    *accent_hex = profile.accent_hex;
-                    updated_meta.insert(
-                        connection_id.clone(),
-                        (
-                            format!("{} / db{}", profile_name, info.db),
-                            *is_production,
-                            *accent_hex,
-                        ),
-                    );
+                    if *endpoint == saved_endpoint {
+                        *profile_name = profile.name().to_owned();
+                        *is_production = profile.is_production;
+                        *accent_hex = profile.accent_hex;
+                        *reconnect_required = false;
+                        updated_meta.insert(
+                            connection_id.clone(),
+                            (
+                                format!("{} / db{}", profile_name, info.db),
+                                *is_production,
+                                *accent_hex,
+                            ),
+                        );
+                        any_changed = true;
+                    } else {
+                        if !*reconnect_required {
+                            newly_drifted = true;
+                        }
+                        *reconnect_required = true;
+                        drifted_connections.insert(connection_id.clone());
+                        any_changed = true;
+                    }
                 }
             }
         }
 
-        if !updated_meta.is_empty() {
+        if any_changed {
             for tab in &self.tabs {
-                let Some((target_label, is_production, accent_hex)) =
+                if let Some((target_label, is_production, accent_hex)) =
                     updated_meta.get(&tab.connection_id)
-                else {
-                    continue;
-                };
-                match &tab.content {
-                    WorkTabContent::PgSql(editor) => {
-                        if !editor.read(cx).is_disconnected() {
-                            let label = target_label.clone();
-                            let is_prod = *is_production;
-                            editor.update(cx, |ed, cx| {
-                                ed.update_session_metadata(label, is_prod, cx);
-                            });
+                {
+                    match &tab.content {
+                        WorkTabContent::PgSql(editor) => {
+                            if !editor.read(cx).is_disconnected() {
+                                let label = target_label.clone();
+                                let is_prod = *is_production;
+                                editor.update(cx, |ed, cx| {
+                                    ed.update_session_metadata(label, is_prod, cx);
+                                });
+                            }
+                        }
+                        WorkTabContent::PgData(grid) => {
+                            if !grid.read(cx).is_disconnected() {
+                                let is_prod = *is_production;
+                                let accent = *accent_hex;
+                                grid.update(cx, |g, cx| {
+                                    g.update_session_metadata(is_prod, accent, cx);
+                                });
+                            }
+                        }
+                        WorkTabContent::Redis(view) => {
+                            if !view.read(cx).is_disconnected() {
+                                let is_prod = *is_production;
+                                let accent = *accent_hex;
+                                view.update(cx, |v, cx| {
+                                    v.update_session_metadata(is_prod, accent, cx);
+                                });
+                            }
                         }
                     }
-                    WorkTabContent::PgData(grid) => {
-                        if !grid.read(cx).is_disconnected() {
-                            let is_prod = *is_production;
-                            let accent = *accent_hex;
-                            grid.update(cx, |g, cx| {
-                                g.update_session_metadata(is_prod, accent, cx);
-                            });
+                } else if drifted_connections.contains(&tab.connection_id) {
+                    match &tab.content {
+                        WorkTabContent::PgSql(editor) => {
+                            if !editor.read(cx).is_disconnected() {
+                                editor.update(cx, |ed, cx| {
+                                    ed.set_reconnect_required(true, cx);
+                                });
+                            }
                         }
-                    }
-                    WorkTabContent::Redis(view) => {
-                        if !view.read(cx).is_disconnected() {
-                            let is_prod = *is_production;
-                            let accent = *accent_hex;
-                            view.update(cx, |v, cx| {
-                                v.update_session_metadata(is_prod, accent, cx);
-                            });
+                        WorkTabContent::PgData(grid) => {
+                            if !grid.read(cx).is_disconnected() {
+                                grid.update(cx, |g, cx| {
+                                    g.set_reconnect_required(true, cx);
+                                });
+                            }
+                        }
+                        WorkTabContent::Redis(view) => {
+                            if !view.read(cx).is_disconnected() {
+                                view.update(cx, |v, cx| {
+                                    v.set_reconnect_required(true, cx);
+                                });
+                            }
                         }
                     }
                 }
+            }
+            if newly_drifted
+                || (!drifted_connections.is_empty()
+                    && matches!(self.banner, None | Some(WorkbenchBanner::Info(_))))
+            {
+                self.banner = Some(WorkbenchBanner::Warning(
+                    PROFILE_ENDPOINT_CHANGED_WARNING.into(),
+                ));
             }
             self.sync_sidebar_sessions(cx);
         }
@@ -1740,6 +1908,10 @@ impl WorkbenchApp {
             self.reject_due_to_applying(cx);
             return;
         }
+        if self.has_in_flight_redis_ops_for_connection(&connection_id, cx) {
+            self.reject_due_to_redis_ops(cx);
+            return;
+        }
         let switch_gen = self.bump_session_generation(&connection_id);
         self.set_connection_switching(&connection_id, true, switch_gen, window, cx);
 
@@ -1752,9 +1924,16 @@ impl WorkbenchApp {
                 keys,
                 cursor,
                 has_more,
+                keys_stale,
                 ..
             } if cid == &connection_id => {
-                let saved = (info.db, std::mem::take(keys), *cursor, *has_more);
+                let saved = (
+                    info.db,
+                    std::mem::take(keys),
+                    *cursor,
+                    *has_more,
+                    *keys_stale,
+                );
                 *cursor = 0;
                 *has_more = false;
                 Some(saved)
@@ -1864,14 +2043,20 @@ impl WorkbenchApp {
                     }
                     Err(err) => {
                         if !err.disconnected
-                            && let Some((previous_db, saved_keys, saved_cursor, saved_has_more)) =
-                                prev_redis_state
+                            && let Some((
+                                previous_db,
+                                saved_keys,
+                                saved_cursor,
+                                saved_has_more,
+                                saved_keys_stale,
+                            )) = prev_redis_state
                         {
                             if let Some(actual_db) = observed_redis_db
                                 && actual_db != previous_db
                             {
                                 // SELECT succeeded before SCAN/TYPE failed: transition session and
-                                // tabs to actual_db with empty keys so the user can retry scanning.
+                                // tabs to actual_db with empty keys and mark keys_stale = true so
+                                // Sidebar shows a retryable failure notice instead of "0 keys".
                                 let mut dbs = (0..16).collect::<Vec<_>>();
                                 if let Some(ConnectSession::Redis {
                                     info,
@@ -1879,6 +2064,7 @@ impl WorkbenchApp {
                                     keys,
                                     cursor,
                                     has_more,
+                                    keys_stale,
                                     ..
                                 }) = app
                                     .sessions
@@ -1891,6 +2077,7 @@ impl WorkbenchApp {
                                     keys.clear();
                                     *cursor = 0;
                                     *has_more = false;
+                                    *keys_stale = true;
                                     dbs = databases.clone();
                                 }
                                 app.switching_connections.remove(&connection_id);
@@ -1928,6 +2115,7 @@ impl WorkbenchApp {
                                 keys,
                                 cursor,
                                 has_more,
+                                keys_stale,
                                 ..
                             }) = app
                                 .sessions
@@ -1937,6 +2125,7 @@ impl WorkbenchApp {
                                 *keys = saved_keys;
                                 *cursor = saved_cursor;
                                 *has_more = saved_has_more;
+                                *keys_stale = saved_keys_stale;
                                 app.sync_sidebar_sessions(cx);
                             }
                         }
@@ -2266,12 +2455,14 @@ impl WorkbenchApp {
                     connection_id,
                     profile_name,
                     is_production,
+                    reconnect_required,
                     info,
                     ..
                 } => Some(PgRebindTarget {
                     connection_id: connection_id.clone(),
                     label: format!("{profile_name} / {}", info.database),
                     is_production: *is_production,
+                    reconnect_required: *reconnect_required,
                 }),
                 ConnectSession::Redis { .. } => None,
             })
@@ -2657,6 +2848,43 @@ impl WorkbenchApp {
                         );
                     }
                 }
+                RedisBrowserEvent::KeysRefreshed {
+                    connection_id,
+                    db,
+                    keys,
+                    cursor,
+                    has_more,
+                    total_db_keys,
+                    generation,
+                } => {
+                    if this.current_session_generation(&connection_id) == generation {
+                        let mut updated = false;
+                        if let Some(ConnectSession::Redis {
+                            info,
+                            keys: sess_keys,
+                            cursor: sess_cursor,
+                            has_more: sess_has_more,
+                            keys_stale,
+                            ..
+                        }) = this
+                            .sessions
+                            .iter_mut()
+                            .find(|s| s.connection_id() == connection_id)
+                            && info.db == db
+                        {
+                            *sess_keys = keys;
+                            *sess_cursor = cursor;
+                            *sess_has_more = has_more;
+                            info.db_size = total_db_keys;
+                            *keys_stale = false;
+                            updated = true;
+                        }
+                        if updated {
+                            this.sync_sidebar_sessions(cx);
+                            cx.notify();
+                        }
+                    }
+                }
             },
         ));
         self.tabs.push(WorkTab {
@@ -2726,7 +2954,7 @@ impl WorkbenchApp {
         cx.notify();
     }
 
-    fn collect_finder_items(&self, query: &str) -> Vec<FinderItem> {
+    pub fn collect_finder_items(&self, query: &str) -> Vec<FinderItem> {
         let needle = query.trim().to_lowercase();
         let mut items = Vec::new();
         for session in &self.sessions {
@@ -2734,6 +2962,8 @@ impl WorkbenchApp {
                 ConnectSession::Postgres {
                     connection_id,
                     profile_name,
+                    is_production,
+                    accent_hex,
                     info,
                     relations,
                     ..
@@ -2752,12 +2982,16 @@ impl WorkbenchApp {
                             schema: Some(rel.schema.clone()),
                             name: rel.name.clone(),
                             kind: rel.kind.clone(),
+                            is_production: *is_production,
+                            accent_hex: Some(*accent_hex),
                         });
                     }
                 }
                 ConnectSession::Redis {
                     connection_id,
                     profile_name,
+                    is_production,
+                    accent_hex,
                     info,
                     keys,
                     ..
@@ -2775,6 +3009,8 @@ impl WorkbenchApp {
                             schema: None,
                             name: key.key.clone(),
                             kind: "key".into(),
+                            is_production: *is_production,
+                            accent_hex: Some(*accent_hex),
                         });
                     }
                 }
@@ -3122,6 +3358,19 @@ impl WorkbenchApp {
                                             .child("▲ 운영"),
                                     )
                                 })
+                                .when(sess.reconnect_required(), |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(4.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(palette.dirty_bg)
+                                            .text_color(palette.dirty_fg)
+                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("재연결 필요"),
+                                    )
+                                })
                                 .when(sess.ssh_tunnel(), |row| {
                                     row.child(
                                         div()
@@ -3184,9 +3433,33 @@ impl WorkbenchApp {
                                     WorkTabContent::PgData(grid) => grid.read(cx).is_disconnected(),
                                     WorkTabContent::Redis(view) => view.read(cx).is_disconnected(),
                                 };
-                                let accent = match tab.engine {
-                                    EngineKind::Postgres => palette.pg_color,
-                                    EngineKind::Redis => palette.redis_color,
+                                let (session_accent_hex, is_tab_production) = self
+                                    .sessions
+                                    .iter()
+                                    .find(|s| s.connection_id() == tab.connection_id)
+                                    .map(|s| (Some(s.accent_hex()), s.is_production()))
+                                    .unwrap_or_else(|| match &tab.content {
+                                        WorkTabContent::PgData(grid) => {
+                                            let g = grid.read(cx);
+                                            (Some(g.accent_hex()), g.is_production())
+                                        }
+                                        WorkTabContent::Redis(view) => {
+                                            let v = view.read(cx);
+                                            (Some(v.accent_hex()), v.is_production())
+                                        }
+                                        WorkTabContent::PgSql(ed) => {
+                                            (None, ed.read(cx).is_production())
+                                        }
+                                    });
+                                let accent: Hsla = if let Some(hex) = session_accent_hex {
+                                    rgb(hex).into()
+                                } else if is_tab_production {
+                                    palette.prod_fg
+                                } else {
+                                    match tab.engine {
+                                        EngineKind::Postgres => palette.pg_color,
+                                        EngineKind::Redis => palette.redis_color,
+                                    }
                                 };
                                 let badge_bg = match tab.badge {
                                     "V" => palette.pg_view_bg,
@@ -3226,6 +3499,13 @@ impl WorkbenchApp {
                                         cx.listener(move |this, _, _, cx| {
                                             this.select_tab(&tid_sel, cx);
                                         }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded(px(99.))
+                                            .bg(accent),
                                     )
                                     .child(
                                         div()
@@ -3407,6 +3687,8 @@ impl WorkbenchApp {
                                 let label = item.label.clone();
                                 let subtitle = item.subtitle.clone();
                                 let badge = item.badge.clone();
+                                let is_production = item.is_production;
+                                let accent_hex = item.accent_hex;
                                 h_flex()
                                     .id(("finder-item", ix))
                                     .px_2p5()
@@ -3430,6 +3712,8 @@ impl WorkbenchApp {
                                                     schema: item.schema.clone(),
                                                     name: item.name.clone(),
                                                     kind: item.kind.clone(),
+                                                    is_production: item.is_production,
+                                                    accent_hex: item.accent_hex,
                                                 },
                                                 window,
                                                 cx,
@@ -3440,6 +3724,16 @@ impl WorkbenchApp {
                                         h_flex()
                                             .items_center()
                                             .gap_2()
+                                            .when_some(accent_hex, |row, hex| {
+                                                let dot_color: Hsla = rgb(hex).into();
+                                                row.child(
+                                                    div()
+                                                        .w(px(6.))
+                                                        .h(px(6.))
+                                                        .rounded(px(99.))
+                                                        .bg(dot_color),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .px(px(5.))
@@ -3470,10 +3764,30 @@ impl WorkbenchApp {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(palette.text_muted)
-                                            .child(subtitle),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(is_production, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(3.))
+                                                        .bg(palette.prod_bg)
+                                                        .border_1()
+                                                        .border_color(palette.prod_fg.opacity(0.45))
+                                                        .text_color(palette.prod_fg)
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child("▲ 운영 PROD"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_muted)
+                                                    .child(subtitle),
+                                            ),
                                     )
                             })),
                     ),
@@ -4158,30 +4472,41 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        let views = vcx.update(|_, cx| wb.read(cx).redis_views());
-        let browser_tab = views[0].clone();
-        let console_tab = views[1].clone();
+        let (browser_tab, weak_console) = {
+            let mut views = vcx.update(|_, cx| wb.read(cx).redis_views());
+            assert_eq!(views.len(), 2);
+            let console_tab = views.pop().unwrap();
+            let browser_tab = views.pop().unwrap();
+            let weak_console = console_tab.downgrade();
 
-        vcx.update(|window, cx| {
-            let ta = console_tab.read(cx).console_input_state();
-            ta.update(cx, |s, cx| s.set_value("SELECT 1", window, cx));
-            console_tab.update(cx, |v, cx| v.execute_console(window, cx));
-        });
+            vcx.update(|window, cx| {
+                let ta = console_tab.read(cx).console_input_state();
+                ta.update(cx, |s, cx| s.set_value("SELECT 1", window, cx));
+                console_tab.update(cx, |v, cx| v.execute_console(window, cx));
+            });
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
-            vcx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(entered.load(Ordering::SeqCst));
-        assert!(vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis")));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(entered.load(Ordering::SeqCst));
+            assert!(vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis")));
 
-        // Remove the executing console tab mid-flight to verify WorkbenchApp still owns
-        // reconciliation and propagates DB 1 to the remaining sibling tab.
-        vcx.update(|_, cx| {
-            wb.update(cx, |app, cx| app.close_tab_immediately(&console_tab_id, cx));
-        });
-        drop(console_tab);
+            // Remove the executing console tab mid-flight and drop every local strong reference
+            // so weak_console genuinely expires before the delayed SELECT 1 completes.
+            vcx.update(|_, cx| {
+                wb.update(cx, |app, cx| app.close_tab_immediately(&console_tab_id, cx));
+            });
+            drop(console_tab);
+            drop(views);
+            (browser_tab, weak_console)
+        };
+        vcx.run_until_parked();
+        assert!(
+            weak_console.upgrade().is_none(),
+            "console_tab entity must be dropped before releasing delayed SELECT 1"
+        );
 
         release.notify_one();
         let deadline = Instant::now() + Duration::from_secs(5);
