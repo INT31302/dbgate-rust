@@ -151,6 +151,12 @@ TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --note
 
 Upload the files from `src-tauri/target/release/bundle/release-assets/` to a GitHub Release so existing installations can discover the update.
 
+### GitHub Actions
+
+Pull requests to `main` and pushes to `main` run the web build and Rust tests on macOS. To prepare an Apple Silicon release, store the contents of the existing updater key in the Actions secret `TAURI_SIGNING_PRIVATE_KEY`. For an encrypted key, also set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+Push a tag matching both package versions (for example, `v0.1.1`). After tests pass, the workflow attaches the DMG, updater archive, signature and `latest.json` to a draft GitHub Release. Review the assets and publish the draft to make the update available.
+
 </details>
 
 ---
