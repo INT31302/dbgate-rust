@@ -10,6 +10,7 @@
   import { locale, t, toggleLocale } from './i18n.js';
   import {
     buildTreeGroups,
+    canSaveGuardedTab,
     computeContainerOrders,
     countPgDirtyChanges,
     DEFAULT_PG_SQL,
@@ -18,6 +19,7 @@
     invokeTauri,
     isMacPlatform,
     isSameReconnectTarget,
+    migrateTabsOnReconnect,
     normalizeError,
     quoteIdent,
     reconcileRedisDbChange,
@@ -29,6 +31,7 @@
     scriptMayChangeRedisDb,
     sortFolders,
     sortProfiles,
+    tabDatabaseLabel,
   } from './ipc.js';
 
   import { connectionColor, connectionName, loadAppearance, saveAppearance } from './connectionAppearance.js';
@@ -232,14 +235,12 @@
         const owner = getSession(tab.connectionId);
         if (!owner || tab.busy) return false;
         const input = tab.type === 'redis-key' ? redisSaveInput(tab) : pgChanges(tab);
-        const staleRedisTab = tab.type === 'redis-key' && tab.db !== owner.info?.db;
-        const stalePgTab = tab.type === 'pg-preview' && tab.database !== owner.info?.database;
         const action = await new Promise(resolve => {
           guard = {
             resolve,
             tab,
             owner,
-            canSave: Boolean(input) && !owner.sessionLost && !staleRedisTab && !stalePgTab,
+            canSave: canSaveGuardedTab(tab, owner, input),
             saving: false,
           };
         });
@@ -1104,10 +1105,6 @@
   $: tabGroups = groupWorkTabs(workTabs, sessions);
   $: activeGroup = tabGroups.find(group => group.owner.id === activeWorkTab?.connectionId);
 
-  function databaseLabel(owner) {
-    return owner.engine === 'redis' ? 'db' + owner.info.db : owner.info.database;
-  }
-
   function selectGroup(connectionId) {
     const recent = orderedMruTabs().find(tab => tab.connectionId === connectionId);
     if (recent) selectWorkTab(recent.id);
@@ -1261,7 +1258,7 @@
 
   function workTabTitle(tab, owner, currentLang) {
     if (!owner) return tab.id;
-    return connectionName(owner) + ' / ' + databaseLabel(owner) + ' · ' + tabLabel(tab, currentLang);
+    return connectionName(owner) + ' / ' + tabDatabaseLabel(tab, owner) + ' · ' + tabLabel(tab, currentLang);
   }
 
   function tabLabel(tab, currentLang) {
@@ -1396,37 +1393,7 @@
       const oldId = oldSession.id;
       sessions = sessions.map(s => (s.id === oldId ? nextSession : s));
 
-      const migrated = [];
-      let firstMigratedId = null;
-      for (const tab of workTabs) {
-        if (tab.connectionId !== oldId) {
-          migrated.push(tab);
-          continue;
-        }
-        if (tab.type === 'pg-preview' && (!sameTarget || tab.database !== response.info.database)) {
-          continue;
-        }
-        if (tab.type === 'redis-key' && (!sameTarget || tab.db !== response.info.db)) {
-          continue;
-        }
-        const staleResultReset = !sameTarget
-          ? tab.type === 'pg-query'
-            ? { result: null, elapsed: 0, sourceMeta: null }
-            : tab.type === 'redis-console'
-              ? { commandResult: null, elapsed: 0, sourceMeta: null }
-              : {}
-          : {};
-        const nextTab = {
-          ...tab,
-          ...staleResultReset,
-          connectionId: id,
-          busy: '',
-          error: null,
-          ...(tab.type === 'pg-preview' ? { dataError: null, ddlError: null } : {}),
-        };
-        if (!firstMigratedId) firstMigratedId = nextTab.id;
-        migrated.push(nextTab);
-      }
+      let { migrated, firstMigratedId } = migrateTabsOnReconnect(oldSession, response, workTabs);
 
       if (!firstMigratedId) {
         const seq = nextSession.nextTabSeq;
@@ -2857,7 +2824,8 @@
               {#each tabGroups as group (group.owner.id)}
                 {@const owner = group.owner}
                 {@const selected = owner.id === activeGroup.owner.id}
-                {@const label = connectionName(owner) + ' / ' + databaseLabel(owner)}
+                {@const ownerDb = tabDatabaseLabel(null, owner)}
+                {@const label = connectionName(owner) + ' / ' + ownerDb}
                 {@const dirty = group.tabs.some(hasChanges)}
                 <button
                   type="button"
@@ -2876,7 +2844,7 @@
                   {#if owner.production}<span class="prod">⚠ {t(lang, 'ux.production')}</span>{/if}
                   {#if owner.info.sshTunnel}<span class="ssh-mini">SSH</span>{/if}
                   <span class="alias">{connectionName(owner)}</span>
-                  <span class="db-name">{databaseLabel(owner)}</span>
+                  <span class="db-name">{ownerDb}</span>
                   <span class="tab-count" data-testid="WorkbenchShell_groupCount">{group.tabs.length}</span>
                   {#if !selected && dirty}
                     <span
@@ -2904,6 +2872,9 @@
               {#each activeGroup.tabs as tab (tab.id)}
                 {@const owner = activeGroup.owner}
                 {@const isActive = activeWorkTabId === tab.id}
+                {@const tabDb = tabDatabaseLabel(tab, owner)}
+                {@const ownerDb = tabDatabaseLabel(null, owner)}
+                {@const isDifferentDb = Boolean(tabDb && tabDb !== ownerDb)}
                 {@const title = workTabTitle(tab, owner, lang)}
                 {@const tabBusy = Boolean(tab.busy) || owner.busy === 'switch_database' || owner.busy === 'disconnect'}
                 <div
@@ -2933,6 +2904,9 @@
                       </span>
                     {:else if tab.type === 'redis-key'}
                       <span class="kind-mini key">{t(lang, 'shell.tabKeyBadge')}</span>
+                    {/if}
+                    {#if isDifferentDb}
+                      <span class="kind-mini stale-db" data-testid="WorkbenchShell_tabDb">{tabDb}</span>
                     {/if}
                     <span class="work-tab-label">{tabLabel(tab, lang)}</span>
                     {#if hasChanges(tab)}
@@ -3669,6 +3643,10 @@
   .kind-mini.key {
     background: #20392c;
     color: #8ae5c1;
+  }
+  .kind-mini.stale-db {
+    background: #3d2e1b;
+    color: #f5b95b;
   }
   .work-tab-label {
     white-space: nowrap;

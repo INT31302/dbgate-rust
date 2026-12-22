@@ -6,6 +6,7 @@ import {
   ERROR_KINDS,
   buildPgTableChangesInput,
   buildTreeGroups,
+  canSaveGuardedTab,
   computeContainerOrders,
   countPgDirtyChanges,
   ensurePgDatabases,
@@ -21,6 +22,7 @@ import {
   isLocalHost,
   isMacPlatform,
   isSameReconnectTarget,
+  migrateTabsOnReconnect,
   normalizeError,
   quoteIdent,
   reconcileRedisDbChange,
@@ -37,10 +39,11 @@ import {
   sslCertIndicators,
   sslCertSummaryTooltip,
   sslModeTitle,
+  tabDatabaseLabel,
   tlsStatusTooltip,
 } from '../../src/ipc.js';
 import { setLocale } from '../../src/i18n.js';
-import { hasChanges } from '../../src/workspaceChanges.js';
+import { hasChanges, redisSaveInput } from '../../src/workspaceChanges.js';
 
 const origWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
 const origNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -780,5 +783,372 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
       findTabsDroppedOnReconnect(redisDb0Session, redisDb0Incoming, redisDb0Tabs).map(tab => tab.id),
       ['k-db1'],
     );
+  });
+
+  test('tabDatabaseLabel and canSaveGuardedTab reflect each tab bound DB for Redis and PostgreSQL', () => {
+    const redisOwnerDb1 = {
+      id: 'r-1',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 1 },
+      sessionLost: false,
+    };
+    const redisTabDb0 = {
+      id: 'k-0',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 0,
+      key: 'shared:key',
+      redisDraft: { stringDraft: 'db0 edit' },
+    };
+    const redisTabDb1 = {
+      id: 'k-1',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 1,
+      key: 'shared:key',
+      redisDraft: { stringDraft: 'db1 edit' },
+    };
+    const redisConsole = { id: 'c-1', connectionId: 'r-1', type: 'redis-console' };
+
+    assert.equal(tabDatabaseLabel(redisTabDb0, redisOwnerDb1), 'db0');
+    assert.equal(tabDatabaseLabel(redisTabDb1, redisOwnerDb1), 'db1');
+    assert.equal(tabDatabaseLabel(redisConsole, redisOwnerDb1), 'db1');
+    assert.equal(tabDatabaseLabel(null, redisOwnerDb1), 'db1');
+    assert.equal(tabDatabaseLabel({ type: 'redis-key', db: null }, redisOwnerDb1), 'db1');
+    assert.equal(tabDatabaseLabel(null, { engine: 'redis', info: {} }), 'db0');
+
+    // Stale DB 0 Redis draft cannot be saved directly (forces Review/Discard); active DB 1 draft can
+    assert.equal(canSaveGuardedTab(redisTabDb0, redisOwnerDb1, redisSaveInput(redisTabDb0)), false);
+    assert.equal(canSaveGuardedTab(redisTabDb1, redisOwnerDb1, redisSaveInput(redisTabDb1)), true);
+    assert.equal(
+      canSaveGuardedTab(redisTabDb1, { ...redisOwnerDb1, sessionLost: true }, redisSaveInput(redisTabDb1)),
+      false,
+    );
+    assert.equal(canSaveGuardedTab(redisTabDb1, redisOwnerDb1, null), false);
+
+    // PostgreSQL preview tabs report their own bound database and block saving when mismatched
+    const pgOwnerAppB = {
+      id: 'pg-1',
+      engine: 'postgres',
+      info: { host: 'db.local', port: 5432, database: 'app_b' },
+      sessionLost: false,
+    };
+    const pgTabAppA = { id: 'p-a', connectionId: 'pg-1', type: 'pg-preview', database: 'app_a' };
+    const pgTabAppB = { id: 'p-b', connectionId: 'pg-1', type: 'pg-preview', database: 'app_b' };
+    const pgQuery = { id: 'q-1', connectionId: 'pg-1', type: 'pg-query' };
+
+    assert.equal(tabDatabaseLabel(pgTabAppA, pgOwnerAppB), 'app_a');
+    assert.equal(tabDatabaseLabel(pgTabAppB, pgOwnerAppB), 'app_b');
+    assert.equal(tabDatabaseLabel(pgQuery, pgOwnerAppB), 'app_b');
+    assert.equal(tabDatabaseLabel(null, pgOwnerAppB), 'app_b');
+    assert.equal(tabDatabaseLabel({ type: 'pg-preview', database: '' }, pgOwnerAppB), 'app_b');
+    assert.equal(tabDatabaseLabel(null, null), '');
+
+    assert.equal(canSaveGuardedTab(pgTabAppA, pgOwnerAppB, { updates: [{}] }), false);
+    assert.equal(canSaveGuardedTab(pgTabAppB, pgOwnerAppB, { updates: [{}] }), true);
+    assert.equal(
+      canSaveGuardedTab(pgTabAppB, { ...pgOwnerAppB, sessionLost: true }, { updates: [{}] }),
+      false,
+    );
+  });
+
+  test('end-to-end Redis DB 0 dirty draft -> SELECT 1 -> same-name DB 1 key -> reconnect guard and migration flow', () => {
+    const initialSession = {
+      id: 'conn-1',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 0, dbSize: 4 },
+      databases: [0, 1],
+      keys: [
+        { key: 'shared:key', keyType: 'string', ttlSeconds: null },
+        { key: 'db0:clean', keyType: 'string', ttlSeconds: null },
+      ],
+      cursor: 0,
+      hasMore: false,
+      pattern: '*',
+      typeFilter: 'all',
+      busy: '',
+      scanSeq: 1,
+      error: null,
+      sessionLost: false,
+    };
+
+    const initialTabs = [
+      {
+        id: 't-console',
+        connectionId: 'conn-1',
+        type: 'redis-console',
+        commandText: 'SELECT 1',
+        commandResult: { formatted: 'OK' },
+        elapsed: 12,
+        sourceMeta: { type: 'console' },
+        busy: 'exec',
+        error: { kind: 'connection_closed', message: 'lost' },
+      },
+      {
+        id: 't-db0-dirty',
+        connectionId: 'conn-1',
+        type: 'redis-key',
+        db: 0,
+        key: 'shared:key',
+        redisDraft: { stringDraft: 'unsaved db0 value' },
+        saveMessage: null,
+        error: null,
+      },
+      {
+        id: 't-db0-clean',
+        connectionId: 'conn-1',
+        type: 'redis-key',
+        db: 0,
+        key: 'db0:clean',
+        redisDraft: null,
+      },
+      {
+        id: 't-other-conn',
+        connectionId: 'conn-2',
+        type: 'redis-key',
+        db: 0,
+        key: 'other:key',
+        redisDraft: { stringDraft: 'other connection draft' },
+      },
+    ];
+
+    // 1. Console runs SELECT 1 -> session switches to DB 1; clean DB 0 tab closes, dirty DB 0 tab remains bound to db 0.
+    const afterSelect1 = reconcileRedisDbChange(initialSession, initialTabs, 1, {
+      originConsoleTabId: 't-console',
+      hasTabChanges: hasChanges,
+    });
+    assert.equal(afterSelect1.changed, true);
+    assert.equal(afterSelect1.session.info.db, 1);
+
+    // 2. User opens the same-name key on active DB 1 with an unsaved edit.
+    const tabsBeforeReconnect = [
+      ...afterSelect1.workTabs,
+      {
+        id: 't-db1-dirty',
+        connectionId: 'conn-1',
+        type: 'redis-key',
+        db: 1,
+        key: 'shared:key',
+        redisDraft: { stringDraft: 'unsaved db1 value' },
+        busy: 'load',
+        error: { kind: 'connection_closed', message: 'lost' },
+      },
+    ];
+
+    const priorSession = afterSelect1.session;
+    const incomingSameDb1 = {
+      connectionId: 'conn-reconnected',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 1, dbSize: 1 },
+    };
+
+    // 3. Reconnect guard identifies ONLY the stale DB 0 draft tab, labels it as db0 (not db1), and disables Save.
+    const tabsToProtect = findTabsDroppedOnReconnect(priorSession, incomingSameDb1, tabsBeforeReconnect);
+    assert.deepEqual(
+      tabsToProtect.map(tab => tab.id),
+      ['t-db0-dirty'],
+    );
+    const guardedTab = tabsToProtect[0];
+    const activeDb1Tab = tabsBeforeReconnect.find(tab => tab.id === 't-db1-dirty');
+    assert.equal(tabDatabaseLabel(guardedTab, priorSession), 'db0');
+    assert.equal(tabDatabaseLabel(activeDb1Tab, priorSession), 'db1');
+    assert.equal(canSaveGuardedTab(guardedTab, priorSession, redisSaveInput(guardedTab)), false);
+    assert.equal(canSaveGuardedTab(activeDb1Tab, priorSession, redisSaveInput(activeDb1Tab)), true);
+
+    // 4. Cancel or Review aborts handleConnected before migration, keeping prior session and all tabs intact.
+    const snapshotSession = structuredClone(priorSession);
+    const snapshotTabs = structuredClone(tabsBeforeReconnect);
+    const runReconnectGuardOutcome = action => {
+      if (action === 'cancel' || action === 'review') {
+        return {
+          accepted: false,
+          session: priorSession,
+          workTabs: tabsBeforeReconnect,
+          activeWorkTabId: action === 'review' ? guardedTab.id : 't-db1-dirty',
+        };
+      }
+      const { migrated, firstMigratedId } = migrateTabsOnReconnect(
+        priorSession,
+        incomingSameDb1,
+        tabsBeforeReconnect,
+      );
+      return {
+        accepted: true,
+        session: { ...priorSession, id: incomingSameDb1.connectionId, info: incomingSameDb1.info },
+        workTabs: migrated,
+        firstMigratedId,
+      };
+    };
+
+    for (const abortAction of ['cancel', 'review']) {
+      const aborted = runReconnectGuardOutcome(abortAction);
+      assert.equal(aborted.accepted, false);
+      assert.deepEqual(aborted.session, snapshotSession);
+      assert.deepEqual(aborted.workTabs, snapshotTabs);
+      if (abortAction === 'review') {
+        assert.equal(aborted.activeWorkTabId, 't-db0-dirty');
+      }
+    }
+
+    // 5. Accepting Discard drops ONLY the DB 0 draft tab and migrates ONLY the DB 1 tab + console tab to the new connectionId.
+    const accepted = runReconnectGuardOutcome('discard');
+    assert.equal(accepted.accepted, true);
+    assert.equal(accepted.firstMigratedId, 't-console');
+    assert.deepEqual(
+      accepted.workTabs.map(tab => ({ id: tab.id, connectionId: tab.connectionId })),
+      [
+        { id: 't-console', connectionId: 'conn-reconnected' },
+        { id: 't-other-conn', connectionId: 'conn-2' },
+        { id: 't-db1-dirty', connectionId: 'conn-reconnected' },
+      ],
+    );
+
+    const migratedConsole = accepted.workTabs.find(tab => tab.id === 't-console');
+    const migratedDb1 = accepted.workTabs.find(tab => tab.id === 't-db1-dirty');
+    const untouchedOther = accepted.workTabs.find(tab => tab.id === 't-other-conn');
+    assert.deepEqual(migratedConsole.commandResult, { formatted: 'OK' });
+    assert.equal(migratedConsole.busy, '');
+    assert.equal(migratedConsole.error, null);
+    assert.equal(migratedDb1.db, 1);
+    assert.equal(migratedDb1.key, 'shared:key');
+    assert.deepEqual(migratedDb1.redisDraft, { stringDraft: 'unsaved db1 value' });
+    assert.equal(migratedDb1.busy, '');
+    assert.equal(migratedDb1.error, null);
+    assert.deepEqual(untouchedOther, snapshotTabs.find(tab => tab.id === 't-other-conn'));
+  });
+
+  test('migrateTabsOnReconnect handles different-target resets, PostgreSQL preview cleanup, and empty migration results', () => {
+    // Redis different-target reconnect drops all key tabs and resets console results while keeping commandText
+    const redisPrior = {
+      id: 'r-1',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 1 },
+    };
+    const redisTabs = [
+      {
+        id: 'rc-1',
+        connectionId: 'r-1',
+        type: 'redis-console',
+        commandText: 'GET foo',
+        commandResult: { formatted: '"bar"' },
+        elapsed: 9,
+        sourceMeta: { type: 'console' },
+        busy: 'exec',
+        error: { kind: 'connection_closed' },
+      },
+      { id: 'rk-1', connectionId: 'r-1', type: 'redis-key', db: 1, key: 'foo' },
+      { id: 'other-1', connectionId: 'r-2', type: 'redis-key', db: 0, key: 'keep' },
+    ];
+    const redisDiffIncoming = {
+      connectionId: 'r-new',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 2 },
+    };
+    const redisDiffRes = migrateTabsOnReconnect(redisPrior, redisDiffIncoming, redisTabs);
+    assert.equal(redisDiffRes.firstMigratedId, 'rc-1');
+    assert.deepEqual(
+      redisDiffRes.migrated.map(t => t.id),
+      ['rc-1', 'other-1'],
+    );
+    assert.equal(redisDiffRes.migrated[0].connectionId, 'r-new');
+    assert.equal(redisDiffRes.migrated[0].commandText, 'GET foo');
+    assert.equal(redisDiffRes.migrated[0].commandResult, null);
+    assert.equal(redisDiffRes.migrated[0].elapsed, 0);
+    assert.equal(redisDiffRes.migrated[0].sourceMeta, null);
+    assert.equal(redisDiffRes.migrated[0].busy, '');
+    assert.equal(redisDiffRes.migrated[0].error, null);
+
+    // When all prior-connection tabs are dropped, firstMigratedId is null (signals default tab creation)
+    const onlyKeysRes = migrateTabsOnReconnect(redisPrior, redisDiffIncoming, [redisTabs[1], redisTabs[2]]);
+    assert.equal(onlyKeysRes.firstMigratedId, null);
+    assert.deepEqual(
+      onlyKeysRes.migrated.map(t => t.id),
+      ['other-1'],
+    );
+
+    // PostgreSQL same-target reconnect drops mismatched-DB preview, keeps matching preview (clearing dataError/ddlError) and query results
+    const pgPrior = {
+      id: 'pg-1',
+      engine: 'postgres',
+      info: { host: 'db.local', port: 5432, database: 'app_b' },
+    };
+    const pgTabs = [
+      {
+        id: 'pq-1',
+        connectionId: 'pg-1',
+        type: 'pg-query',
+        sql: 'SELECT 1;',
+        result: { rows: [['1']] },
+        elapsed: 5,
+        sourceMeta: { type: 'query' },
+        busy: 'exec',
+        error: { kind: 'connection_closed' },
+      },
+      {
+        id: 'pp-old',
+        connectionId: 'pg-1',
+        type: 'pg-preview',
+        database: 'app_a',
+        stagedDeletes: ['r1'],
+      },
+      {
+        id: 'pp-cur',
+        connectionId: 'pg-1',
+        type: 'pg-preview',
+        database: 'app_b',
+        stagedDeletes: ['r2'],
+        dataError: { kind: 'connection_closed' },
+        ddlError: { kind: 'connection_closed' },
+        busy: 'load',
+        error: { kind: 'connection_closed' },
+      },
+      { id: 'pp-other', connectionId: 'pg-2', type: 'pg-preview', database: 'app_a' },
+    ];
+    const pgSameIncoming = {
+      connectionId: 'pg-new',
+      engine: 'postgres',
+      info: { host: 'db.local', port: 5432, database: 'app_b' },
+    };
+    const pgSameRes = migrateTabsOnReconnect(pgPrior, pgSameIncoming, pgTabs);
+    assert.equal(pgSameRes.firstMigratedId, 'pq-1');
+    assert.deepEqual(
+      pgSameRes.migrated.map(t => ({ id: t.id, connectionId: t.connectionId })),
+      [
+        { id: 'pq-1', connectionId: 'pg-new' },
+        { id: 'pp-cur', connectionId: 'pg-new' },
+        { id: 'pp-other', connectionId: 'pg-2' },
+      ],
+    );
+    assert.deepEqual(pgSameRes.migrated[0].result, { rows: [['1']] });
+    assert.equal(pgSameRes.migrated[1].dataError, null);
+    assert.equal(pgSameRes.migrated[1].ddlError, null);
+    assert.equal(pgSameRes.migrated[1].busy, '');
+    assert.equal(pgSameRes.migrated[1].error, null);
+    assert.deepEqual(pgSameRes.migrated[1].stagedDeletes, ['r2']);
+
+    // PostgreSQL different-target reconnect drops all previews and resets query result
+    const pgDiffIncoming = {
+      connectionId: 'pg-other-db',
+      engine: 'postgres',
+      info: { host: 'db.local', port: 5432, database: 'app_c' },
+    };
+    const pgDiffRes = migrateTabsOnReconnect(pgPrior, pgDiffIncoming, pgTabs);
+    assert.equal(pgDiffRes.firstMigratedId, 'pq-1');
+    assert.deepEqual(
+      pgDiffRes.migrated.map(t => t.id),
+      ['pq-1', 'pp-other'],
+    );
+    assert.equal(pgDiffRes.migrated[0].sql, 'SELECT 1;');
+    assert.equal(pgDiffRes.migrated[0].result, null);
+    assert.equal(pgDiffRes.migrated[0].elapsed, 0);
+    assert.equal(pgDiffRes.migrated[0].sourceMeta, null);
+
+    // Non-reconnect (null prior) and cross-engine inputs leave tabs intact with null firstMigratedId
+    const nullPriorRes = migrateTabsOnReconnect(null, pgSameIncoming, pgTabs);
+    assert.equal(nullPriorRes.firstMigratedId, null);
+    assert.deepEqual(nullPriorRes.migrated, pgTabs);
+    const crossEngineRes = migrateTabsOnReconnect(pgPrior, redisDiffIncoming, pgTabs);
+    assert.equal(crossEngineRes.firstMigratedId, null);
+    assert.deepEqual(crossEngineRes.migrated, pgTabs);
   });
 });

@@ -389,6 +389,72 @@ export function findTabsDroppedOnReconnect(priorSession, incomingResponse, workT
   });
 }
 
+export function tabDatabaseLabel(tab, owner) {
+  if (tab?.type === 'redis-key' && Number.isInteger(tab.db) && tab.db >= 0) {
+    return `db${tab.db}`;
+  }
+  if (tab?.type === 'pg-preview' && typeof tab.database === 'string' && tab.database) {
+    return tab.database;
+  }
+  if (!owner) return '';
+  return owner.engine === 'redis' ? `db${owner.info?.db ?? 0}` : owner.info?.database || '';
+}
+
+export function canSaveGuardedTab(tab, owner, hasSaveInput) {
+  if (!tab || !owner) return false;
+  return (
+    Boolean(hasSaveInput) &&
+    !owner.sessionLost &&
+    !(tab.type === 'redis-key' && tab.db !== owner.info?.db) &&
+    !(tab.type === 'pg-preview' && tab.database !== owner.info?.database)
+  );
+}
+
+export function migrateTabsOnReconnect(priorSession, incomingResponse, workTabs) {
+  const tabs = Array.isArray(workTabs) ? workTabs : [];
+  if (!priorSession || !incomingResponse || priorSession.engine !== incomingResponse.engine) {
+    return { migrated: [...tabs], firstMigratedId: null };
+  }
+  const oldId = priorSession.id;
+  const nextId = incomingResponse.connectionId;
+  const sameTarget = isSameReconnectTarget(priorSession, incomingResponse);
+  const incomingInfo = incomingResponse.info;
+  const migrated = [];
+  let firstMigratedId = null;
+
+  for (const tab of tabs) {
+    if (!tab || tab.connectionId !== oldId) {
+      migrated.push(tab);
+      continue;
+    }
+    if (tab.type === 'pg-preview' && (!sameTarget || tab.database !== incomingInfo?.database)) {
+      continue;
+    }
+    if (tab.type === 'redis-key' && (!sameTarget || tab.db !== incomingInfo?.db)) {
+      continue;
+    }
+    const staleResultReset = !sameTarget
+      ? tab.type === 'pg-query'
+        ? { result: null, elapsed: 0, sourceMeta: null }
+        : tab.type === 'redis-console'
+          ? { commandResult: null, elapsed: 0, sourceMeta: null }
+          : {}
+      : {};
+    const nextTab = {
+      ...tab,
+      ...staleResultReset,
+      connectionId: nextId,
+      busy: '',
+      error: null,
+      ...(tab.type === 'pg-preview' ? { dataError: null, ddlError: null } : {}),
+    };
+    if (!firstMigratedId) firstMigratedId = nextTab.id;
+    migrated.push(nextTab);
+  }
+
+  return { migrated, firstMigratedId };
+}
+
 export function formatSslModeBadge(selectedMode, lang = get(locale)) {
   if (
     selectedMode === 'require' ||
