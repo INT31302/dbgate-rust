@@ -2744,4 +2744,241 @@ mod tests {
             "AUTH [REDACTED] [REDACTED]\nHELLO 3 AUTH [REDACTED] [REDACTED] SETNAME cli"
         );
     }
+
+    #[gpui::test]
+    fn newly_opened_pg_and_redis_tabs_complete_loading_after_session_generation_advances(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        // Run in live-like bootstrap mode (no auto-opened mock sessions) so sessions are
+        // added via on_session_connected, advancing session_generation >= 1 before tabs open.
+        harness
+            .fake_live_mode
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::DefaultData, window, cx)
+        });
+        vcx.run_until_parked();
+
+        // Connect PG + Redis sessions via on_session_connected -> bumps session_generation to >= 1
+        let pg_sess = dbgate_gpui::backend::ConnectSession::Postgres {
+            connection_id: "conn-prof-shop-pg".into(),
+            profile_id: Some("prof-shop-pg".into()),
+            profile_name: "Shop".into(),
+            is_production: true,
+            accent_hex: 0x52a8ff,
+            info: ConnectionInfo {
+                host: "localhost".into(),
+                port: 5432,
+                database: "commerce".into(),
+                user: "postgres".into(),
+                ssl_mode: "prefer".into(),
+                ssl_active: false,
+                server_version: "16.4".into(),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            },
+            relations: vec![],
+            databases: vec!["commerce".into(), "warehouse".into()],
+        };
+        let redis_sess = dbgate_gpui::backend::ConnectSession::Redis {
+            connection_id: "conn-prof-cache-redis".into(),
+            profile_id: Some("prof-cache-redis".into()),
+            profile_name: "Cache".into(),
+            is_production: true,
+            accent_hex: 0xff846e,
+            info: dbgate_gpui::backend::RedisConnectionInfo {
+                host: "localhost".into(),
+                port: 6379,
+                db: 0,
+                username: None,
+                tls_active: false,
+                tls_verified: false,
+                server_version: "7.4.1".into(),
+                db_size: 100,
+                ssh_tunnel: None,
+                ssl_certs: None,
+            },
+            keys: vec![],
+            cursor: 0,
+            has_more: false,
+            databases: (0..16).collect(),
+        };
+
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.on_session_connected(pg_sess, window, cx);
+                app.on_session_connected(redis_sess, window, cx);
+                app.open_pg_table_tab_for_connection(
+                    "conn-prof-shop-pg",
+                    "public",
+                    "orders",
+                    "table",
+                    window,
+                    cx,
+                );
+                app.open_redis_browser_tab_for_connection(
+                    "conn-prof-cache-redis",
+                    Some("rate:api:checkout".into()),
+                    window,
+                    cx,
+                );
+            });
+        });
+
+        let pg_grid = vcx.update(|_, cx| wb.read(cx).first_pg_grid().unwrap());
+        let redis_view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            pg_grid.read(cx).is_loading()
+                || pg_grid.read(cx).table_selection_config(cx).3 == 0
+                || redis_view.read(cx).is_loading()
+                || redis_view.read(cx).keys().is_empty()
+                || redis_view.read(cx).key_detail().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            !vcx.update(|_, cx| pg_grid.read(cx).is_loading()),
+            "newly opened PG table tab must finish loading when session_generation >= 1"
+        );
+        assert!(vcx.update(|_, cx| pg_grid.read(cx).table_selection_config(cx).3 > 0));
+        assert!(
+            !vcx.update(|_, cx| redis_view.read(cx).is_loading()),
+            "newly opened Redis browser tab must finish loading when session_generation >= 1"
+        );
+        assert!(!vcx.update(|_, cx| redis_view.read(cx).keys().is_empty()));
+        assert_eq!(
+            vcx.update(|_, cx| redis_view.read(cx).key_detail().map(|d| d.key.clone())),
+            Some("rate:api:checkout".into())
+        );
+    }
+
+    #[gpui::test]
+    fn table_delegate_perform_sort_defers_without_reentrant_entity_lease_panic(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::pg_data_grid::PgDataGridView;
+        use gpui_component::table::{ColumnSort, TableDelegate as _};
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        // 1. Clean PK table: invoke perform_sort while TableState holds its mutable lease
+        let harness_pk = Arc::new(TestBackendHarness::new());
+        let backend_pk: Arc<dyn DbGateBackend> = harness_pk;
+        let (pk_grid, vcx) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend_pk,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| pk_grid.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let pk_table = vcx.update(|_, cx| pk_grid.read(cx).table_state());
+        vcx.update(|window, cx| {
+            pk_table.update(cx, |table, cx| {
+                table
+                    .delegate_mut()
+                    .perform_sort(1, ColumnSort::Ascending, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+            let settled = vcx.update(|_, cx| {
+                !pk_grid.read(cx).is_loading()
+                    && pk_table.read(cx).delegate().column(1, cx).sort
+                        == Some(ColumnSort::Ascending)
+            });
+            if settled {
+                break;
+            }
+        }
+        assert_eq!(
+            vcx.update(|_, cx| pk_table.read(cx).delegate().column(1, cx).sort),
+            Some(ColumnSort::Ascending)
+        );
+
+        // 2. Dirty non-PK (Ctid) table: perform_sort must NOT panic and must block + reset header sort
+        let harness_ctid = Arc::new(TestBackendHarness::new());
+        harness_ctid
+            .non_pk_mode
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend_ctid: Arc<dyn DbGateBackend> = harness_ctid;
+        let (ctid_grid, vcx2) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend_ctid,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx2.update(|_, cx| ctid_grid.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx2.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        vcx2.update(|window, cx| {
+            ctid_grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.set_inline_edit_text("dirty-ctid-header-sort", window, cx);
+                g.commit_inline_edit(window, cx);
+            });
+        });
+
+        let ctid_table = vcx2.update(|_, cx| ctid_grid.read(cx).table_state());
+        vcx2.update(|window, cx| {
+            ctid_table.update(cx, |table, cx| {
+                table
+                    .delegate_mut()
+                    .perform_sort(1, ColumnSort::Ascending, window, cx);
+            });
+        });
+        vcx2.run_until_parked();
+
+        let err = vcx2.update(|_, cx| ctid_grid.read(cx).error_message().map(str::to_owned));
+        assert!(
+            err.as_deref().is_some_and(|m| m.contains("기본 키(PK)")),
+            "expected non-PK dirty sort guard warning after deferred perform_sort, got {err:?}"
+        );
+        assert_eq!(
+            vcx2.update(|_, cx| ctid_table.read(cx).delegate().column(1, cx).sort),
+            Some(ColumnSort::Default)
+        );
+    }
 }

@@ -518,6 +518,35 @@ impl WorkbenchApp {
             .collect()
     }
 
+    /// Helper for headless tests to open a PG table tab on a connection.
+    pub fn open_pg_table_tab_for_connection(
+        &mut self,
+        connection_id: &str,
+        schema: &str,
+        table: &str,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let id = self.open_pg_table_tab(connection_id, schema, table, kind, window, cx);
+        self.select_tab(&id, cx);
+        id
+    }
+
+    /// Helper for headless tests to open a Redis key browser tab on a connection.
+    pub fn open_redis_browser_tab_for_connection(
+        &mut self,
+        connection_id: &str,
+        key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let id =
+            self.open_redis_browser_tab(connection_id, key, RedisViewMode::KeyBrowser, window, cx);
+        self.select_tab(&id, cx);
+        id
+    }
+
     /// Helper for headless tests to open a second Redis console tab on a connection.
     pub fn open_redis_console_tab_for_connection(
         &mut self,
@@ -1286,20 +1315,18 @@ impl WorkbenchApp {
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
         let view = cx.new(|cx| {
-            let mut v = PgDataGridView::new(
+            PgDataGridView::new_with_session_state(
                 backend,
                 connection_id.to_string(),
                 schema.to_string(),
                 table.to_string(),
                 kind.to_string(),
                 demo_dirty_on_load,
+                switching,
+                session_gen,
                 window,
                 cx,
-            );
-            if switching || session_gen > 0 {
-                v.set_db_switching(switching, session_gen, cx);
-            }
-            v
+            )
         });
         self._subscriptions.push(cx.subscribe(
             &view,
@@ -1356,18 +1383,16 @@ impl WorkbenchApp {
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
         let view = cx.new(|cx| {
-            let mut v = PgSqlEditorView::new(
+            PgSqlEditorView::new_with_session_state(
                 backend,
                 connection_id.to_string(),
                 target_label,
                 is_prod,
+                switching,
+                session_gen,
                 window,
                 cx,
-            );
-            if switching || session_gen > 0 {
-                v.set_db_switching(switching, session_gen, cx);
-            }
-            v
+            )
         });
         self._subscriptions.push(cx.subscribe(
             &view,
@@ -1447,20 +1472,18 @@ impl WorkbenchApp {
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
         let view = cx.new(|cx| {
-            let mut v = RedisBrowserView::new(
+            RedisBrowserView::new_with_session_state(
                 backend,
                 connection_id.to_string(),
                 current_db,
                 databases,
                 mode,
                 key,
+                switching,
+                session_gen,
                 window,
                 cx,
-            );
-            if switching || session_gen > 0 {
-                v.set_db_switching(switching, session_gen, cx);
-            }
-            v
+            )
         });
         self._subscriptions.push(cx.subscribe_in(
             &view,

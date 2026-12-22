@@ -535,11 +535,16 @@ impl TableDelegate for PgGridDelegate {
             ColumnSort::Descending => Some(PgSortDirection::Desc),
             ColumnSort::Default => None,
         };
-        if let Some(owner) = self.owner.upgrade() {
-            owner.update(cx, |view, cx| {
-                view.apply_column_sort(col_name, next_dir, window, cx);
-            });
-        }
+        // Defer on the window (not via TableState's Context) so TableState is not leased when
+        // apply_column_sort reads/updates it.
+        let owner = self.owner.clone();
+        window.defer(cx, move |window, cx| {
+            if let Some(owner) = owner.upgrade() {
+                owner.update(cx, |view, cx| {
+                    view.apply_column_sort(col_name, next_dir, window, cx);
+                });
+            }
+        });
     }
 
     fn render_th(
@@ -984,6 +989,33 @@ impl PgDataGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_session_state(
+            backend,
+            connection_id,
+            schema,
+            table_name,
+            kind,
+            demo_dirty_on_load,
+            false,
+            0,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_session_state(
+        backend: Arc<dyn DbGateBackend>,
+        connection_id: String,
+        schema: String,
+        table_name: String,
+        kind: String,
+        demo_dirty_on_load: bool,
+        initial_db_switching: bool,
+        initial_session_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_page_size = match backend.default_table_limit() {
             None => PageSizeOption::All50k,
             Some(500) => PageSizeOption::Page500,
@@ -1008,7 +1040,8 @@ impl PgDataGridView {
         });
 
         let weak = cx.entity().downgrade();
-        let delegate = PgGridDelegate::new(weak, inline_input.clone());
+        let mut delegate = PgGridDelegate::new(weak, inline_input.clone());
+        delegate.locked = initial_db_switching;
         let table_state = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .col_resizable(true)
@@ -1094,10 +1127,10 @@ impl PgDataGridView {
             total_rows: None,
             shown_rows: 0,
             elapsed_ms: 0,
-            loading: true,
+            loading: !initial_db_switching,
             applying: false,
-            db_switching: false,
-            session_generation: 0,
+            db_switching: initial_db_switching,
+            session_generation: initial_session_generation,
             load_seq: 0,
             ddl_seq: 0,
             ddl_loading: false,
@@ -1116,8 +1149,14 @@ impl PgDataGridView {
             _subscriptions: subscriptions,
             _load_task: None,
         };
-        view.reload_data(window, cx);
+        if !initial_db_switching {
+            view.reload_data(window, cx);
+        }
         view
+    }
+
+    pub fn table_state(&self) -> Entity<TableState<PgGridDelegate>> {
+        self.table_state.clone()
     }
 
     pub fn set_db_switching(

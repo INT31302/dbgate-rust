@@ -121,6 +121,33 @@ impl RedisBrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_session_state(
+            backend,
+            connection_id,
+            current_db,
+            databases,
+            initial_mode,
+            initial_key,
+            false,
+            0,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_session_state(
+        backend: Arc<dyn DbGateBackend>,
+        connection_id: String,
+        current_db: i64,
+        databases: Vec<i64>,
+        initial_mode: RedisViewMode,
+        initial_key: Option<String>,
+        initial_db_switching: bool,
+        initial_session_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let is_mock = backend.is_mock();
         let pattern_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -180,10 +207,10 @@ impl RedisBrowserView {
             loaded_string_value: None,
             status_notice: None,
             error_message: None,
-            loading_keys: true,
+            loading_keys: !initial_db_switching,
             loading_detail: false,
-            db_switching: false,
-            session_generation: 0,
+            db_switching: initial_db_switching,
+            session_generation: initial_session_generation,
             scan_seq: 0,
             key_request_seq: 0,
             console_seq: 0,
@@ -200,13 +227,19 @@ impl RedisBrowserView {
             _subscriptions: subscriptions,
         };
 
-        view.scan_keys(true, window, cx);
-        if initial_mode == RedisViewMode::KeyBrowser
-            && let Some(key) = initial_key
-        {
-            view.select_key(key, window, cx);
+        if !initial_db_switching {
+            view.scan_keys(true, window, cx);
+            if initial_mode == RedisViewMode::KeyBrowser
+                && let Some(key) = initial_key
+            {
+                view.select_key(key, window, cx);
+            }
         }
         view
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading_keys || self.loading_detail
     }
 
     pub fn current_db(&self) -> i64 {

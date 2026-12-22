@@ -571,14 +571,14 @@ fn tokenize_redis_line(line: &str) -> Vec<RedisTokenSpan> {
             while i < len {
                 let b = bytes[i];
                 if b == b'\\' && i + 1 < len {
-                    let next = bytes[i + 1];
-                    match next {
-                        b'n' => unquoted.push('\n'),
-                        b'r' => unquoted.push('\r'),
-                        b't' => unquoted.push('\t'),
-                        _ => unquoted.push(next as char),
+                    let next_ch = line[i + 1..].chars().next().unwrap();
+                    match next_ch {
+                        'n' => unquoted.push('\n'),
+                        'r' => unquoted.push('\r'),
+                        't' => unquoted.push('\t'),
+                        other => unquoted.push(other),
                     }
-                    i += 2;
+                    i += 1 + next_ch.len_utf8();
                 } else if b == quote {
                     i += 1;
                     break;
@@ -756,6 +756,20 @@ mod tests {
         assert_eq!(
             sanitized,
             "PING\nAUTH [REDACTED]\nSELECT 2\nHELLO 3 AUTH [REDACTED] [REDACTED] SETNAME cli\nGET foo"
+        );
+
+        // Escaped multi-byte UTF-8 characters (Korean & 4-byte emoji) after backslash must not panic.
+        let korean_esc = r#"AUTH "비밀\한글""#;
+        assert_eq!(sanitize_redis_command_for_history(korean_esc), "AUTH [REDACTED]");
+        let emoji_esc = r#"HELLO 3 AUTH "u\한" "p\🚀" SETNAME cli"#;
+        assert_eq!(
+            sanitize_redis_command_for_history(emoji_esc),
+            "HELLO 3 AUTH [REDACTED] [REDACTED] SETNAME cli"
+        );
+        let single_quoted_emoji = r#"AUTH '암호\🔥끝'"#;
+        assert_eq!(
+            sanitize_redis_command_for_history(single_quoted_emoji),
+            "AUTH [REDACTED]"
         );
     }
 

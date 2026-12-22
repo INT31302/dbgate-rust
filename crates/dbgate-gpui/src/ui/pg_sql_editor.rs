@@ -284,6 +284,29 @@ impl PgSqlEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_session_state(
+            backend,
+            connection_id,
+            target_label,
+            is_production,
+            false,
+            0,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_session_state(
+        backend: Arc<dyn DbGateBackend>,
+        connection_id: String,
+        target_label: String,
+        is_production: bool,
+        initial_db_switching: bool,
+        initial_session_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let is_mock = backend.is_mock();
         let initial_sql = if is_mock {
             DEFAULT_SQL_QUERY
@@ -321,17 +344,17 @@ impl PgSqlEditorView {
             has_result: false,
             running: false,
             exporting: false,
-            db_switching: false,
+            db_switching: initial_db_switching,
             disconnected: false,
             request_seq: 0,
-            session_generation: 0,
+            session_generation: initial_session_generation,
             status_notice: None,
             error_message: None,
             ime_probe_note: None,
             _subscriptions: vec![observe_sql],
         };
-        // Only auto-execute the demo SQL in mock mode so live databases never execute unintended queries.
-        if is_mock {
+        // Only auto-execute the demo SQL in mock mode when the connection is not switching DBs.
+        if is_mock && !initial_db_switching {
             view.execute_sql(window, cx);
         }
         view
