@@ -2801,6 +2801,20 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
                CREATE TABLE "{schema}".multi_lit_dst2 (
                  LIKE "{schema}".multi_lit_src INCLUDING ALL
                );
+               CREATE TABLE "{schema}".multi_lit_dst3 (
+                 LIKE "{schema}".multi_lit_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".multi_lit_dst4 (
+                 LIKE "{schema}".multi_lit_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".multi_lit_dst5 (
+                 LIKE "{schema}".multi_lit_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".s (
+                 id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                 label text NOT NULL
+               );
 
                CREATE TABLE "{schema}".bounded_multi_src (
                  a integer GENERATED ALWAYS AS IDENTITY (MINVALUE 1 MAXVALUE 10 START WITH 1) UNIQUE,
@@ -2991,7 +3005,8 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
     );
 
     // ------------------------------------------------------------------
-    // 3a & 3b. Cross-mixed multi-identity with "1.0" and "1e0" literals + post-restore plain INSERT
+    // 3a..3e. Cross-mixed multi-identity with exact integral numeric literals
+    // ("1.0", "1e0", "1.", ".5e1", "+1.0") + post-restore plain INSERT
     // ------------------------------------------------------------------
     let multi_meta = svc
         .pg_load_table_data(
@@ -3002,7 +3017,53 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         )
         .await
         .unwrap();
-    for (literal, dst_table) in [("1.0", "multi_lit_dst1"), ("1e0", "multi_lit_dst2")] {
+    for (literal, dst_table, expected_rows) in [
+        (
+            "1.0",
+            "multi_lit_dst1",
+            vec![
+                vec![Some("1".into()), Some("2".into()), Some("r2".into())],
+                vec![Some("2".into()), Some("1".into()), Some("r1".into())],
+                vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+            ],
+        ),
+        (
+            "1e0",
+            "multi_lit_dst2",
+            vec![
+                vec![Some("1".into()), Some("2".into()), Some("r2".into())],
+                vec![Some("2".into()), Some("1".into()), Some("r1".into())],
+                vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+            ],
+        ),
+        (
+            "1.",
+            "multi_lit_dst3",
+            vec![
+                vec![Some("1".into()), Some("2".into()), Some("r2".into())],
+                vec![Some("2".into()), Some("1".into()), Some("r1".into())],
+                vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+            ],
+        ),
+        (
+            ".5e1",
+            "multi_lit_dst4",
+            vec![
+                vec![Some("5".into()), Some("2".into()), Some("r2".into())],
+                vec![Some("6".into()), Some("1".into()), Some("r1".into())],
+                vec![Some("7".into()), Some("3".into()), Some("r3".into())],
+            ],
+        ),
+        (
+            "+1.0",
+            "multi_lit_dst5",
+            vec![
+                vec![Some("1".into()), Some("2".into()), Some("r2".into())],
+                vec![Some("2".into()), Some("1".into()), Some("r1".into())],
+                vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+            ],
+        ),
+    ] {
         let sql = export_pg_table_cells(
             &multi_meta,
             &[
@@ -3038,15 +3099,54 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
             .await
             .unwrap();
         assert_eq!(
-            rows.rows,
-            vec![
-                vec![Some("1".into()), Some("2".into()), Some("r2".into())],
-                vec![Some("2".into()), Some("1".into()), Some("r1".into())],
-                vec![Some("3".into()), Some("3".into()), Some("r3".into())],
-            ],
+            rows.rows, expected_rows,
             "cross-mixed literal {literal} restore failed"
         );
     }
+
+    // ------------------------------------------------------------------
+    // 3f. Table literally named "s" avoids alias collision in setval SQL
+    //     (explicit ID + DEFAULT + post-restore plain INSERT -> 1, 2, 3)
+    // ------------------------------------------------------------------
+    let table_s_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "s",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let table_s_sql = export_pg_table_cells(
+        &table_s_meta,
+        &[
+            vec![SqlExportCell::Value("1".into()), SqlExportCell::Value("explicit".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("default".into())],
+        ],
+        ExportFormat::SqlInsert,
+    );
+    svc.execute(&conn_id, &table_s_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}"."s" (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let table_s_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}"."s" ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        table_s_rows.rows,
+        vec![
+            vec![Some("1".into()), Some("explicit".into())],
+            vec![Some("2".into()), Some("default".into())],
+            vec![Some("3".into()), Some("post".into())],
+        ]
+    );
 
     // ------------------------------------------------------------------
     // 4. Cross-mixed bounded ascending (1..10) with both in-range (3) and out-of-range (11) later explicit values

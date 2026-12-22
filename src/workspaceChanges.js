@@ -12,16 +12,6 @@ export function pgChanges(tab) {
   return buildPgTableChangesInput(tab.tableData, tab.stagedUpdates, tab.stagedDeletes, tab.stagedInserts);
 }
 
-export const DETACHED_REDIS_DRAFT_KEYS = [
-  'detachedHashEditField',
-  'detachedHashEditValue',
-  'detachedListEditValue',
-  'detachedZsetEditMember',
-  'detachedZsetEditScore',
-];
-
-const DETACHED_REDIS_DRAFT_KEY_SET = new Set(DETACHED_REDIS_DRAFT_KEYS);
-
 export function initialRedisValues(preview) {
   return {
     ttlDraft: preview?.ttlSeconds > 0 ? String(preview.ttlSeconds) : '',
@@ -31,31 +21,86 @@ export function initialRedisValues(preview) {
     editingHashField: null,
     hashEditField: '',
     hashEditValue: '',
-    detachedHashEditField: '',
-    detachedHashEditValue: '',
     listNewValue: '',
     listPushPosition: 'tail',
     editingListIndex: null,
     listEditValue: '',
-    detachedListEditValue: '',
     setNewMember: '',
     zsetNewMember: '',
     zsetNewScore: '',
     editingZsetMember: null,
     zsetEditScore: '',
-    detachedZsetEditMember: '',
-    detachedZsetEditScore: '',
+    detachedEdits: [],
   };
 }
 
-// Retain only inputs that differ from the server snapshot, including an intentionally empty string.
+function cloneDetachedEdit(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (item.kind === 'list') {
+    return {
+      kind: 'list',
+      value: item.value === undefined || item.value === null ? '' : String(item.value),
+    };
+  }
+  if (item.kind === 'hash') {
+    return {
+      kind: 'hash',
+      field: item.field === undefined || item.field === null ? '' : String(item.field),
+      value: item.value === undefined || item.value === null ? '' : String(item.value),
+    };
+  }
+  if (item.kind === 'zset') {
+    return {
+      kind: 'zset',
+      member: item.member === undefined || item.member === null ? '' : String(item.member),
+      score: item.score === undefined || item.score === null ? '' : String(item.score),
+    };
+  }
+  return null;
+}
+
+function cloneDetachedEdits(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    const cloned = cloneDetachedEdit(item);
+    if (cloned) out.push(cloned);
+  }
+  return out;
+}
+
+// Retain only inputs that differ from the server snapshot, including intentional empty strings
+// on string values and active inline editors, plus any accumulated detached recovery edits.
 export function redisChanges(values, preview) {
   const base = initialRedisValues(preview);
   const changes = {};
+  const editingHash = values.editingHashField !== null && values.editingHashField !== undefined;
+  const editingList = values.editingListIndex !== null && values.editingListIndex !== undefined;
+  const editingZset = values.editingZsetMember !== null && values.editingZsetMember !== undefined;
+
   for (const key of Object.keys(base)) {
-    if (key.startsWith('hashEdit') && values.editingHashField === null) continue;
-    if (key === 'listEditValue' && values.editingListIndex === null) continue;
-    if (key === 'zsetEditScore' && values.editingZsetMember === null) continue;
+    if (key === 'detachedEdits') {
+      const cloned = cloneDetachedEdits(values.detachedEdits);
+      if (cloned.length > 0) changes.detachedEdits = cloned;
+      continue;
+    }
+    if (key.startsWith('hashEdit')) {
+      if (!editingHash) continue;
+      changes[key] = values[key] === undefined || values[key] === null ? '' : String(values[key]);
+      continue;
+    }
+    if (key === 'listEditValue') {
+      if (!editingList) continue;
+      changes.listEditValue =
+        values.listEditValue === undefined || values.listEditValue === null ? '' : String(values.listEditValue);
+      continue;
+    }
+    if (key === 'zsetEditScore') {
+      if (!editingZset) continue;
+      changes.zsetEditScore =
+        values.zsetEditScore === undefined || values.zsetEditScore === null ? '' : String(values.zsetEditScore);
+      continue;
+    }
     if (key === 'listPushPosition' && !values.listNewValue) continue;
     const value = key === 'ttlDraft' ? String(values[key] ?? '') : values[key];
     if (value !== base[key]) changes[key] = value;
@@ -73,14 +118,15 @@ const STALE_REDIS_POSITIONAL_KEYS = [
   'zsetEditScore',
 ];
 
-function hasNonEmptyDraftText(value) {
-  return value !== undefined && value !== null && String(value) !== '';
+function appendDetachedEdit(draft, entry) {
+  const existing = cloneDetachedEdits(draft.detachedEdits);
+  draft.detachedEdits = [...existing, entry];
 }
 
 function detachHashEdit(draft) {
   const hasActiveTarget = draft.editingHashField !== null && draft.editingHashField !== undefined;
   const field = hasActiveTarget
-    ? draft.hashEditField !== undefined
+    ? draft.hashEditField !== undefined && draft.hashEditField !== null
       ? draft.hashEditField
       : draft.editingHashField
     : undefined;
@@ -89,12 +135,11 @@ function detachHashEdit(draft) {
   delete draft.hashEditField;
   delete draft.hashEditValue;
   if (!hasActiveTarget) return;
-  if (hasNonEmptyDraftText(field) || hasNonEmptyDraftText(value)) {
-    delete draft.detachedHashEditField;
-    delete draft.detachedHashEditValue;
-    if (hasNonEmptyDraftText(field)) draft.detachedHashEditField = String(field);
-    if (hasNonEmptyDraftText(value)) draft.detachedHashEditValue = String(value);
-  }
+  appendDetachedEdit(draft, {
+    kind: 'hash',
+    field: field === undefined || field === null ? '' : String(field),
+    value: value === undefined || value === null ? '' : String(value),
+  });
 }
 
 function detachListEdit(draft) {
@@ -103,9 +148,10 @@ function detachListEdit(draft) {
   delete draft.editingListIndex;
   delete draft.listEditValue;
   if (!hasActiveTarget) return;
-  if (hasNonEmptyDraftText(value)) {
-    draft.detachedListEditValue = String(value);
-  }
+  appendDetachedEdit(draft, {
+    kind: 'list',
+    value: value === undefined || value === null ? '' : String(value),
+  });
 }
 
 function detachZsetEdit(draft) {
@@ -115,17 +161,74 @@ function detachZsetEdit(draft) {
   delete draft.editingZsetMember;
   delete draft.zsetEditScore;
   if (!hasActiveTarget) return;
-  if (hasNonEmptyDraftText(member) || hasNonEmptyDraftText(score)) {
-    delete draft.detachedZsetEditMember;
-    delete draft.detachedZsetEditScore;
-    if (hasNonEmptyDraftText(member)) draft.detachedZsetEditMember = String(member);
-    if (hasNonEmptyDraftText(score)) draft.detachedZsetEditScore = String(score);
+  appendDetachedEdit(draft, {
+    kind: 'zset',
+    member: member === undefined || member === null ? '' : String(member),
+    score: score === undefined || score === null ? '' : String(score),
+  });
+}
+
+function isHashTargetInPreview(editingHashField, preview) {
+  return (
+    String(preview?.keyType || '').toLowerCase() === 'hash' &&
+    Array.isArray(preview?.rows) &&
+    preview.rows.some(row => (row?.[0] ?? '') === editingHashField)
+  );
+}
+
+function isZsetTargetInPreview(editingZsetMember, preview) {
+  return (
+    String(preview?.keyType || '').toLowerCase() === 'zset' &&
+    Array.isArray(preview?.rows) &&
+    preview.rows.some(row => (row?.[0] ?? '') === editingZsetMember)
+  );
+}
+
+function parseNonNegativeListIndex(raw) {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 0 ? raw : null;
   }
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function isListTargetInPreview(editingListIndex, preview) {
+  const targetIdx = parseNonNegativeListIndex(editingListIndex);
+  if (targetIdx === null) return false;
+  return (
+    String(preview?.keyType || '').toLowerCase() === 'list' &&
+    Array.isArray(preview?.rows) &&
+    preview.rows.some(row => parseNonNegativeListIndex(row?.[0]) === targetIdx)
+  );
+}
+
+export function hasActiveInlineEditTargetInPreview(draft, preview) {
+  if (!draft || typeof draft !== 'object') return true;
+  const hasHash = draft.editingHashField !== null && draft.editingHashField !== undefined;
+  const hasZset = draft.editingZsetMember !== null && draft.editingZsetMember !== undefined;
+  const hasList = draft.editingListIndex !== null && draft.editingListIndex !== undefined;
+  if (!hasHash && !hasZset && !hasList) return true;
+  if (!preview?.exists || !Array.isArray(preview.rows)) return false;
+  if (hasHash && !isHashTargetInPreview(draft.editingHashField, preview)) return false;
+  if (hasZset && !isZsetTargetInPreview(draft.editingZsetMember, preview)) return false;
+  if (hasList && !isListTargetInPreview(draft.editingListIndex, preview)) return false;
+  return true;
 }
 
 export function remainingRedisDraft(tab, input, preview) {
   if (!tab?.redisDraft) return null;
   const draft = { ...tab.redisDraft };
+  if ('detachedEdits' in draft) {
+    const cloned = cloneDetachedEdits(draft.detachedEdits);
+    if (cloned.length > 0) {
+      draft.detachedEdits = cloned;
+    } else {
+      delete draft.detachedEdits;
+    }
+  }
   const clear = {
     string_set: ['stringDraft'],
     set_ttl: ['ttlDraft'],
@@ -156,6 +259,29 @@ export function remainingRedisDraft(tab, input, preview) {
     for (const key of STALE_REDIS_POSITIONAL_KEYS) delete draft[key];
     return Object.keys(draft).length ? draft : null;
   }
+  if (preview.exists && Array.isArray(preview.rows)) {
+    if (
+      draft.editingHashField !== null &&
+      draft.editingHashField !== undefined &&
+      !isHashTargetInPreview(draft.editingHashField, preview)
+    ) {
+      detachHashEdit(draft);
+    }
+    if (
+      draft.editingZsetMember !== null &&
+      draft.editingZsetMember !== undefined &&
+      !isZsetTargetInPreview(draft.editingZsetMember, preview)
+    ) {
+      detachZsetEdit(draft);
+    }
+    if (
+      draft.editingListIndex !== null &&
+      draft.editingListIndex !== undefined &&
+      !isListTargetInPreview(draft.editingListIndex, preview)
+    ) {
+      detachListEdit(draft);
+    }
+  }
   return redisChanges({ ...initialRedisValues(preview), ...draft }, preview);
 }
 
@@ -169,17 +295,64 @@ const PRESERVED_REDIS_DRAFT_FIELDS = [
   { key: 'ttlDraft', labelKey: 'redis.preservedDraftField.ttlDraft' },
   { key: 'hashNewField', labelKey: 'redis.preservedDraftField.hashNewField' },
   { key: 'hashNewValue', labelKey: 'redis.preservedDraftField.hashNewValue' },
-  { key: 'detachedHashEditField', labelKey: 'redis.preservedDraftField.detachedHashEditField' },
-  { key: 'detachedHashEditValue', labelKey: 'redis.preservedDraftField.detachedHashEditValue' },
   { key: 'listNewValue', labelKey: 'redis.preservedDraftField.listNewValue' },
   { key: 'listPushPosition', labelKey: 'redis.preservedDraftField.listPushPosition' },
-  { key: 'detachedListEditValue', labelKey: 'redis.preservedDraftField.detachedListEditValue' },
   { key: 'setNewMember', labelKey: 'redis.preservedDraftField.setNewMember' },
   { key: 'zsetNewMember', labelKey: 'redis.preservedDraftField.zsetNewMember' },
   { key: 'zsetNewScore', labelKey: 'redis.preservedDraftField.zsetNewScore' },
-  { key: 'detachedZsetEditMember', labelKey: 'redis.preservedDraftField.detachedZsetEditMember' },
-  { key: 'detachedZsetEditScore', labelKey: 'redis.preservedDraftField.detachedZsetEditScore' },
 ];
+
+export function detachedRedisDraftEntries(draft) {
+  if (!draft || typeof draft !== 'object') return [];
+  const items = cloneDetachedEdits(draft.detachedEdits);
+  if (items.length === 0) return [];
+  const multiple = items.length > 1;
+  const entries = [];
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx];
+    const suffix = multiple ? { labelSuffix: `#${idx + 1}` } : {};
+    if (item.kind === 'list') {
+      entries.push({
+        key: `detached_${idx}_list_value`,
+        labelKey: 'redis.preservedDraftField.detachedListEditValue',
+        ...suffix,
+        value: item.value,
+        multiline: item.value.includes('\n'),
+      });
+    } else if (item.kind === 'hash') {
+      entries.push({
+        key: `detached_${idx}_hash_field`,
+        labelKey: 'redis.preservedDraftField.detachedHashEditField',
+        ...suffix,
+        value: item.field,
+        multiline: item.field.includes('\n'),
+      });
+      entries.push({
+        key: `detached_${idx}_hash_value`,
+        labelKey: 'redis.preservedDraftField.detachedHashEditValue',
+        ...suffix,
+        value: item.value,
+        multiline: item.value.includes('\n'),
+      });
+    } else if (item.kind === 'zset') {
+      entries.push({
+        key: `detached_${idx}_zset_member`,
+        labelKey: 'redis.preservedDraftField.detachedZsetEditMember',
+        ...suffix,
+        value: item.member,
+        multiline: item.member.includes('\n'),
+      });
+      entries.push({
+        key: `detached_${idx}_zset_score`,
+        labelKey: 'redis.preservedDraftField.detachedZsetEditScore',
+        ...suffix,
+        value: item.score,
+        multiline: item.score.includes('\n'),
+      });
+    }
+  }
+  return entries;
+}
 
 export function preservedRedisDraftEntries(draft) {
   if (!draft || typeof draft !== 'object') return [];
@@ -201,6 +374,9 @@ export function preservedRedisDraftEntries(draft) {
     });
   }
 
+  seen.add('detachedEdits');
+  entries.push(...detachedRedisDraftEntries(draft));
+
   for (const key of Object.keys(draft)) {
     if (seen.has(key)) continue;
     const raw = draft[key];
@@ -218,16 +394,12 @@ export function preservedRedisDraftEntries(draft) {
   return entries;
 }
 
-export function detachedRedisDraftEntries(draft) {
-  return preservedRedisDraftEntries(draft).filter(entry => DETACHED_REDIS_DRAFT_KEY_SET.has(entry.key));
-}
-
 // A single complete edit can be saved from the close dialog. For ambiguous or incomplete
 // forms (or when detached recovery edits exist), return to the tab so the user reviews them.
 export function redisSaveInput(tab) {
   const d = tab.redisDraft;
   if (!d) return null;
-  if (DETACHED_REDIS_DRAFT_KEYS.some(key => key in d)) return null;
+  if (Array.isArray(d.detachedEdits) && d.detachedEdits.length > 0) return null;
   const ops = [];
   if ('stringDraft' in d) ops.push({ op: 'string_set', value: d.stringDraft });
   if ('ttlDraft' in d) {

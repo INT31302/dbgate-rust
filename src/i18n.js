@@ -586,7 +586,7 @@ export const MESSAGES = {
     'redis.reloadDraftKeyTypeChanged':
       '변경 후 재조회한 키 타입이 {keyType}(으)로 변경되었습니다. 작성 중이던 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
     'redis.detachedDraftNotice':
-      '편집 중이던 항목의 대상이 변경되어 인라인 편집이 해제되었습니다. 입력한 내용은 아래에 보존되어 있으며, 상단의 되돌리기를 누르기 전까지 복사할 수 있습니다.',
+      '편집 중이던 항목의 대상이 변경되었거나 미리보기에서 사라져 인라인 편집이 해제되었습니다. 입력한 내용은 아래에 보존되어 있으며, 상단의 되돌리기를 누르기 전까지 복사할 수 있습니다.',
     'redis.preservedDraftNotice':
       '저장하지 않은 초안이 보존되어 있습니다. 아래에서 값을 복사한 뒤 상단의 되돌리기를 눌러 새로고침하세요.',
     'redis.preservedDraftField.stringDraft': '문자열 값',
@@ -1240,7 +1240,7 @@ export const MESSAGES = {
     'redis.reloadDraftKeyTypeChanged':
       'After the update, the key type changed to {keyType}. Your unsaved draft is preserved, and saving is blocked until you discard it and refresh.',
     'redis.detachedDraftNotice':
-      'The target row for your inline edit changed, so inline editing was cleared. Your typed text is preserved below for copying until you click Discard above.',
+      'The target row for your inline edit changed or is no longer visible in the preview, so inline editing was cleared. Your typed text is preserved below for copying until you click Discard above.',
     'redis.preservedDraftNotice':
       'Your unsaved draft is preserved below. Copy any values you need, then click Discard above to refresh.',
     'redis.preservedDraftField.stringDraft': 'String value',

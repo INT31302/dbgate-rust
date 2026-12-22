@@ -150,7 +150,7 @@ fn normalize_type_base(type_name: &str) -> String {
     no_parens.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_pg_numeric_base_type(base: &str) -> bool {
+fn is_pg_integer_base_type(base: &str) -> bool {
     matches!(
         base,
         "smallint"
@@ -166,14 +166,15 @@ fn is_pg_numeric_base_type(base: &str) -> bool {
             | "serial2"
             | "serial4"
             | "serial8"
-            | "decimal"
-            | "numeric"
-            | "real"
-            | "float4"
-            | "float8"
-            | "double precision"
-            | "oid"
     )
+}
+
+fn is_pg_numeric_base_type(base: &str) -> bool {
+    is_pg_integer_base_type(base)
+        || matches!(
+            base,
+            "decimal" | "numeric" | "real" | "float4" | "float8" | "double precision" | "oid"
+        )
 }
 
 fn is_pg_boolean_base_type(base: &str) -> bool {
@@ -492,7 +493,11 @@ pub fn format_json_values(columns: &[String], rows: &[Vec<serde_json::Value>]) -
     serde_json::to_string_pretty(&objects).unwrap_or_else(|_| "[]".to_owned())
 }
 
-fn format_sql_str_value(value: Option<&str>, col_type: Option<&str>) -> String {
+fn format_sql_str_value(
+    value: Option<&str>,
+    col_type: Option<&str>,
+    is_identity: bool,
+) -> String {
     let Some(str_val) = value else {
         return "NULL".to_owned();
     };
@@ -508,6 +513,12 @@ fn format_sql_str_value(value: Option<&str>, col_type: Option<&str>) -> String {
         }
     }
 
+    if is_identity || (!base_type.is_empty() && is_pg_integer_base_type(&base_type)) {
+        if let Some(int_val) = parse_sql_integer_literal(str_val) {
+            return int_val.to_string();
+        }
+    }
+
     if !base_type.is_empty() && is_pg_numeric_base_type(&base_type) {
         let trimmed = str_val.trim();
         if is_valid_sql_numeric_literal(trimmed) {
@@ -518,15 +529,28 @@ fn format_sql_str_value(value: Option<&str>, col_type: Option<&str>) -> String {
     format!("'{}'", str_val.replace('\'', "''"))
 }
 
-fn format_sql_json_value(value: Option<&serde_json::Value>, col_type: Option<&str>) -> String {
+fn format_sql_json_value(
+    value: Option<&serde_json::Value>,
+    col_type: Option<&str>,
+    is_identity: bool,
+) -> String {
     let Some(val) = value else {
         return "NULL".to_owned();
     };
     match val {
         serde_json::Value::Null => "NULL".to_owned(),
         serde_json::Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => format_sql_str_value(Some(s.as_str()), col_type),
+        serde_json::Value::Number(n) => {
+            let rendered = n.to_string();
+            let base_type = col_type.map(normalize_type_base).unwrap_or_default();
+            if is_identity || (!base_type.is_empty() && is_pg_integer_base_type(&base_type)) {
+                if let Some(int_val) = parse_sql_integer_literal(&rendered) {
+                    return int_val.to_string();
+                }
+            }
+            rendered
+        }
+        serde_json::Value::String(s) => format_sql_str_value(Some(s.as_str()), col_type, is_identity),
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
             let serialized = serde_json::to_string(val).unwrap_or_default();
             format!("'{}'", serialized.replace('\'', "''"))
@@ -703,11 +727,11 @@ fn format_identity_setval_sql(
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            " UNION ALL SELECT x FROM (VALUES {values}) AS b(x) WHERE x BETWEEN s.seqmin AND s.seqmax"
+            " UNION ALL SELECT __dbgate_b.x FROM (VALUES {values}) AS __dbgate_b(x) WHERE __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"
         )
     };
     format!(
-        "SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), CASE WHEN s.seqincrement > 0 THEN v.max_val ELSE v.min_val END, true) FROM pg_catalog.pg_sequence s CROSS JOIN LATERAL (SELECT MIN(x)::bigint AS min_val, MAX(x)::bigint AS max_val FROM (SELECT {quoted_col}::bigint AS x FROM {target} WHERE {quoted_col} IS NOT NULL AND {quoted_col}::bigint BETWEEN s.seqmin AND s.seqmax{batch_union}) q) v WHERE s.seqrelid = pg_get_serial_sequence('{target_lit}', '{col_lit}')::regclass AND ((s.seqincrement > 0 AND v.max_val IS NOT NULL) OR (s.seqincrement < 0 AND v.min_val IS NOT NULL));"
+        "SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_bounds.max_val ELSE __dbgate_bounds.min_val END, true) FROM pg_catalog.pg_sequence AS __dbgate_seq CROSS JOIN LATERAL (SELECT MIN(__dbgate_src.x)::bigint AS min_val, MAX(__dbgate_src.x)::bigint AS max_val FROM (SELECT __dbgate_tbl.{quoted_col}::bigint AS x FROM {target} AS __dbgate_tbl WHERE __dbgate_tbl.{quoted_col} IS NOT NULL AND __dbgate_tbl.{quoted_col}::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax{batch_union}) AS __dbgate_src) AS __dbgate_bounds WHERE __dbgate_seq.seqrelid = pg_get_serial_sequence('{target_lit}', '{col_lit}')::regclass AND ((__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL) OR (__dbgate_seq.seqincrement < 0 AND __dbgate_bounds.min_val IS NOT NULL));"
     )
 }
 
@@ -782,6 +806,10 @@ pub fn format_sql_insert(
         ""
     };
 
+    let identity_cols = matching_identity_columns(&safe_cols, options);
+    let identity_col_indices: HashSet<usize> =
+        identity_cols.iter().map(|&(idx, _)| idx).collect();
+
     let mut stmts: Vec<String> = rows
         .iter()
         .map(|row| {
@@ -789,7 +817,7 @@ pub fn format_sql_insert(
                 .map(|idx| {
                     let cell = row.get(idx).and_then(|c| c.as_deref());
                     let col_type = options.column_types.get(idx).map(String::as_str);
-                    format_sql_str_value(cell, col_type)
+                    format_sql_str_value(cell, col_type, identity_col_indices.contains(&idx))
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -797,7 +825,7 @@ pub fn format_sql_insert(
         })
         .collect();
 
-    for (idx, col_name) in matching_identity_columns(&safe_cols, options) {
+    for (idx, col_name) in identity_cols {
         if rows
             .iter()
             .any(|row| row.get(idx).and_then(|c| c.as_deref()).is_some())
@@ -840,13 +868,18 @@ pub fn format_sql_insert_cells(
         ""
     };
 
+    let identity_cols = matching_identity_columns(&safe_cols, options);
+    let identity_col_indices: HashSet<usize> =
+        identity_cols.iter().map(|&(idx, _)| idx).collect();
+
     let render_row = |row: &[SqlExportCell]| -> String {
         let values = (0..safe_cols.len())
             .map(|idx| {
                 let col_type = options.column_types.get(idx).map(String::as_str);
+                let is_identity = identity_col_indices.contains(&idx);
                 match row.get(idx) {
                     Some(SqlExportCell::Value(s)) => {
-                        format_sql_str_value(Some(s.as_str()), col_type)
+                        format_sql_str_value(Some(s.as_str()), col_type, is_identity)
                     }
                     Some(SqlExportCell::Default) => "DEFAULT".to_owned(),
                     Some(SqlExportCell::Null) | None => "NULL".to_owned(),
@@ -857,7 +890,6 @@ pub fn format_sql_insert_cells(
         format!("INSERT INTO {target} ({col_list}){overriding} VALUES ({values});")
     };
 
-    let identity_cols = matching_identity_columns(&safe_cols, options);
     if identity_cols.is_empty() {
         return rows
             .iter()
@@ -956,6 +988,10 @@ pub fn format_sql_insert_values(
         ""
     };
 
+    let identity_cols = matching_identity_columns(&safe_cols, options);
+    let identity_col_indices: HashSet<usize> =
+        identity_cols.iter().map(|&(idx, _)| idx).collect();
+
     let mut stmts: Vec<String> = rows
         .iter()
         .map(|row| {
@@ -963,7 +999,7 @@ pub fn format_sql_insert_values(
                 .map(|idx| {
                     let cell = row.get(idx);
                     let col_type = options.column_types.get(idx).map(String::as_str);
-                    format_sql_json_value(cell, col_type)
+                    format_sql_json_value(cell, col_type, identity_col_indices.contains(&idx))
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -971,7 +1007,7 @@ pub fn format_sql_insert_values(
         })
         .collect();
 
-    for (idx, col_name) in matching_identity_columns(&safe_cols, options) {
+    for (idx, col_name) in identity_cols {
         if rows
             .iter()
             .any(|row| !matches!(row.get(idx), None | Some(serde_json::Value::Null)))
@@ -1444,7 +1480,23 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            "INSERT INTO \"public\".\"order items\" (\"id\", \"big_id\", \"price\", \"active\", \"tags\", \"label\") VALUES ('01', 42, 'Infinity', TRUE, NULL, '''; DROP TABLE users; --');"
+            "INSERT INTO \"public\".\"order items\" (\"id\", \"big_id\", \"price\", \"active\", \"tags\", \"label\") VALUES (1, 42, 'Infinity', TRUE, NULL, '''; DROP TABLE users; --');"
+        );
+
+        // Non-integer numeric column still quotes leading-zero non-canonical strings safely
+        assert_eq!(
+            format_sql_insert(
+                &cols(&["price"]),
+                &[row(&[Some("01")])],
+                &SqlInsertOptions {
+                    schema: Some("public".into()),
+                    table: Some("prices".into()),
+                    column_types: cols(&["numeric(12,2)"]),
+                    overriding_system_value: false,
+                    ..Default::default()
+                }
+            ),
+            "INSERT INTO \"public\".\"prices\" (\"price\") VALUES ('01');"
         );
 
         // Default target table & double-quote identifier escaping
@@ -1987,7 +2039,7 @@ mod tests {
             overriding_system_value: true,
             identity_columns: cols(&["id"]),
         };
-        let expected_setval = "SELECT setval(pg_get_serial_sequence('\"public\".\"items\"', 'id'), CASE WHEN s.seqincrement > 0 THEN v.max_val ELSE v.min_val END, true) FROM pg_catalog.pg_sequence s CROSS JOIN LATERAL (SELECT MIN(x)::bigint AS min_val, MAX(x)::bigint AS max_val FROM (SELECT \"id\"::bigint AS x FROM \"public\".\"items\" WHERE \"id\" IS NOT NULL AND \"id\"::bigint BETWEEN s.seqmin AND s.seqmax) q) v WHERE s.seqrelid = pg_get_serial_sequence('\"public\".\"items\"', 'id')::regclass AND ((s.seqincrement > 0 AND v.max_val IS NOT NULL) OR (s.seqincrement < 0 AND v.min_val IS NOT NULL));";
+        let expected_setval = "SELECT setval(pg_get_serial_sequence('\"public\".\"items\"', 'id'), CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_bounds.max_val ELSE __dbgate_bounds.min_val END, true) FROM pg_catalog.pg_sequence AS __dbgate_seq CROSS JOIN LATERAL (SELECT MIN(__dbgate_src.x)::bigint AS min_val, MAX(__dbgate_src.x)::bigint AS max_val FROM (SELECT __dbgate_tbl.\"id\"::bigint AS x FROM \"public\".\"items\" AS __dbgate_tbl WHERE __dbgate_tbl.\"id\" IS NOT NULL AND __dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax) AS __dbgate_src) AS __dbgate_bounds WHERE __dbgate_seq.seqrelid = pg_get_serial_sequence('\"public\".\"items\"', 'id')::regclass AND ((__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL) OR (__dbgate_seq.seqincrement < 0 AND __dbgate_bounds.min_val IS NOT NULL));";
 
         // 1. Explicit id=1 followed by DEFAULT row -> explicit insert, then setval, then DEFAULT insert
         let explicit_then_default = format_sql_insert_cells(
@@ -2119,11 +2171,32 @@ mod tests {
             quoted_sql,
             [
                 "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'a');",
-                "SELECT setval(pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1'), CASE WHEN s.seqincrement > 0 THEN v.max_val ELSE v.min_val END, true) FROM pg_catalog.pg_sequence s CROSS JOIN LATERAL (SELECT MIN(x)::bigint AS min_val, MAX(x)::bigint AS max_val FROM (SELECT \"id'col\"\"1\"::bigint AS x FROM \"o'brien\".\"a\"\"b'c\" WHERE \"id'col\"\"1\" IS NOT NULL AND \"id'col\"\"1\"::bigint BETWEEN s.seqmin AND s.seqmax) q) v WHERE s.seqrelid = pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1')::regclass AND ((s.seqincrement > 0 AND v.max_val IS NOT NULL) OR (s.seqincrement < 0 AND v.min_val IS NOT NULL));",
+                "SELECT setval(pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1'), CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_bounds.max_val ELSE __dbgate_bounds.min_val END, true) FROM pg_catalog.pg_sequence AS __dbgate_seq CROSS JOIN LATERAL (SELECT MIN(__dbgate_src.x)::bigint AS min_val, MAX(__dbgate_src.x)::bigint AS max_val FROM (SELECT __dbgate_tbl.\"id'col\"\"1\"::bigint AS x FROM \"o'brien\".\"a\"\"b'c\" AS __dbgate_tbl WHERE __dbgate_tbl.\"id'col\"\"1\" IS NOT NULL AND __dbgate_tbl.\"id'col\"\"1\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax) AS __dbgate_src) AS __dbgate_bounds WHERE __dbgate_seq.seqrelid = pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1')::regclass AND ((__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL) OR (__dbgate_seq.seqincrement < 0 AND __dbgate_bounds.min_val IS NOT NULL));",
                 "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'b');",
             ]
             .join("\n")
         );
+
+        // 7. Table literally named "s" uses explicit non-colliding aliases (__dbgate_seq / __dbgate_tbl)
+        let table_s_sql = format_sql_insert_cells(
+            &cols(&["id", "label"]),
+            &[
+                vec![SqlExportCell::Value("1".into()), SqlExportCell::Value("a".into())],
+                vec![SqlExportCell::Default, SqlExportCell::Value("b".into())],
+            ],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("s".into()),
+                column_types: cols(&["integer", "text"]),
+                overriding_system_value: true,
+                identity_columns: cols(&["id"]),
+            },
+        );
+        assert!(table_s_sql.contains("FROM pg_catalog.pg_sequence AS __dbgate_seq"));
+        assert!(table_s_sql.contains("FROM \"public\".\"s\" AS __dbgate_tbl"));
+        assert!(table_s_sql.contains("pg_get_serial_sequence('\"public\".\"s\"', 'id')"));
+        assert!(table_s_sql.contains("__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"));
+        assert!(!table_s_sql.contains(" s."));
     }
 
     #[test]
@@ -2155,10 +2228,10 @@ mod tests {
             .join("\n")
         );
         assert!(asc_zero.contains("CROSS JOIN LATERAL"));
-        assert!(asc_zero.contains("\"id\"::bigint BETWEEN s.seqmin AND s.seqmax"));
-        assert!(asc_zero.contains("s.seqincrement > 0 AND v.max_val IS NOT NULL"));
-        assert!(!asc_zero.contains("LEAST(v.max_val, s.seqmax)"));
-        assert!(!asc_zero.contains("GREATEST(v.min_val, s.seqmin)"));
+        assert!(asc_zero.contains("__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"));
+        assert!(asc_zero.contains("__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL"));
+        assert!(!asc_zero.contains("LEAST(__dbgate_bounds.max_val, __dbgate_seq.seqmax)"));
+        assert!(!asc_zero.contains("GREATEST(__dbgate_bounds.min_val, __dbgate_seq.seqmin)"));
 
         // 2. Descending explicit -1, -2 + DEFAULT uses MIN branch filtered strictly to sequence range
         let desc_rows = format_sql_insert_cells(
@@ -2180,8 +2253,8 @@ mod tests {
             ]
             .join("\n")
         );
-        assert!(desc_rows.contains("CASE WHEN s.seqincrement > 0 THEN v.max_val ELSE v.min_val END"));
-        assert!(desc_rows.contains("s.seqincrement < 0 AND v.min_val IS NOT NULL"));
+        assert!(desc_rows.contains("CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_bounds.max_val ELSE __dbgate_bounds.min_val END"));
+        assert!(desc_rows.contains("__dbgate_seq.seqincrement < 0 AND __dbgate_bounds.min_val IS NOT NULL"));
 
         // 3. Multi-identity (a, b): (1, 1) + (DEFAULT, 2) -> sync a before row 2, sync b at end
         let multi_opts = SqlInsertOptions {
@@ -2248,13 +2321,13 @@ mod tests {
             .join("\n")
         );
         assert!(cross_mixed.contains(
-            "UNION ALL SELECT x FROM (VALUES (1::bigint)) AS b(x) WHERE x BETWEEN s.seqmin AND s.seqmax"
+            "UNION ALL SELECT __dbgate_b.x FROM (VALUES (1::bigint)) AS __dbgate_b(x) WHERE __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"
         ));
 
         // 5. Table-rename string replacement updates both FROM target and pg_get_serial_sequence target
         let renamed = cross_mixed.replace("\"public\".\"dual\"", "\"public\".\"dual_dst\"");
         assert!(!renamed.contains("\"public\".\"dual\""));
-        assert!(renamed.contains("FROM \"public\".\"dual_dst\""));
+        assert!(renamed.contains("FROM \"public\".\"dual_dst\" AS __dbgate_tbl"));
         assert!(renamed.contains("pg_get_serial_sequence('\"public\".\"dual_dst\"', 'a')"));
         assert!(renamed.contains("pg_get_serial_sequence('\"public\".\"dual_dst\"', 'b')"));
     }
@@ -2421,7 +2494,7 @@ mod tests {
             &multi_opts,
         );
         assert!(cross_bounded_asc.contains(
-            "UNION ALL SELECT x FROM (VALUES (3::bigint), (11::bigint)) AS b(x) WHERE x BETWEEN s.seqmin AND s.seqmax"
+            "UNION ALL SELECT __dbgate_b.x FROM (VALUES (3::bigint), (11::bigint)) AS __dbgate_b(x) WHERE __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"
         ));
 
         let cross_bounded_desc = format_sql_insert_cells(
@@ -2446,11 +2519,19 @@ mod tests {
             &multi_opts,
         );
         assert!(cross_bounded_desc.contains(
-            "UNION ALL SELECT x FROM (VALUES ((-11)::bigint), ((-2)::bigint)) AS b(x) WHERE x BETWEEN s.seqmin AND s.seqmax"
+            "UNION ALL SELECT __dbgate_b.x FROM (VALUES ((-11)::bigint), ((-2)::bigint)) AS __dbgate_b(x) WHERE __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"
         ));
 
-        // 4. Cross-mixed multi-identity with decimal ("1.0") and scientific ("1e0", "1.5e2", "100e-2") literals
-        for (literal, expected_val) in [("1.0", 1i64), ("1e0", 1i64), ("1.5e2", 150i64), ("100e-2", 1i64)] {
+        // 4. Exact integral numeric literals canonicalize consistently in INSERT VALUES and later_explicit_values
+        for (literal, expected_val) in [
+            ("1.0", 1i64),
+            ("1.", 1i64),
+            (".5e1", 5i64),
+            ("+1.0", 1i64),
+            ("1e0", 1i64),
+            ("1.5e2", 150i64),
+            ("100e-2", 1i64),
+        ] {
             let sql = format_sql_insert_cells(
                 &cols(&["a", "b", "label"]),
                 &[
@@ -2474,7 +2555,7 @@ mod tests {
                     "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
                     format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
                     &format!(
-                        "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES ({literal}, DEFAULT, 'r2');"
+                        "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES ({expected_val}, DEFAULT, 'r2');"
                     ),
                     format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
                 ]
@@ -2482,5 +2563,52 @@ mod tests {
                 "failed for numeric literal {literal}"
             );
         }
+
+        // 5. Integral numeric literal canonicalization applies to integer types (all PG integer aliases),
+        //    identity columns even without column_types, and format_sql_insert, while keeping text columns quoted
+        let typed_int_sql = format_sql_insert(
+            &cols(&["c_int2", "c_int4", "c_int8", "c_serial", "c_text"]),
+            &[row(&[
+                Some("1."),
+                Some(".5e1"),
+                Some("+1.0"),
+                Some("1e0"),
+                Some("1."),
+            ])],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("nums".into()),
+                column_types: cols(&["smallint", "int4", "bigint", "serial", "text"]),
+                overriding_system_value: false,
+                identity_columns: vec![],
+            },
+        );
+        assert_eq!(
+            typed_int_sql,
+            "INSERT INTO \"public\".\"nums\" (\"c_int2\", \"c_int4\", \"c_int8\", \"c_serial\", \"c_text\") VALUES (1, 5, 1, 1, '1.');"
+        );
+
+        let untyped_identity_sql = format_sql_insert_cells(
+            &cols(&["id", "note"]),
+            &[vec![
+                SqlExportCell::Value(".5e1".into()),
+                SqlExportCell::Value(".5e1".into()),
+            ]],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("untyped_id".into()),
+                column_types: vec![],
+                overriding_system_value: true,
+                identity_columns: cols(&["id"]),
+            },
+        );
+        assert_eq!(
+            untyped_identity_sql,
+            [
+                "INSERT INTO \"public\".\"untyped_id\" (\"id\", \"note\") OVERRIDING SYSTEM VALUE VALUES (5, '.5e1');",
+                format_identity_setval_sql("\"public\".\"untyped_id\"", "id", &[]).as_str(),
+            ]
+            .join("\n")
+        );
     }
 }

@@ -47,7 +47,12 @@ import {
   tlsStatusTooltip,
 } from '../../src/ipc.js';
 import { setLocale } from '../../src/i18n.js';
-import { hasChanges, preservedRedisDraftEntries, redisSaveInput } from '../../src/workspaceChanges.js';
+import {
+  detachedRedisDraftEntries,
+  hasChanges,
+  preservedRedisDraftEntries,
+  redisSaveInput,
+} from '../../src/workspaceChanges.js';
 
 const origWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
 const origNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -721,7 +726,9 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
     assert.equal(lpushApplied.sessionLost, false);
     assert.equal(lpushApplied.shouldReconcileDb, false);
     assert.equal(lpushApplied.tabPatch.keyPreview, null);
-    assert.deepEqual(lpushApplied.tabPatch.redisDraft, { detachedListEditValue: 'edited-old-0' });
+    assert.deepEqual(lpushApplied.tabPatch.redisDraft, {
+      detachedEdits: [{ kind: 'list', value: 'edited-old-0' }],
+    });
     assert.equal(lpushApplied.tabPatch.saveMessage, null);
     assert.equal(lpushApplied.tabPatch.error.kind, 'redis_command');
     assert.equal(lpushApplied.tabPatch.error.code, 'NOPERM');
@@ -1108,7 +1115,10 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
     assert.equal(isRedisDraftCompatibleWithPreview({}, missing), true);
     assert.equal(isRedisDraftCompatibleWithPreview({ ttlDraft: '60' }, missing), false);
     assert.equal(isRedisDraftCompatibleWithPreview({ setNewMember: 'm' }, missing), false);
-    assert.equal(isRedisDraftCompatibleWithPreview({ detachedListEditValue: 'x' }, missing), false);
+    assert.equal(
+      isRedisDraftCompatibleWithPreview({ detachedEdits: [{ kind: 'list', value: 'x' }] }, missing),
+      false,
+    );
 
     assert.equal(isRedisDraftCompatibleWithPreview({ ttlDraft: '60' }, binaryStr), true);
     assert.equal(isRedisDraftCompatibleWithPreview({ stringDraft: '' }, editableStr), true);
@@ -1117,18 +1127,43 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
 
     assert.equal(isRedisDraftCompatibleWithPreview({ hashNewField: 'f', hashNewValue: 'v' }, hashPreview), true);
     assert.equal(isRedisDraftCompatibleWithPreview({ hashNewField: 'f' }, setPreview), false);
-    assert.equal(isRedisDraftCompatibleWithPreview({ detachedHashEditField: 'f' }, hashPreview), true);
-    assert.equal(isRedisDraftCompatibleWithPreview({ detachedHashEditField: 'f' }, listPreview), false);
+    assert.equal(
+      isRedisDraftCompatibleWithPreview({ detachedEdits: [{ kind: 'hash', field: 'f', value: '' }] }, hashPreview),
+      true,
+    );
+    assert.equal(
+      isRedisDraftCompatibleWithPreview({ detachedEdits: [{ kind: 'hash', field: 'f', value: '' }] }, listPreview),
+      false,
+    );
 
     assert.equal(isRedisDraftCompatibleWithPreview({ listNewValue: 'x', editingListIndex: 0 }, listPreview), true);
-    assert.equal(isRedisDraftCompatibleWithPreview({ detachedListEditValue: 'draft' }, listPreview), true);
-    assert.equal(isRedisDraftCompatibleWithPreview({ detachedListEditValue: 'draft' }, hashPreview), false);
+    assert.equal(
+      isRedisDraftCompatibleWithPreview({ detachedEdits: [{ kind: 'list', value: 'draft' }] }, listPreview),
+      true,
+    );
+    assert.equal(
+      isRedisDraftCompatibleWithPreview({ detachedEdits: [{ kind: 'list', value: 'draft' }] }, hashPreview),
+      false,
+    );
 
     assert.equal(isRedisDraftCompatibleWithPreview({ setNewMember: 'a' }, setPreview), true);
     assert.equal(isRedisDraftCompatibleWithPreview({ setNewMember: 'a' }, zsetPreview), false);
 
     assert.equal(isRedisDraftCompatibleWithPreview({ zsetNewMember: 'a', zsetNewScore: '1' }, zsetPreview), true);
-    assert.equal(isRedisDraftCompatibleWithPreview({ detachedZsetEditMember: 'a', detachedZsetEditScore: '2' }, zsetPreview), true);
+    assert.equal(
+      isRedisDraftCompatibleWithPreview(
+        { detachedEdits: [{ kind: 'zset', member: 'a', score: '2' }] },
+        zsetPreview,
+      ),
+      true,
+    );
+    assert.equal(
+      isRedisDraftCompatibleWithPreview(
+        { detachedEdits: [{ kind: 'zset', member: 'a', score: '2' }] },
+        hashPreview,
+      ),
+      false,
+    );
     assert.equal(isRedisDraftCompatibleWithPreview({ zsetNewMember: 'a' }, hashPreview), false);
   });
 
@@ -1208,8 +1243,7 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
         expectedDraft: {
           hashNewField: 'f2',
           hashNewValue: 'v2',
-          detachedHashEditField: 'f1_new',
-          detachedHashEditValue: 'v1_new',
+          detachedEdits: [{ kind: 'hash', field: 'f1_new', value: 'v1_new' }],
         },
         enMatch: /list/i,
       },
@@ -1286,11 +1320,167 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
     assert.equal(listApplied.reloaded, true);
     assert.equal(listApplied.tabPatch.keyPreview, nextListPreview);
     assert.equal(listApplied.tabPatch.error, null);
-    assert.deepEqual(listApplied.tabPatch.redisDraft, { detachedListEditValue: 'draft-b' });
+    assert.deepEqual(listApplied.tabPatch.redisDraft, {
+      detachedEdits: [{ kind: 'list', value: 'draft-b' }],
+    });
     const updatedListTab = { ...listTab, ...listApplied.tabPatch };
     assert.equal(hasChanges(updatedListTab), true);
     assert.equal(redisSaveInput(updatedListTab), null);
     assert.equal(canSaveGuardedTab(updatedListTab, owner, redisSaveInput(updatedListTab)), false);
+
+    // Consecutive List edits + RPUSH accumulate both edits in detachedEdits without overwriting
+    const secondListTab = {
+      ...updatedListTab,
+      redisDraft: {
+        ...updatedListTab.redisDraft,
+        listNewValue: 'd',
+        listPushPosition: 'tail',
+        editingListIndex: 0,
+        listEditValue: 'draft-a',
+      },
+    };
+    const nextListPreview2 = {
+      key: 'jobs:q',
+      exists: true,
+      keyType: 'list',
+      ttlSeconds: -1,
+      rows: [['0', 'a'], ['1', 'b'], ['2', 'c'], ['3', 'd']],
+    };
+    const secondListApplied = applyRedisMutationOutcome(
+      secondListTab,
+      { op: 'list_push', key: 'jobs:q', value: 'd', position: 'tail' },
+      { preview: nextListPreview2, reloadError: null },
+      { normalizeError, lang: 'en', elapsed: 4, now: 6100 },
+    );
+    assert.equal(secondListApplied.reloaded, true);
+    assert.deepEqual(secondListApplied.tabPatch.redisDraft, {
+      detachedEdits: [
+        { kind: 'list', value: 'draft-b' },
+        { kind: 'list', value: 'draft-a' },
+      ],
+    });
+    assert.equal(detachedRedisDraftEntries(secondListApplied.tabPatch.redisDraft).length, 2);
+
+    // 500-member ZSet editing member m500 -> adding lower-score member m0 pushes m500 out of preview.rows:
+    // stays in live preview with m500 cleanly detached into detachedEdits, blocking close-dialog save
+    const zsetRowsBefore = Array.from({ length: 500 }, (_, i) => [`m${i + 1}`, String(i + 1)]);
+    const zsetRowsAfter = Array.from({ length: 500 }, (_, i) => [`m${i}`, String(i)]);
+    const zsetTab = {
+      id: 't-zset-500',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 0,
+      key: 'scores:500',
+      keyPreview: {
+        key: 'scores:500',
+        exists: true,
+        keyType: 'zset',
+        ttlSeconds: -1,
+        truncated: true,
+        totalLength: 500,
+        rows: zsetRowsBefore,
+      },
+      redisDraft: {
+        zsetNewMember: 'm0',
+        zsetNewScore: '0',
+        editingZsetMember: 'm500',
+        zsetEditScore: '999',
+      },
+    };
+    const zsetPreviewAfter = {
+      key: 'scores:500',
+      exists: true,
+      keyType: 'zset',
+      ttlSeconds: -1,
+      truncated: true,
+      totalLength: 501,
+      rows: zsetRowsAfter,
+    };
+    const zsetApplied = applyRedisMutationOutcome(
+      zsetTab,
+      { op: 'zset_add', key: 'scores:500', member: 'm0', score: 0 },
+      { preview: zsetPreviewAfter, reloadError: null },
+      { normalizeError, lang: 'en', elapsed: 5, now: 7000 },
+    );
+    assert.equal(zsetApplied.reloaded, true);
+    assert.equal(zsetApplied.previewUpdated, true);
+    assert.equal(zsetApplied.tabPatch.keyPreview, zsetPreviewAfter);
+    assert.equal(zsetApplied.tabPatch.error, null);
+    assert.deepEqual(zsetApplied.tabPatch.redisDraft, {
+      detachedEdits: [{ kind: 'zset', member: 'm500', score: '999' }],
+    });
+    const updatedZsetTab = { ...zsetTab, ...zsetApplied.tabPatch };
+    assert.equal(hasChanges(updatedZsetTab), true);
+    assert.equal(redisSaveInput(updatedZsetTab), null);
+    assert.equal(canSaveGuardedTab(updatedZsetTab, owner, redisSaveInput(updatedZsetTab)), false);
+    assert.deepEqual(detachedRedisDraftEntries(updatedZsetTab.redisDraft), [
+      {
+        key: 'detached_0_zset_member',
+        labelKey: 'redis.preservedDraftField.detachedZsetEditMember',
+        value: 'm500',
+        multiline: false,
+      },
+      {
+        key: 'detached_0_zset_score',
+        labelKey: 'redis.preservedDraftField.detachedZsetEditScore',
+        value: '999',
+        multiline: false,
+      },
+    ]);
+
+    // Even if an un-detached active inline edit somehow references a row missing from keyPreview.rows,
+    // canSaveGuardedTab strictly blocks blind saving from the close dialog
+    const unDetachedMissingZset = {
+      ...zsetTab,
+      keyPreview: zsetPreviewAfter,
+      redisDraft: { editingZsetMember: 'm500', zsetEditScore: '999' },
+    };
+    assert.deepEqual(redisSaveInput(unDetachedMissingZset), {
+      op: 'zset_add',
+      member: 'm500',
+      score: 999,
+      editing: true,
+      key: 'scores:500',
+    });
+    assert.equal(
+      canSaveGuardedTab(unDetachedMissingZset, owner, redisSaveInput(unDetachedMissingZset)),
+      false,
+    );
+    const activePresentZset = {
+      ...zsetTab,
+      keyPreview: zsetPreviewAfter,
+      redisDraft: { editingZsetMember: 'm499', zsetEditScore: '999' },
+    };
+    assert.equal(
+      canSaveGuardedTab(activePresentZset, owner, redisSaveInput(activePresentZset)),
+      true,
+    );
+    const unDetachedMissingHash = {
+      id: 't-hash-missing',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 0,
+      key: 'user:1',
+      keyPreview: { key: 'user:1', exists: true, keyType: 'hash', rows: [['a', '1']] },
+      redisDraft: { editingHashField: 'missing', hashEditField: 'missing', hashEditValue: '2' },
+    };
+    assert.equal(
+      canSaveGuardedTab(unDetachedMissingHash, owner, redisSaveInput(unDetachedMissingHash)),
+      false,
+    );
+    const unDetachedMissingList = {
+      id: 't-list-missing',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 0,
+      key: 'jobs:q',
+      keyPreview: { key: 'jobs:q', exists: true, keyType: 'list', rows: [['0', 'a']] },
+      redisDraft: { editingListIndex: 3, listEditValue: 'x' },
+    };
+    assert.equal(
+      canSaveGuardedTab(unDetachedMissingList, owner, redisSaveInput(unDetachedMissingList)),
+      false,
+    );
   });
 
   test('reconcileRedisDbChange updates session DB, clears stale keys/tabs, and preserves dirty key tab db binding', () => {

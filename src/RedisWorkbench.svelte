@@ -100,14 +100,37 @@
   function shallowEqualDraft(a, b) {
     if (a === b) return true;
     if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!shallowEqualDraft(a[i], b[i])) return false;
+      }
+      return true;
+    }
     const keysA = Object.keys(a);
     const keysB = Object.keys(b);
     if (keysA.length !== keysB.length) return false;
     for (let i = 0; i < keysA.length; i += 1) {
       const k = keysA[i];
-      if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      const valA = a[k];
+      const valB = b[k];
+      if (valA === valB) continue;
+      if (Array.isArray(valA) && Array.isArray(valB)) {
+        if (!shallowEqualDraft(valA, valB)) return false;
+        continue;
+      }
+      return false;
     }
     return true;
+  }
+
+  function hydrateRedisValues(preview, draft) {
+    const next = { ...initialRedisValues(preview), ...draft };
+    next.detachedEdits = Array.isArray(draft?.detachedEdits)
+      ? draft.detachedEdits.map(item => (item && typeof item === 'object' ? { ...item } : item))
+      : [];
+    return next;
   }
 
   $: if (editor) {
@@ -117,7 +140,7 @@
 
   // Key-editor drafts
   let syncedPreviewRef = null;
-  let values = { ...initialRedisValues(tab.keyPreview ?? null), ...tab.redisDraft };
+  let values = hydrateRedisValues(tab.keyPreview ?? null, tab.redisDraft);
   let ttlOpen = tab.redisDraft?.ttlDraft !== undefined;
 
   // Copy & export menu state
@@ -493,7 +516,7 @@
   let keyRowDisplayCache = [];
   $: if (keyPreview !== syncedPreviewRef) {
     syncedPreviewRef = keyPreview;
-    values = { ...initialRedisValues(keyPreview), ...tab.redisDraft };
+    values = hydrateRedisValues(keyPreview, tab.redisDraft);
     keyRowDisplayCache = new Array((keyPreview?.rows || []).length);
     tableScrollTop = 0;
   }
@@ -1276,7 +1299,8 @@
                 </div>
                 <div class="detached-draft-fields">
                   {#each detachedDraftEntries as entry (entry.key)}
-                    {@const fieldLabel = entry.labelKey ? t(lang, entry.labelKey) : entry.key}
+                    {@const baseLabel = entry.labelKey ? t(lang, entry.labelKey) : entry.key}
+                    {@const fieldLabel = entry.labelSuffix ? `${baseLabel} ${entry.labelSuffix}` : baseLabel}
                     <div
                       class="detached-draft-field"
                       data-testid={`RedisWorkbench_detachedDraftField_${entry.key}`}
@@ -1290,6 +1314,7 @@
                           class="string-textarea detached-draft-textarea"
                           data-testid={`RedisWorkbench_detachedDraft_${entry.key}`}
                           aria-label={fieldLabel}
+                          placeholder={entry.value === '' ? '""' : undefined}
                           readonly
                           spellcheck="false"
                           rows="3"
@@ -1302,6 +1327,7 @@
                           class="inline-input preserved-draft-input"
                           data-testid={`RedisWorkbench_detachedDraft_${entry.key}`}
                           aria-label={fieldLabel}
+                          placeholder={entry.value === '' ? '""' : undefined}
                           readonly
                           spellcheck="false"
                           value={entry.value}
@@ -1982,7 +2008,8 @@
           </div>
           <div class="preserved-draft-pane" data-testid="RedisWorkbench_preservedDraftPane">
             {#each preservedDraftEntries as entry (entry.key)}
-              {@const fieldLabel = entry.labelKey ? t(lang, entry.labelKey) : entry.key}
+              {@const baseLabel = entry.labelKey ? t(lang, entry.labelKey) : entry.key}
+              {@const fieldLabel = entry.labelSuffix ? `${baseLabel} ${entry.labelSuffix}` : baseLabel}
               {@const displayValue =
                 entry.key === 'listPushPosition'
                   ? entry.value === 'head'
@@ -2007,6 +2034,7 @@
                       ? 'RedisWorkbench_preservedStringDraft'
                       : `RedisWorkbench_preservedDraft_${entry.key}`}
                     aria-label={fieldLabel}
+                    placeholder={displayValue === '' ? '""' : undefined}
                     readonly
                     spellcheck="false"
                     value={displayValue}
@@ -2018,6 +2046,7 @@
                     class="inline-input preserved-draft-input"
                     data-testid={`RedisWorkbench_preservedDraft_${entry.key}`}
                     aria-label={fieldLabel}
+                    placeholder={displayValue === '' ? '""' : undefined}
                     readonly
                     spellcheck="false"
                     value={displayValue}

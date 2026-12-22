@@ -1,6 +1,6 @@
 import { get } from 'svelte/store';
 import { locale, t } from './i18n.js';
-import { remainingRedisDraft } from './workspaceChanges.js';
+import { hasActiveInlineEditTargetInPreview, remainingRedisDraft } from './workspaceChanges.js';
 
 export const DEFAULT_PG_SQL = 'SELECT current_database(), current_user, version();';
 export const DEFAULT_REDIS_CMD = 'PING';
@@ -350,9 +350,7 @@ export function isRedisDraftCompatibleWithPreview(draft, preview) {
       'hashNewValue' in draft ||
       'editingHashField' in draft ||
       'hashEditField' in draft ||
-      'hashEditValue' in draft ||
-      'detachedHashEditField' in draft ||
-      'detachedHashEditValue' in draft) &&
+      'hashEditValue' in draft) &&
     keyType !== 'hash'
   ) {
     return false;
@@ -361,8 +359,7 @@ export function isRedisDraftCompatibleWithPreview(draft, preview) {
     ('listNewValue' in draft ||
       'listPushPosition' in draft ||
       'editingListIndex' in draft ||
-      'listEditValue' in draft ||
-      'detachedListEditValue' in draft) &&
+      'listEditValue' in draft) &&
     keyType !== 'list'
   ) {
     return false;
@@ -374,12 +371,18 @@ export function isRedisDraftCompatibleWithPreview(draft, preview) {
     ('zsetNewMember' in draft ||
       'zsetNewScore' in draft ||
       'editingZsetMember' in draft ||
-      'zsetEditScore' in draft ||
-      'detachedZsetEditMember' in draft ||
-      'detachedZsetEditScore' in draft) &&
+      'zsetEditScore' in draft) &&
     keyType !== 'zset'
   ) {
     return false;
+  }
+  if (Array.isArray(draft.detachedEdits)) {
+    for (const item of draft.detachedEdits) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.kind === 'hash' && keyType !== 'hash') return false;
+      if (item.kind === 'list' && keyType !== 'list') return false;
+      if (item.kind === 'zset' && keyType !== 'zset') return false;
+    }
   }
   return true;
 }
@@ -629,7 +632,8 @@ export function canSaveGuardedTab(tab, owner, hasSaveInput) {
       tab.type === 'redis-key' &&
       (tab.db !== owner.info?.db ||
         !tab.keyPreview?.exists ||
-        !isRedisDraftCompatibleWithPreview(tab.redisDraft, tab.keyPreview))
+        !isRedisDraftCompatibleWithPreview(tab.redisDraft, tab.keyPreview) ||
+        !hasActiveInlineEditTargetInPreview(tab.redisDraft, tab.keyPreview))
     ) &&
     !(tab.type === 'pg-preview' && tab.database !== owner.info?.database)
   );
