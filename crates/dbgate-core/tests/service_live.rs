@@ -2825,6 +2825,13 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
                );
                CREATE TABLE "{schema}".bounded_multi_dst (
                  LIKE "{schema}".bounded_multi_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".multi_radix_dst (
+                 LIKE "{schema}".multi_lit_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".multi_radix_bad_dst (
+                 LIKE "{schema}".multi_lit_src INCLUDING ALL
                );"#
         ),
     )
@@ -3209,6 +3216,149 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
             vec![Some("11".into()), Some("2".into()), Some("r2".into())],
         ]
     );
+
+    // ------------------------------------------------------------------
+    // 5. Cross-mixed multi-identity with PostgreSQL 16 radix (0x/0o/0b) and
+    //    underscore-separated integer literals: zero 23505 collisions and exact
+    //    restored integer values, plus post-restore plain INSERT
+    // ------------------------------------------------------------------
+    let multi_radix_sql = export_pg_table_cells(
+        &multi_meta,
+        &[
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Value("r1".into()),
+            ],
+            vec![
+                SqlExportCell::Value("0x1".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r2".into()),
+            ],
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("2".into()),
+                SqlExportCell::Value("r3".into()),
+            ],
+            vec![
+                SqlExportCell::Value("0o2".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r4".into()),
+            ],
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("3".into()),
+                SqlExportCell::Value("r5".into()),
+            ],
+            vec![
+                SqlExportCell::Value("0b11".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r6".into()),
+            ],
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("4".into()),
+                SqlExportCell::Value("r7".into()),
+            ],
+            vec![
+                SqlExportCell::Value("1_0".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r8".into()),
+            ],
+            vec![
+                SqlExportCell::Value("-0x1".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r9".into()),
+            ],
+            vec![
+                SqlExportCell::Value("0x_4".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r10".into()),
+            ],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"multi_lit_src\""),
+        &format!("\"{schema}\".\"multi_radix_dst\""),
+    );
+    svc.execute(&conn_id, &multi_radix_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".multi_radix_dst (label) VALUES ('r11');"#),
+    )
+    .await
+    .unwrap();
+    let multi_radix_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT a, b, label FROM "{schema}".multi_radix_dst ORDER BY a ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        multi_radix_rows.rows,
+        vec![
+            vec![Some("-1".into()), Some("9".into()), Some("r9".into())],
+            vec![Some("1".into()), Some("5".into()), Some("r2".into())],
+            vec![Some("2".into()), Some("6".into()), Some("r4".into())],
+            vec![Some("3".into()), Some("7".into()), Some("r6".into())],
+            vec![Some("4".into()), Some("10".into()), Some("r10".into())],
+            vec![Some("10".into()), Some("8".into()), Some("r8".into())],
+            vec![Some("11".into()), Some("1".into()), Some("r1".into())],
+            vec![Some("12".into()), Some("2".into()), Some("r3".into())],
+            vec![Some("13".into()), Some("3".into()), Some("r5".into())],
+            vec![Some("14".into()), Some("4".into()), Some("r7".into())],
+            vec![Some("15".into()), Some("11".into()), Some("r11".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 6. Malformed PG 16 radix/underscore and fractional literals are emitted
+    //    quoted and rejected by PostgreSQL 16 with SQLSTATE 22P02
+    // ------------------------------------------------------------------
+    for bad_literal in ["0x1_", "1__0", "1.2"] {
+        svc.execute(
+            &conn_id,
+            &format!(r#"TRUNCATE TABLE "{schema}".multi_radix_bad_dst RESTART IDENTITY;"#),
+        )
+        .await
+        .unwrap();
+        let bad_sql = export_pg_table_cells(
+            &multi_meta,
+            &[
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Value("r1".into()),
+                ],
+                vec![
+                    SqlExportCell::Value(bad_literal.into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r2".into()),
+                ],
+            ],
+            ExportFormat::SqlInsert,
+        )
+        .replace(
+            &format!("\"{schema}\".\"multi_lit_src\""),
+            &format!("\"{schema}\".\"multi_radix_bad_dst\""),
+        );
+        assert!(
+            bad_sql.contains(&format!("VALUES ('{bad_literal}', DEFAULT, 'r2');")),
+            "expected quoted malformed literal {bad_literal} in SQL:\n{bad_sql}"
+        );
+        let bad_err = svc
+            .execute(&conn_id, &bad_sql)
+            .await
+            .expect_err(&format!("malformed literal {bad_literal:?} must fail with 22P02"));
+        assert_eq!(bad_err.kind, ErrorKind::Sql);
+        assert_eq!(
+            bad_err.code.as_deref(),
+            Some("22P02"),
+            "expected 22P02 for {bad_literal:?}, got {bad_err:?}"
+        );
+    }
 
     svc.execute(
         &conn_id,

@@ -586,116 +586,11 @@ fn format_sql_bigint_literal(value: i64) -> String {
     }
 }
 
-/// Parses an exact SQL integer, zero-fraction decimal, or scientific-notation numeric literal
-/// (e.g. `"1"`, `"-2"`, `"+5"`, `"1.0"`, `"-2.00"`, `"1."`, `"1e0"`, `"1.5e2"`, `"100e-2"`)
-/// into an `i64`. Rejects non-integer fractions, malformed literals, and out-of-`i64` overflow.
-fn parse_sql_integer_literal(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
+fn trim_pg_ascii_whitespace(raw: &str) -> &str {
+    raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+}
 
-    let mut pos = 0;
-    let neg = match bytes[pos] {
-        b'-' => {
-            pos += 1;
-            true
-        }
-        b'+' => {
-            pos += 1;
-            false
-        }
-        _ => false,
-    };
-    if pos >= bytes.len() {
-        return None;
-    }
-
-    let rest = &s[pos..];
-    let (mantissa, exp_part) = match rest.find(['e', 'E']) {
-        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
-        None => (rest, None),
-    };
-
-    let exp: i128 = if let Some(exp_str) = exp_part {
-        let exp_bytes = exp_str.as_bytes();
-        if exp_bytes.is_empty() {
-            return None;
-        }
-        let mut epos = 0;
-        let exp_neg = match exp_bytes[epos] {
-            b'-' => {
-                epos += 1;
-                true
-            }
-            b'+' => {
-                epos += 1;
-                false
-            }
-            _ => false,
-        };
-        if epos >= exp_bytes.len() {
-            return None;
-        }
-        let mut exp_mag: i128 = 0;
-        for &b in &exp_bytes[epos..] {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            exp_mag = exp_mag
-                .saturating_mul(10)
-                .saturating_add((b - b'0') as i128)
-                .min(i64::MAX as i128);
-        }
-        if exp_neg {
-            -exp_mag
-        } else {
-            exp_mag
-        }
-    } else {
-        0
-    };
-
-    let (int_part, frac_part) = match mantissa.find('.') {
-        Some(dot) => (&mantissa[..dot], &mantissa[dot + 1..]),
-        None => (mantissa, ""),
-    };
-    if (int_part.is_empty() && frac_part.is_empty())
-        || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-
-    let mut digits = Vec::with_capacity(int_part.len() + frac_part.len());
-    digits.extend_from_slice(int_part.as_bytes());
-    digits.extend_from_slice(frac_part.as_bytes());
-
-    let first_non_zero = match digits.iter().position(|&b| b != b'0') {
-        Some(idx) => idx,
-        None => return Some(0),
-    };
-    let last_non_zero = digits
-        .iter()
-        .rposition(|&b| b != b'0')
-        .unwrap_or(first_non_zero);
-    let sig = &digits[first_non_zero..=last_non_zero];
-    let trailing_zeros = (digits.len() - 1 - last_non_zero) as i128;
-
-    let scale = exp - (frac_part.len() as i128) + trailing_zeros;
-    if scale < 0 || (sig.len() as i128) + scale > 19 {
-        return None;
-    }
-
-    let mut mag: u64 = 0;
-    for &b in sig {
-        mag = mag.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-    }
-    for _ in 0..scale {
-        mag = mag.checked_mul(10)?;
-    }
-
+fn i64_from_sign_and_magnitude(neg: bool, mag: u64) -> Option<i64> {
     if neg {
         let min_abs = i64::MIN.unsigned_abs();
         if mag < min_abs {
@@ -710,6 +605,196 @@ fn parse_sql_integer_literal(raw: &str) -> Option<i64> {
     } else {
         None
     }
+}
+
+fn parse_pg_radix_prefix(rest: &str) -> Option<(u64, &str)> {
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'0' {
+        match bytes[1] {
+            b'x' | b'X' => Some((16, &rest[2..])),
+            b'o' | b'O' => Some((8, &rest[2..])),
+            b'b' | b'B' => Some((2, &rest[2..])),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Parses the unsigned body after a PostgreSQL 16 radix prefix (`0x`/`0o`/`0b`).
+///
+/// Allows a single `_` right after the prefix (`0x_1`) or between digits (`0x1_a_f`),
+/// and rejects empty bodies, trailing `_`, adjacent `__`, out-of-radix digits, and `u64` overflow.
+fn parse_pg_radix_magnitude(body: &str, radix: u64) -> Option<u64> {
+    let bytes = body.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut mag: u64 = 0;
+    let mut has_digit = false;
+    let mut prev_underscore = false;
+    for &b in bytes {
+        if b == b'_' {
+            if prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+            continue;
+        }
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' => (b - b'a' + 10) as u64,
+            b'A'..=b'F' => (b - b'A' + 10) as u64,
+            _ => return None,
+        };
+        if digit >= radix {
+            return None;
+        }
+        mag = mag.checked_mul(radix)?.checked_add(digit)?;
+        has_digit = true;
+        prev_underscore = false;
+    }
+    if !has_digit || prev_underscore {
+        return None;
+    }
+    Some(mag)
+}
+
+/// Validates a PostgreSQL 16 decimal digit group with optional `_` separators and strips `_`.
+///
+/// Allows ASCII digits `0-9` with single `_` separators strictly between digits (never leading,
+/// trailing, or adjacent `__`).
+fn strip_pg_decimal_underscores(part: &str) -> Option<Vec<u8>> {
+    let bytes = part.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut prev_underscore = true;
+    for &b in bytes {
+        if b == b'_' {
+            if prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+        } else if b.is_ascii_digit() {
+            out.push(b);
+            prev_underscore = false;
+        } else {
+            return None;
+        }
+    }
+    if prev_underscore {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parses an exact SQL integer (including PostgreSQL 16 `0x`/`0o`/`0b` radix literals and `_`
+/// digit separators), zero-fraction decimal, or scientific-notation numeric literal (e.g. `"1"`,
+/// `"-2"`, `"+5"`, `"0x_1_a"`, `"0o7_7"`, `"0b1_010"`, `"1_000"`, `"1.0"`, `"-2.00"`, `"1."`,
+/// `"1e0"`, `"1.5e2"`, `"100e-2"`) into an `i64`. Rejects non-integer fractions, malformed
+/// literals, misplaced underscores, and out-of-`i64` overflow.
+fn parse_sql_integer_literal(raw: &str) -> Option<i64> {
+    let s = trim_pg_ascii_whitespace(raw);
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let (neg, rest) = match bytes[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    if let Some((radix, body)) = parse_pg_radix_prefix(rest) {
+        let mag = parse_pg_radix_magnitude(body, radix)?;
+        return i64_from_sign_and_magnitude(neg, mag);
+    }
+
+    let (mantissa, exp_part) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+
+    let exp: i128 = if let Some(exp_str) = exp_part {
+        let exp_bytes = exp_str.as_bytes();
+        if exp_bytes.is_empty() {
+            return None;
+        }
+        let (exp_neg, exp_digits_str) = match exp_bytes[0] {
+            b'-' => (true, &exp_str[1..]),
+            b'+' => (false, &exp_str[1..]),
+            _ => (false, exp_str),
+        };
+        let exp_digits = strip_pg_decimal_underscores(exp_digits_str)?;
+        let mut exp_mag: i128 = 0;
+        for &b in &exp_digits {
+            exp_mag = exp_mag
+                .saturating_mul(10)
+                .saturating_add((b - b'0') as i128)
+                .min(i64::MAX as i128);
+        }
+        if exp_neg {
+            -exp_mag
+        } else {
+            exp_mag
+        }
+    } else {
+        0
+    };
+
+    let (int_str, frac_str) = match mantissa.find('.') {
+        Some(dot) => (&mantissa[..dot], &mantissa[dot + 1..]),
+        None => (mantissa, ""),
+    };
+    if int_str.is_empty() && frac_str.is_empty() {
+        return None;
+    }
+    let int_digits = if int_str.is_empty() {
+        Vec::new()
+    } else {
+        strip_pg_decimal_underscores(int_str)?
+    };
+    let frac_digits = if frac_str.is_empty() {
+        Vec::new()
+    } else {
+        strip_pg_decimal_underscores(frac_str)?
+    };
+
+    let mut digits = Vec::with_capacity(int_digits.len() + frac_digits.len());
+    digits.extend_from_slice(&int_digits);
+    digits.extend_from_slice(&frac_digits);
+
+    let first_non_zero = match digits.iter().position(|&b| b != b'0') {
+        Some(idx) => idx,
+        None => return Some(0),
+    };
+    let last_non_zero = digits
+        .iter()
+        .rposition(|&b| b != b'0')
+        .unwrap_or(first_non_zero);
+    let sig = &digits[first_non_zero..=last_non_zero];
+    let trailing_zeros = (digits.len() - 1 - last_non_zero) as i128;
+
+    let scale = exp - (frac_digits.len() as i128) + trailing_zeros;
+    if scale < 0 || (sig.len() as i128) + scale > 19 {
+        return None;
+    }
+
+    let mut mag: u64 = 0;
+    for &b in sig {
+        mag = mag.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    for _ in 0..scale {
+        mag = mag.checked_mul(10)?;
+    }
+
+    i64_from_sign_and_magnitude(neg, mag)
 }
 
 fn format_identity_reachable_predicate(val_bigint: &str, val_numeric: &str) -> String {
@@ -2420,13 +2505,92 @@ mod tests {
         assert_eq!(parse_sql_integer_literal("-9223372036854775808.0e0"), Some(i64::MIN));
         assert_eq!(parse_sql_integer_literal("1e18"), Some(1_000_000_000_000_000_000));
 
-        // Rejects non-integer fractions, malformed literals, and i64 overflow
+        // PostgreSQL 16 non-decimal radix literals (0x/0o/0b) and underscore digit separators
+        assert_eq!(parse_sql_integer_literal("0x1"), Some(1));
+        assert_eq!(parse_sql_integer_literal("+0X_1_a"), Some(26));
+        assert_eq!(parse_sql_integer_literal("0x1_a_f"), Some(431));
+        assert_eq!(parse_sql_integer_literal("-0x1"), Some(-1));
+        assert_eq!(parse_sql_integer_literal("0x_1"), Some(1));
+        assert_eq!(parse_sql_integer_literal("0x_4"), Some(4));
+        assert_eq!(parse_sql_integer_literal("0x1e0"), Some(480));
+        assert_eq!(parse_sql_integer_literal("0x0"), Some(0));
+        assert_eq!(parse_sql_integer_literal("-0x0"), Some(0));
+        assert_eq!(parse_sql_integer_literal("+0x_0"), Some(0));
+        assert_eq!(
+            parse_sql_integer_literal("0x00000000000000000000000001"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_sql_integer_literal("0x7fff_ffff_ffff_ffff"),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_sql_integer_literal("-0x8000_0000_0000_0000"),
+            Some(i64::MIN)
+        );
+        assert_eq!(parse_sql_integer_literal("0o1"), Some(1));
+        assert_eq!(parse_sql_integer_literal("0O7"), Some(7));
+        assert_eq!(parse_sql_integer_literal("0o_1"), Some(1));
+        assert_eq!(parse_sql_integer_literal("0o7_7"), Some(63));
+        assert_eq!(parse_sql_integer_literal("-0o_7"), Some(-7));
+        assert_eq!(
+            parse_sql_integer_literal("0o777777777777777777777"),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_sql_integer_literal("-0o1000000000000000000000"),
+            Some(i64::MIN)
+        );
+        assert_eq!(parse_sql_integer_literal("0b1"), Some(1));
+        assert_eq!(parse_sql_integer_literal("0B10"), Some(2));
+        assert_eq!(parse_sql_integer_literal("0b_1"), Some(1));
+        assert_eq!(parse_sql_integer_literal("0b1_010"), Some(10));
+        assert_eq!(parse_sql_integer_literal("-0b11"), Some(-3));
+        assert_eq!(
+            parse_sql_integer_literal(
+                "0b111111111111111111111111111111111111111111111111111111111111111"
+            ),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_sql_integer_literal(
+                "-0b1000000000000000000000000000000000000000000000000000000000000000"
+            ),
+            Some(i64::MIN)
+        );
+        assert_eq!(parse_sql_integer_literal("1_000"), Some(1000));
+        assert_eq!(parse_sql_integer_literal("-1_000"), Some(-1000));
+        assert_eq!(parse_sql_integer_literal("+1_0"), Some(10));
+        assert_eq!(parse_sql_integer_literal("-1_2_3"), Some(-123));
+        assert_eq!(parse_sql_integer_literal("0_0"), Some(0));
+        assert_eq!(parse_sql_integer_literal("0_1"), Some(1));
+        assert_eq!(parse_sql_integer_literal("1_000.0"), Some(1000));
+        assert_eq!(parse_sql_integer_literal("1_000.0_0"), Some(1000));
+        assert_eq!(parse_sql_integer_literal("1_000."), Some(1000));
+        assert_eq!(parse_sql_integer_literal("1_000e0"), Some(1000));
+        assert_eq!(parse_sql_integer_literal("1_000e+1_0"), Some(10_000_000_000_000));
+        assert_eq!(parse_sql_integer_literal("100_000e-2"), Some(1000));
+        assert_eq!(parse_sql_integer_literal(".5_0e1"), Some(5));
+        assert_eq!(parse_sql_integer_literal("1.5_0e2"), Some(150));
+        assert_eq!(
+            parse_sql_integer_literal("9_223_372_036_854_775_807"),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_sql_integer_literal("-9_223_372_036_854_775_808"),
+            Some(i64::MIN)
+        );
+        assert_eq!(parse_sql_integer_literal("\t0x1\n"), Some(1));
+        assert_eq!(parse_sql_integer_literal("\x0b0o7\x0c"), Some(7));
+
+        // Rejects non-integer fractions, malformed literals, misplaced underscores, and i64 overflow
         for bad in [
             "",
             "   ",
             "+",
             "-",
             ".",
+            ".e0",
             "1.5",
             "-2.01",
             "100e-3",
@@ -2445,6 +2609,58 @@ mod tests {
             "1e19",
             "1e999999999999999999999",
             "1e-999999999999999999999",
+            // Malformed radix literals and radix overflow
+            "0x",
+            "0X",
+            "0x_",
+            "0x1_",
+            "0x__1",
+            "0x1__2",
+            "0x1g",
+            "0x1.0",
+            "00x1",
+            "- 0x1",
+            "+ 1",
+            "0o",
+            "0o_",
+            "0o1_",
+            "0o__1",
+            "0o1__2",
+            "0o8",
+            "0b",
+            "0b_",
+            "0b1_",
+            "0b__1",
+            "0b1__0",
+            "0b2",
+            "0x8000_0000_0000_0000",
+            "-0x8000_0000_0000_0001",
+            "0x1_0000_0000_0000_0000",
+            "0o1000000000000000000000",
+            "0b1000000000000000000000000000000000000000000000000000000000000000",
+            // Misplaced decimal / scientific underscores and non-ASCII whitespace
+            "_",
+            "_1",
+            "+_1",
+            "-_1",
+            "1_",
+            "0_",
+            "_0",
+            "1__0",
+            "1_.0",
+            "1._0",
+            "1_.",
+            "._5e1",
+            "1e_2",
+            "1_e2",
+            "1e+_2",
+            "1e-_2",
+            ".5_e1",
+            "1e2_",
+            "1__0.0",
+            "1.0__0",
+            "1e1__0",
+            "\u{00A0}1",
         ] {
             assert_eq!(
                 parse_sql_integer_literal(bad),
@@ -2588,7 +2804,8 @@ mod tests {
             "UNION ALL SELECT __dbgate_b.x FROM (VALUES ((-11)::bigint), ((-2)::bigint)) AS __dbgate_b(x) WHERE ((__dbgate_seq.seqincrement > 0 AND ((__dbgate_b.x BETWEEN __dbgate_seq.seqstart AND __dbgate_seq.seqmax"
         ));
 
-        // 4. Exact integral numeric literals canonicalize consistently in INSERT VALUES and later_explicit_values
+        // 4. Exact integral numeric and PG 16 radix/underscore literals canonicalize consistently
+        //    in INSERT VALUES and later_explicit_values
         for (literal, expected_val) in [
             ("1.0", 1i64),
             ("1.", 1i64),
@@ -2597,6 +2814,14 @@ mod tests {
             ("1e0", 1i64),
             ("1.5e2", 150i64),
             ("100e-2", 1i64),
+            ("0x1", 1i64),
+            ("0x_1", 1i64),
+            ("0o1", 1i64),
+            ("0b1", 1i64),
+            ("1_0", 10i64),
+            ("-0x1", -1i64),
+            ("0x_4", 4i64),
+            ("1_000", 1000i64),
         ] {
             let sql = format_sql_insert_cells(
                 &cols(&["a", "b", "label"]),
@@ -2628,6 +2853,41 @@ mod tests {
                 ]
                 .join("\n"),
                 "failed for numeric literal {literal}"
+            );
+        }
+
+        // Malformed PG 16 radix/underscore literals are quoted and omitted from later_explicit_values
+        for bad in ["0x1_", "1__0", "0o8", "0b2", "_1", "0x_"] {
+            let sql = format_sql_insert_cells(
+                &cols(&["a", "b", "label"]),
+                &[
+                    vec![
+                        SqlExportCell::Default,
+                        SqlExportCell::Value("1".into()),
+                        SqlExportCell::Value("r1".into()),
+                    ],
+                    vec![
+                        SqlExportCell::Value(bad.into()),
+                        SqlExportCell::Default,
+                        SqlExportCell::Value("r2".into()),
+                    ],
+                ],
+                &multi_opts,
+            );
+            assert_eq!(
+                sql,
+                [
+                    format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
+                    "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
+                    format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
+                    &format!(
+                        "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES ('{bad}', DEFAULT, 'r2');"
+                    ),
+                    format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
+                    format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
+                ]
+                .join("\n"),
+                "failed for malformed literal {bad}"
             );
         }
 
@@ -2677,6 +2937,124 @@ mod tests {
             ]
             .join("\n")
         );
+
+        // 6. PG 16 radix and underscore literals in format_sql_insert and format_sql_insert_values
+        //    canonicalize on integer/identity columns while staying quoted on text columns
+        let pg16_typed_sql = format_sql_insert(
+            &cols(&["c_hex", "c_oct", "c_bin", "c_dec", "c_bad", "c_text"]),
+            &[row(&[
+                Some("0x_1_a"),
+                Some("0o7_7"),
+                Some("0b1_010"),
+                Some("1_000"),
+                Some("0x1_"),
+                Some("0x_1_a"),
+            ])],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("pg16_nums".into()),
+                column_types: cols(&["integer", "int4", "smallint", "bigint", "integer", "text"]),
+                overriding_system_value: false,
+                identity_columns: vec![],
+            },
+        );
+        assert_eq!(
+            pg16_typed_sql,
+            "INSERT INTO \"public\".\"pg16_nums\" (\"c_hex\", \"c_oct\", \"c_bin\", \"c_dec\", \"c_bad\", \"c_text\") VALUES (26, 63, 10, 1000, '0x1_', '0x_1_a');"
+        );
+
+        let pg16_json_sql = format_sql_insert_values(
+            &cols(&["id", "c_int", "c_bad", "c_text"]),
+            &[vec![
+                serde_json::json!("0x1"),
+                serde_json::json!("1_000"),
+                serde_json::json!("1__0"),
+                serde_json::json!("0x1"),
+            ]],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("pg16_json".into()),
+                column_types: cols(&["", "integer", "bigint", "text"]),
+                overriding_system_value: true,
+                identity_columns: cols(&["id"]),
+            },
+        );
+        assert_eq!(
+            pg16_json_sql,
+            [
+                "INSERT INTO \"public\".\"pg16_json\" (\"id\", \"c_int\", \"c_bad\", \"c_text\") OVERRIDING SYSTEM VALUE VALUES (1, 1000, '1__0', '0x1');",
+                format_identity_setval_sql("\"public\".\"pg16_json\"", "id", &[]).as_str(),
+            ]
+            .join("\n")
+        );
+
+        // 7. Multi-row cross-mixed batch with mixed PG 16 radix/underscore literals reserves every
+        //    later explicit value and emits canonical decimal values in INSERT statements
+        let multi_radix_batch = format_sql_insert_cells(
+            &cols(&["a", "b", "label"]),
+            &[
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Value("r1".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("0x1".into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r2".into()),
+                ],
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("2".into()),
+                    SqlExportCell::Value("r3".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("0o2".into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r4".into()),
+                ],
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("3".into()),
+                    SqlExportCell::Value("r5".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("0b11".into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r6".into()),
+                ],
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("4".into()),
+                    SqlExportCell::Value("r7".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("1_0".into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r8".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("-0x1".into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r9".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("0x_4".into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r10".into()),
+                ],
+            ],
+            &multi_opts,
+        );
+        assert!(multi_radix_batch.starts_with(
+            &format_identity_setval_sql("\"public\".\"dual\"", "a", &[-1, 1, 2, 3, 4, 10])
+        ));
+        assert!(multi_radix_batch.contains("VALUES (1, DEFAULT, 'r2');"));
+        assert!(multi_radix_batch.contains("VALUES (2, DEFAULT, 'r4');"));
+        assert!(multi_radix_batch.contains("VALUES (3, DEFAULT, 'r6');"));
+        assert!(multi_radix_batch.contains("VALUES (10, DEFAULT, 'r8');"));
+        assert!(multi_radix_batch.contains("VALUES (-1, DEFAULT, 'r9');"));
+        assert!(multi_radix_batch.contains("VALUES (4, DEFAULT, 'r10');"));
     }
 
     #[test]
