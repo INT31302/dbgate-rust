@@ -4497,4 +4497,172 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn vault_parallel_connects_serialize_master_key_lookup_for_single_prompt() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Barrier;
+
+        struct PromptSimKeychain {
+            inner: MockKeychainBackend,
+            acl_granted: AtomicBool,
+            in_flight: AtomicUsize,
+            max_concurrent: AtomicUsize,
+            prompt_count: AtomicUsize,
+            cancel_on_prompt: AtomicBool,
+        }
+
+        impl vault::KeychainBackend for PromptSimKeychain {
+            fn get_secret(
+                &self,
+                service: &str,
+                account: &str,
+            ) -> Result<zeroize::Zeroizing<Vec<u8>>, KeychainError> {
+                let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent.fetch_max(active, Ordering::SeqCst);
+
+                let res = if service.ends_with(".vault") && !self.acl_granted.load(Ordering::SeqCst)
+                {
+                    self.prompt_count.fetch_add(1, Ordering::SeqCst);
+                    // Simulate blocking macOS Keychain modal dialog while user clicks Always Allow or Cancel
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if self.cancel_on_prompt.load(Ordering::SeqCst) {
+                        Err(KeychainError::UserCanceled)
+                    } else {
+                        self.acl_granted.store(true, Ordering::SeqCst);
+                        self.inner.get_secret(service, account)
+                    }
+                } else {
+                    self.inner.get_secret(service, account)
+                };
+
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                res
+            }
+
+            fn create_secret_only(
+                &self,
+                service: &str,
+                account: &str,
+                secret: &[u8],
+            ) -> Result<(), KeychainError> {
+                self.inner.create_secret_only(service, account, secret)
+            }
+
+            fn delete_secret(&self, service: &str, account: &str) -> Result<(), KeychainError> {
+                self.inner.delete_secret(service, account)
+            }
+        }
+
+        let (dir, file) = temp_profiles_path("vault-parallel-prompt");
+        let sim = Arc::new(PromptSimKeychain {
+            inner: MockKeychainBackend::default(),
+            acl_granted: AtomicBool::new(true), // granted during initial profile creation
+            in_flight: AtomicUsize::new(0),
+            max_concurrent: AtomicUsize::new(0),
+            prompt_count: AtomicUsize::new(0),
+            cancel_on_prompt: AtomicBool::new(false),
+        });
+        let svc = "org.dbgate.test.parallelprompt";
+        let store = ProfileStore::with_keychain_backend(
+            Arc::clone(&sim) as Arc<dyn vault::KeychainBackend>,
+            svc,
+        );
+
+        let mut ids = Vec::new();
+        for i in 0..6 {
+            let saved = store
+                .save(
+                    &file,
+                    &pg_save_input(
+                        None,
+                        &format!("Restored DB {i}"),
+                        &format!("db{i}.local"),
+                        5432,
+                        Some(&format!("ParallelPw#{i}!")),
+                        "verify-full",
+                        true,
+                        false,
+                    ),
+                )
+                .unwrap();
+            ids.push((saved.id, format!("ParallelPw#{i}!")));
+        }
+
+        // 1. Simulate app update (new ad-hoc CDHash -> ACL not yet granted for master-key-v1)
+        //    and 6 parallel auto-restores launching at once via cloned ProfileStore!
+        sim.acl_granted.store(false, Ordering::SeqCst);
+        sim.prompt_count.store(0, Ordering::SeqCst);
+        sim.max_concurrent.store(0, Ordering::SeqCst);
+
+        let barrier = Arc::new(Barrier::new(ids.len()));
+        let mut handles = Vec::new();
+        for (id, expected_pw) in ids.clone() {
+            let store_c = store.clone();
+            let file_c = file.clone();
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) =
+                    store_c.prepare_connect(&file_c, &id, None).unwrap()
+                else {
+                    panic!("expected postgres");
+                };
+                assert_eq!(password.as_deref(), Some(expected_pw.as_str()));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            sim.max_concurrent.load(Ordering::SeqCst),
+            1,
+            "Keychain IPC must never overlap concurrently"
+        );
+        assert_eq!(
+            sim.prompt_count.load(Ordering::SeqCst),
+            1,
+            "6 parallel connects after an update must trigger ONLY 1 Keychain prompt"
+        );
+
+        // 2. Simulate user clicking Cancel on prompt #1 while 6 parallel connects are queued ->
+        //    queued threads must fail fast WITHOUT popping up 5 more prompts,
+        //    and a fresh manual retry afterward must succeed immediately!
+        sim.acl_granted.store(false, Ordering::SeqCst);
+        sim.cancel_on_prompt.store(true, Ordering::SeqCst);
+        sim.prompt_count.store(0, Ordering::SeqCst);
+
+        let barrier2 = Arc::new(Barrier::new(ids.len()));
+        let mut cancel_handles = Vec::new();
+        for (id, _) in ids.clone() {
+            let store_c = store.clone();
+            let file_c = file.clone();
+            let barrier_c = Arc::clone(&barrier2);
+            cancel_handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                let err = store_c.prepare_connect(&file_c, &id, None).unwrap_err();
+                assert_eq!(err.kind, ErrorKind::Auth);
+            }));
+        }
+        for h in cancel_handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            sim.prompt_count.load(Ordering::SeqCst),
+            1,
+            "queued concurrent connects must coalesce after Cancel instead of re-prompting 6 times"
+        );
+
+        // Fresh manual retry after Cancel must prompt normally and succeed
+        sim.cancel_on_prompt.store(false, Ordering::SeqCst);
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) =
+            store.prepare_connect(&file, &ids[0].0, None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(password.as_deref(), Some(ids[0].1.as_str()));
+        assert_eq!(sim.prompt_count.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
