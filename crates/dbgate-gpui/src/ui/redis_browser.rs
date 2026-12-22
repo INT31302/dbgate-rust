@@ -114,6 +114,7 @@ pub struct RedisBrowserView {
     selected_key: Option<String>,
     key_detail: Option<RedisKeyDetail>,
     loaded_string_value: Option<String>,
+    string_draft_recovery_notice: Option<String>,
     status_notice: Option<String>,
     error_message: Option<String>,
     loading_keys: bool,
@@ -252,6 +253,7 @@ impl RedisBrowserView {
             selected_key: initial_key.clone(),
             key_detail: None,
             loaded_string_value: None,
+            string_draft_recovery_notice: None,
             status_notice: None,
             error_message: None,
             loading_keys: !initial_db_switching,
@@ -329,6 +331,10 @@ impl RedisBrowserView {
 
     pub fn error_message(&self) -> Option<&str> {
         self.error_message.as_deref()
+    }
+
+    pub fn string_draft_recovery_notice(&self) -> Option<&str> {
+        self.string_draft_recovery_notice.as_deref()
     }
 
     pub fn update_session_metadata(
@@ -837,6 +843,7 @@ impl RedisBrowserView {
                 self.loaded_string_value = None;
             }
         }
+        self.string_draft_recovery_notice = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
         self.pending_local_action = None;
@@ -918,6 +925,7 @@ impl RedisBrowserView {
         self.selected_key = None;
         self.key_detail = None;
         self.loaded_string_value = None;
+        self.string_draft_recovery_notice = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
         self.loading_keys = false;
@@ -988,6 +996,7 @@ impl RedisBrowserView {
         self.editing_hash_field = None;
         self.editing_list_index = None;
         self.loaded_string_value = None;
+        self.string_draft_recovery_notice = None;
         self.ttl_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.string_editor
@@ -1055,6 +1064,53 @@ impl RedisBrowserView {
         cx: &mut Context<Self>,
     ) {
         let keep_string_draft = preserve_string_draft && self.has_unsaved_string_draft(cx);
+        let is_editable_string = detail.exists
+            && !detail.truncated
+            && matches!(
+                detail.payload,
+                RedisValuePayload::String {
+                    is_binary: false,
+                    ..
+                }
+            );
+        if keep_string_draft && !is_editable_string {
+            let reason = if !detail.exists {
+                "TTL 변경 후 재조회한 키가 만료되었거나 존재하지 않습니다.".to_string()
+            } else if matches!(
+                detail.payload,
+                RedisValuePayload::String {
+                    is_binary: true,
+                    ..
+                }
+            ) {
+                "TTL 변경 후 재조회한 키가 바이너리 String 데이터로 변경되었습니다.".to_string()
+            } else if detail.truncated && matches!(detail.payload, RedisValuePayload::String { .. })
+            {
+                "TTL 변경 후 재조회한 String 값이 크기 제한을 초과해 일부 미리보기만 반환되었습니다."
+                    .to_string()
+            } else if detail.key_type != RedisKeyType::String {
+                format!(
+                    "TTL 변경 후 재조회한 키 타입이 `{}`(으)로 변경되었습니다.",
+                    detail.key_type.as_str()
+                )
+            } else {
+                format!(
+                    "TTL 변경 후 재조회한 키(`{}`)를 편집 가능한 String으로 표시할 수 없습니다.",
+                    detail.key_type.as_str()
+                )
+            };
+            let recovery_notice = format!(
+                "{reason} 작성 중이던 미저장 String 초안은 안전하게 보존되었으며, 새로고침하거나 초안을 폐기하기 전까지 서버 저장(SET/TTL)이 차단됩니다."
+            );
+            self.key_detail = None;
+            self.editing_hash_field = None;
+            self.editing_list_index = None;
+            self.status_notice = None;
+            self.string_draft_recovery_notice = Some(recovery_notice.clone());
+            self.error_message = Some(recovery_notice);
+            return;
+        }
+        self.string_draft_recovery_notice = None;
         let ttl_str = detail
             .ttl_seconds
             .filter(|t| *t > 0)
@@ -1156,7 +1212,9 @@ impl RedisBrowserView {
                 view.loading_keys = false;
                 match res {
                     Ok(page) => {
-                        view.error_message = None;
+                        if view.string_draft_recovery_notice.is_none() {
+                            view.error_message = None;
+                        }
                         if reset {
                             view.keys = page.keys;
                         } else {
@@ -1271,6 +1329,7 @@ impl RedisBrowserView {
                             view.selected_key = None;
                             view.key_detail = None;
                             view.loaded_string_value = None;
+                            view.string_draft_recovery_notice = None;
                             view.editing_hash_field = None;
                             view.editing_list_index = None;
                             view.add_field_input
@@ -1470,6 +1529,17 @@ impl RedisBrowserView {
                                 } else if !is_ttl_only {
                                     view.loaded_string_value = None;
                                 }
+                                view.string_draft_recovery_notice = if view
+                                    .loaded_string_value
+                                    .is_some()
+                                {
+                                    Some(format!(
+                                        "변경은 서버에 적용되었으나 상세 재조회에 실패했습니다 ({}). 서버 저장(SET/TTL)은 차단되어 있으며, 초안을 복사·정리한 뒤 새로고침하거나 초안을 폐기하세요.",
+                                        reload_err.message
+                                    ))
+                                } else {
+                                    None
+                                };
                                 view.status_notice = None;
                                 view.error_message = Some(format!(
                                     "변경은 서버에 적용되었으나 상세 재조회에 실패했습니다: {} 새로고침해 주세요.",
@@ -1489,6 +1559,17 @@ impl RedisBrowserView {
                                 } else if !is_ttl_only {
                                     view.loaded_string_value = None;
                                 }
+                                view.string_draft_recovery_notice = if view
+                                    .loaded_string_value
+                                    .is_some()
+                                {
+                                    Some(
+                                        "변경은 서버에 적용되었으나 상세 재조회 결과를 받지 못했습니다. 서버 저장(SET/TTL)은 차단되어 있으며, 초안을 복사·정리한 뒤 새로고침하거나 초안을 폐기하세요."
+                                            .into(),
+                                    )
+                                } else {
+                                    None
+                                };
                                 view.status_notice = None;
                                 view.error_message = Some(
                                     "변경은 서버에 적용되었으나 상세 재조회 결과를 받지 못했습니다. 새로고침해 주세요."
@@ -1523,6 +1604,7 @@ impl RedisBrowserView {
         self.selected_key = None;
         self.key_detail = None;
         self.loaded_string_value = None;
+        self.string_draft_recovery_notice = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
         self.pending_local_action = None;
@@ -1881,8 +1963,14 @@ impl RedisBrowserView {
                 let string_readonly = self.is_string_editor_readonly();
                 let notice_text = if self.disconnected {
                     "상세 재조회 중 연결이 끊어졌습니다. 서버 저장은 차단되어 있으며, 아래 초안을 복사하거나 폐기할 수 있습니다."
+                        .to_string()
                 } else {
-                    "상세 재조회에 실패하여 서버 저장(SET/TTL)이 차단되어 있습니다. 초안을 복사·정리한 뒤 새로고침하거나 초안을 폐기하세요."
+                    self.string_draft_recovery_notice
+                        .clone()
+                        .unwrap_or_else(|| {
+                            "상세 재조회에 실패하여 서버 저장(SET/TTL)이 차단되어 있습니다. 초안을 복사·정리한 뒤 새로고침하거나 초안을 폐기하세요."
+                                .to_string()
+                        })
                 };
 
                 return v_flex()

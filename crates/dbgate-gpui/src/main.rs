@@ -1179,6 +1179,8 @@ mod tests {
         redis_mutate_error_next: std::sync::Mutex<Option<CommandError>>,
         redis_mutate_reload_error_next: std::sync::Mutex<Option<CommandError>>,
         redis_mutate_missing_preview_next: std::sync::atomic::AtomicBool,
+        redis_mutate_preview_override_next:
+            std::sync::Mutex<Option<dbgate_gpui::backend::RedisKeyDetail>>,
         redis_truncated_key: std::sync::Mutex<Option<String>>,
         appearance_fail_once: std::sync::atomic::AtomicBool,
         delete_partial_fail_once: std::sync::atomic::AtomicBool,
@@ -1219,6 +1221,7 @@ mod tests {
                 redis_mutate_error_next: std::sync::Mutex::new(None),
                 redis_mutate_reload_error_next: std::sync::Mutex::new(None),
                 redis_mutate_missing_preview_next: std::sync::atomic::AtomicBool::new(false),
+                redis_mutate_preview_override_next: std::sync::Mutex::new(None),
                 redis_truncated_key: std::sync::Mutex::new(None),
                 appearance_fail_once: std::sync::atomic::AtomicBool::new(false),
                 delete_partial_fail_once: std::sync::atomic::AtomicBool::new(false),
@@ -1614,6 +1617,17 @@ mod tests {
             {
                 return Ok(RedisMutationResult {
                     preview: None,
+                    reload_error: None,
+                });
+            }
+            if let Some(override_detail) = self
+                .redis_mutate_preview_override_next
+                .lock()
+                .unwrap()
+                .take()
+            {
+                return Ok(RedisMutationResult {
+                    preview: Some(override_detail),
                     reload_error: None,
                 });
             }
@@ -6934,12 +6948,16 @@ mod tests {
             .redis_mutate_calls
             .load(std::sync::atomic::Ordering::SeqCst);
         assert!(!vcx.update(|_, cx| view.read(cx).is_string_editor_readonly()));
+        assert!(vcx.update(|_, cx| view.read(cx).string_draft_recovery_notice().is_some()));
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.submit_string_save(window, cx);
                 v.apply_ttl("rate:api:checkout".into(), 240, window, cx);
             });
         });
+        assert!(!vcx.update(|_, cx| view.read(cx).is_mutating()));
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| view.read(cx).is_mutating()));
         assert_eq!(
             harness
                 .redis_mutate_calls
@@ -7234,5 +7252,321 @@ mod tests {
             });
         });
         assert!(vcx.update(|_, cx| !wb.read(cx).open_tab_ids().contains(&redis_tab_id)));
+    }
+
+    #[gpui::test]
+    fn redis_string_draft_preserved_when_ttl_reload_returns_incompatible_detail(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::{
+            RedisKeyDetail, RedisKeyType, RedisValuePayload, TruncationReason,
+        };
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::PendingRedisLocalAction;
+        use dbgate_gpui::ui::workbench::PendingGuardAction;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let redis_tab_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_browser_tab_for_connection(
+                    "conn-prof-cache-redis",
+                    Some("rate:api:checkout".into()),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let original_text = vcx.update(|_, cx| view.read(cx).string_editor_text(cx));
+        assert!(!original_text.is_empty());
+
+        let cases: Vec<(&str, RedisKeyDetail, &str)> = vec![
+            (
+                "binary string",
+                RedisKeyDetail {
+                    key: "rate:api:checkout".into(),
+                    exists: true,
+                    key_type: RedisKeyType::String,
+                    ttl_seconds: Some(120),
+                    total_length: 16,
+                    truncated: false,
+                    truncation_reason: None,
+                    payload: RedisValuePayload::String {
+                        value: "<binary 16 bytes>".into(),
+                        is_binary: true,
+                    },
+                    elapsed_ms: 1,
+                },
+                "바이너리",
+            ),
+            (
+                "truncated string",
+                RedisKeyDetail {
+                    key: "rate:api:checkout".into(),
+                    exists: true,
+                    key_type: RedisKeyType::String,
+                    ttl_seconds: Some(121),
+                    total_length: 2_000_000,
+                    truncated: true,
+                    truncation_reason: Some(TruncationReason::Bytes),
+                    payload: RedisValuePayload::String {
+                        value: "truncated-preview-only...".into(),
+                        is_binary: false,
+                    },
+                    elapsed_ms: 1,
+                },
+                "크기 제한을 초과",
+            ),
+            (
+                "expired or missing key",
+                RedisKeyDetail {
+                    key: "rate:api:checkout".into(),
+                    exists: false,
+                    key_type: RedisKeyType::String,
+                    ttl_seconds: None,
+                    total_length: 0,
+                    truncated: false,
+                    truncation_reason: None,
+                    payload: RedisValuePayload::Unsupported("Key does not exist".into()),
+                    elapsed_ms: 1,
+                },
+                "만료되었거나 존재하지 않습니다",
+            ),
+            (
+                "changed key type",
+                RedisKeyDetail {
+                    key: "rate:api:checkout".into(),
+                    exists: true,
+                    key_type: RedisKeyType::Hash,
+                    ttl_seconds: Some(123),
+                    total_length: 1,
+                    truncated: false,
+                    truncation_reason: None,
+                    payload: RedisValuePayload::Hash(vec![("field".into(), "value".into())]),
+                    elapsed_ms: 1,
+                },
+                "hash",
+            ),
+        ];
+
+        for (label, incompatible_detail, expected_notice_fragment) in cases {
+            // Ensure editable string detail is cleanly loaded before each scenario.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while vcx.update(|_, cx| {
+                view.read(cx).is_loading()
+                    || view
+                        .read(cx)
+                        .key_detail()
+                        .is_none_or(|d| d.key != "rate:api:checkout")
+            }) && Instant::now() < deadline
+            {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !vcx.update(|_, cx| view.read(cx).mutations_disabled()),
+                "{label}: mutations should start enabled"
+            );
+            assert!(
+                vcx.update(|_, cx| view.read(cx).string_draft_recovery_notice().is_none()),
+                "{label}: recovery notice should be clear before scenario"
+            );
+
+            let draft_text = format!("unsaved-string-draft-{label}");
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.set_string_editor_text(draft_text.clone(), window, cx);
+                });
+            });
+            assert!(
+                vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)),
+                "{label}: draft should be tracked as dirty before SetTtl"
+            );
+
+            *harness.redis_mutate_preview_override_next.lock().unwrap() = Some(incompatible_detail);
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.apply_ttl("rate:api:checkout".into(), 180, window, cx);
+                });
+            });
+
+            // Wait for both SetTtl AND the automatic follow-up scan_keys_now(true) to complete
+            // so we also verify SCAN Ok(page) never clobbers the recovery banner or error message.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while vcx.update(|_, cx| view.read(cx).is_mutating() || view.read(cx).is_loading())
+                && Instant::now() < deadline
+            {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            vcx.run_until_parked();
+
+            // Draft text & dirty state survive; key_detail is cleared and writes are disabled.
+            assert_eq!(
+                vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+                draft_text,
+                "{label}: unsaved string draft must not be overwritten"
+            );
+            assert!(
+                vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)),
+                "{label}: unsaved string draft tracking must remain active"
+            );
+            assert!(
+                vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)),
+                "{label}: overall unsaved draft tracking must remain active"
+            );
+            assert!(
+                vcx.update(|_, cx| view.read(cx).key_detail().is_none()),
+                "{label}: key_detail must be cleared in recovery mode"
+            );
+            assert!(
+                vcx.update(|_, cx| view.read(cx).mutations_disabled()),
+                "{label}: mutations must be disabled in recovery mode"
+            );
+            assert!(
+                !vcx.update(|_, cx| view.read(cx).is_string_editor_readonly()),
+                "{label}: recovery editor must remain locally editable"
+            );
+            assert!(
+                vcx.update(|_, cx| {
+                    view.read(cx)
+                        .string_draft_recovery_notice()
+                        .is_some_and(|n| n.contains(expected_notice_fragment))
+                }),
+                "{label}: string_draft_recovery_notice must explain recovery reason"
+            );
+            assert!(
+                vcx.update(|_, cx| {
+                    view.read(cx)
+                        .error_message()
+                        .is_some_and(|m| m.contains(expected_notice_fragment))
+                }),
+                "{label}: error_message must survive follow-up scan_keys_now completion"
+            );
+
+            // Server writes remain strictly blocked and spawn no async mutation task.
+            let mutate_calls_before = harness
+                .redis_mutate_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.submit_string_save(window, cx);
+                    v.apply_ttl("rate:api:checkout".into(), 300, window, cx);
+                });
+            });
+            assert!(
+                !vcx.update(|_, cx| view.read(cx).is_mutating()),
+                "{label}: blocked writes must not enter mutating state"
+            );
+            vcx.run_until_parked();
+            assert!(
+                !vcx.update(|_, cx| view.read(cx).is_mutating()),
+                "{label}: blocked writes must remain non-mutating after parking"
+            );
+            assert_eq!(
+                harness
+                    .redis_mutate_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                mutate_calls_before,
+                "{label}: blocked writes must not invoke backend mutation"
+            );
+
+            // Refresh triggers the local unsaved confirmation guard without losing the draft.
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| v.request_refresh(window, cx));
+            });
+            assert_eq!(
+                vcx.update(|_, cx| view.read(cx).pending_local_action().cloned()),
+                Some(PendingRedisLocalAction::Refresh),
+                "{label}: request_refresh must prompt confirmation while draft is dirty"
+            );
+            assert_eq!(
+                vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+                draft_text,
+                "{label}: request_refresh guard must keep draft intact"
+            );
+            vcx.update(|_, cx| {
+                view.update(cx, |v, cx| v.cancel_pending_local_action(cx));
+            });
+
+            // Closing the tab triggers WorkbenchApp's unsaved confirmation guard.
+            vcx.update(|_, cx| {
+                wb.update(cx, |app, cx| {
+                    assert!(
+                        app.request_close_tab(&redis_tab_id, cx),
+                        "{label}: request_close_tab must guard dirty recovery draft"
+                    );
+                    assert_eq!(
+                        app.pending_guard_action(),
+                        Some(&PendingGuardAction::CloseTab {
+                            tab_id: redis_tab_id.clone()
+                        })
+                    );
+                    app.cancel_pending_guard(cx);
+                });
+            });
+
+            // Discarding the draft cleanly clears dirty state and recovery notice.
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| v.discard_draft(window, cx));
+            });
+            assert_eq!(
+                vcx.update(|_, cx| view.read(cx).string_editor_text(cx)),
+                original_text,
+                "{label}: discard_draft must restore baseline string value"
+            );
+            assert!(
+                !vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)),
+                "{label}: discard_draft must clear string dirty flag"
+            );
+            assert!(
+                !vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)),
+                "{label}: discard_draft must clear overall dirty flag"
+            );
+            assert!(
+                vcx.update(|_, cx| view.read(cx).string_draft_recovery_notice().is_none()),
+                "{label}: discard_draft must clear recovery notice"
+            );
+
+            // Refresh now proceeds immediately without prompting and restores normal detail.
+            vcx.update(|window, cx| {
+                view.update(cx, |v, cx| v.request_refresh(window, cx));
+            });
+            assert_eq!(
+                vcx.update(|_, cx| view.read(cx).pending_local_action().cloned()),
+                None,
+                "{label}: refresh after discard must not prompt"
+            );
+        }
     }
 }
