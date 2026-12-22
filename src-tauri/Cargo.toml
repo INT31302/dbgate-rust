@@ -1,0 +1,49 @@
+[package]
+name = "dbgate-tauri"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["time", "sync", "net", "io-util"] }
+tokio-postgres = "0.7"
+postgres-openssl = "0.5"
+openssl = "0.10"
+redis = { version = "1.8", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-insecure"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+russh = "0.66"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+keyring = { version = "3", features = ["apple-native"] }
+futures-util = "0.3"
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent", "NSWindow", "block2"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
+
+[dev-dependencies]
+rand = "0.10"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

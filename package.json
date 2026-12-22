@@ -1,0 +1,24 @@
+{
+  "name": "dbgate-tauri",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build:web": "node build-web.mjs",
+    "start": "npm run build:web && cargo run --manifest-path src-tauri/Cargo.toml",
+    "start:tauri": "npm run start",
+    "build": "npm run build:web && cargo build --manifest-path src-tauri/Cargo.toml --release",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "dependencies": {
+    "ace-builds": "^1.44.0",
+    "svelte": "^4.2.20"
+  },
+  "devDependencies": {
+    "rolldown": "^1.2.13",
+    "rollup-plugin-svelte": "^7.2.3"
+  }
+}

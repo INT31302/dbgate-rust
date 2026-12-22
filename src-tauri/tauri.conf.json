@@ -1,0 +1,26 @@
+{
+  "productName": "DbGate PostgreSQL",
+  "identifier": "org.dbgate.postgres",
+  "build": {
+    "beforeBuildCommand": "npm run build:web",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "DbGate · PostgreSQL & Redis",
+        "width": 1160,
+        "height": 780,
+        "minWidth": 780,
+        "minHeight": 560
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "icon": ["icons/icon512-mac.png"]
+  }
+}
