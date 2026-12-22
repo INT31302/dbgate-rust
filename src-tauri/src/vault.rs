@@ -11,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "org.dbgate.tauri";
@@ -1123,6 +1123,12 @@ pub fn decrypt_vault_bytes(
 pub struct VaultManager {
     backend: Arc<dyn KeychainBackend>,
     legacy_service_override: Option<String>,
+    /// Serializes Keychain IPC so concurrent workspace restores after an app update never stack
+    /// multiple simultaneous Keychain dialogs for the same master key before ACL approval lands.
+    keychain_lock: Arc<StdMutex<Option<KeychainError>>>,
+    /// Bumped whenever a master-key lookup is canceled or denied; callers already queued behind
+    /// `keychain_lock` fail fast without re-prompting, while subsequent manual retries prompt normally.
+    master_key_abort_epoch: Arc<AtomicU64>,
 }
 
 impl VaultManager {
@@ -1130,6 +1136,8 @@ impl VaultManager {
         Self {
             backend: Arc::new(SystemKeychainBackend),
             legacy_service_override: None,
+            keychain_lock: Arc::new(StdMutex::new(None)),
+            master_key_abort_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1141,6 +1149,8 @@ impl VaultManager {
         Self {
             backend,
             legacy_service_override: Some(legacy_service.into()),
+            keychain_lock: Arc::new(StdMutex::new(None)),
+            master_key_abort_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1149,6 +1159,8 @@ impl VaultManager {
         Self {
             backend: Arc::new(SystemKeychainBackend),
             legacy_service_override: Some(legacy_service.into()),
+            keychain_lock: Arc::new(StdMutex::new(None)),
+            master_key_abort_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1185,8 +1197,7 @@ impl VaultManager {
         MASTER_KEY_ACCOUNT_DEFAULT.to_owned()
     }
 
-    /// Reads the existing master key from Keychain. NEVER creates or overwrites a key.
-    pub fn load_master_key(&self, config_dir: &Path) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    fn load_master_key_unlocked(&self, config_dir: &Path) -> Result<Zeroizing<[u8; 32]>, VaultError> {
         let svc = self.vault_service_name();
         let account = self.master_key_account(config_dir);
         let raw = self
@@ -1194,6 +1205,33 @@ impl VaultManager {
             .get_secret(&svc, &account)
             .map_err(VaultError::Keychain)?;
         parse_master_key(&raw)
+    }
+
+    /// Reads the existing master key from Keychain, serialized across threads so concurrent
+    /// workspace restores only trigger a single Keychain approval prompt after app updates.
+    /// NEVER creates or overwrites a key.
+    pub fn load_master_key(&self, config_dir: &Path) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let observed_epoch = self.master_key_abort_epoch.load(Ordering::SeqCst);
+        let mut last_abort = self.keychain_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.master_key_abort_epoch.load(Ordering::SeqCst) != observed_epoch {
+            let err = last_abort
+                .clone()
+                .unwrap_or(KeychainError::UserCanceled);
+            return Err(VaultError::Keychain(err));
+        }
+
+        match self.load_master_key_unlocked(config_dir) {
+            Ok(key) => {
+                *last_abort = None;
+                Ok(key)
+            }
+            Err(VaultError::Keychain(err @ (KeychainError::UserCanceled | KeychainError::AccessDenied))) => {
+                *last_abort = Some(err.clone());
+                self.master_key_abort_epoch.fetch_add(1, Ordering::SeqCst);
+                Err(VaultError::Keychain(err))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Loads the existing master key, or creates one ONLY when safe:
@@ -1208,9 +1246,13 @@ impl VaultManager {
     ) -> Result<Zeroizing<[u8; 32]>, VaultError> {
         let vault_path = config_dir.join(VAULT_FILE_NAME);
         let vault_exists = fs::symlink_metadata(&vault_path).is_ok();
+        let mut last_abort = self.keychain_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        match self.load_master_key(config_dir) {
-            Ok(key) => Ok(key),
+        match self.load_master_key_unlocked(config_dir) {
+            Ok(key) => {
+                *last_abort = None;
+                Ok(key)
+            }
             Err(VaultError::Keychain(KeychainError::NoEntry)) => {
                 if vault_exists {
                     return Err(VaultError::MissingMasterKeyForExistingVault);
@@ -1226,18 +1268,21 @@ impl VaultManager {
 
                 match self.backend.create_secret_only(&svc, &account, &encoded) {
                     Ok(()) => {
-                        let verified = self.load_master_key(config_dir).map_err(|err| match err {
+                        let verified = self.load_master_key_unlocked(config_dir).map_err(|err| match err {
                             VaultError::Keychain(k) => VaultError::Keychain(k),
                             _ => VaultError::MasterKeyVerificationFailed,
                         })?;
                         if !memcmp::eq(&verified[..], &key[..]) {
                             return Err(VaultError::MasterKeyVerificationFailed);
                         }
+                        *last_abort = None;
                         Ok(verified)
                     }
                     Err(KeychainError::DuplicateItem) => {
                         // Another process won the creation race: read back the winning key.
-                        self.load_master_key(config_dir)
+                        let existing = self.load_master_key_unlocked(config_dir)?;
+                        *last_abort = None;
+                        Ok(existing)
                     }
                     Err(err) => Err(VaultError::Keychain(err)),
                 }
@@ -1263,6 +1308,7 @@ impl VaultManager {
     }
 
     pub fn read_legacy_secret(&self, profile_id: &str) -> Result<Option<SecretBundle>, VaultError> {
+        let _guard = self.keychain_lock.lock().unwrap_or_else(|e| e.into_inner());
         let svc = self.legacy_service_name();
         match self.backend.get_secret(&svc, profile_id) {
             Ok(raw) => {
@@ -1276,6 +1322,7 @@ impl VaultManager {
     }
 
     pub fn delete_legacy_secret(&self, profile_id: &str) -> Result<(), VaultError> {
+        let _guard = self.keychain_lock.lock().unwrap_or_else(|e| e.into_inner());
         let svc = self.legacy_service_name();
         self.backend
             .delete_secret(&svc, profile_id)
