@@ -104,7 +104,11 @@ function runStep(label, command, args, extraEnv = {}) {
     throw res.error;
   }
   if (res.status !== 0) {
-    throw new Error(`${label} failed with exit code ${res.status}`);
+    const err = new Error(`${label} failed with exit code ${res.status}`);
+    if (typeof res.status === 'number' && res.status !== 0) {
+      err.exitCode = res.status;
+    }
+    throw err;
   }
 }
 
@@ -122,48 +126,136 @@ export function composeEnv(certDir, pgPass, redisPass) {
   };
 }
 
-export function cleanupPersistedCertDir(statePath = defaultKeepStatePath()) {
+function defaultRunComposeDown({ args, cwd, env }) {
+  return spawnSync('docker', args, {
+    cwd,
+    env,
+    stdio: 'inherit',
+  });
+}
+
+export function cleanupPersistedCertDir(statePath = defaultKeepStatePath(), options = {}) {
+  const { removeCertDir = cleanupEphemeralCertDir, clearState = true } = options;
   const savedCertDir = readKeepCertState(statePath);
   if (!savedCertDir) {
     return false;
   }
   try {
-    return cleanupEphemeralCertDir(savedCertDir);
+    const removed = removeCertDir(savedCertDir);
+    if (clearState) {
+      clearKeepCertState(statePath);
+    }
+    return removed;
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     console.warn(
-      `[WARN] Skipping persisted certificate directory cleanup (${savedCertDir}): ${
-        err instanceof Error ? err.message : String(err)
-      }`,
+      `[WARN] Skipping persisted certificate directory cleanup (${savedCertDir}): ${message}`,
     );
+    if (clearState && /^Refusing to (?:delete|clean up)\b/.test(message)) {
+      clearKeepCertState(statePath);
+    }
     return false;
-  } finally {
-    clearKeepCertState(statePath);
   }
 }
 
 export function tearDownDocker(certDir = null, options = {}) {
-  const { cleanPersistedState = true, statePath = defaultKeepStatePath() } = options;
+  const {
+    cleanPersistedState = true,
+    statePath = defaultKeepStatePath(),
+    runComposeDown = defaultRunComposeDown,
+    removeCertDir = cleanupEphemeralCertDir,
+  } = options;
+
   console.log('\n==> Tearing down disposable Docker services');
   const env = composeEnv(certDir || os.tmpdir(), 'cleanup', 'cleanup');
-  spawnSync('docker', ['compose', '-f', composeFile, 'down', '-v', '--remove-orphans'], {
-    cwd: repoRoot,
-    env,
-    stdio: 'inherit',
-  });
-  if (certDir) {
-    try {
-      cleanupEphemeralCertDir(certDir);
-    } catch (err) {
-      console.warn(
-        `[WARN] Skipping certificate directory cleanup (${certDir}): ${
-          err instanceof Error ? err.message : String(err)
+  const composeArgs = ['compose', '-f', composeFile, 'down', '-v', '--remove-orphans'];
+
+  let dockerDownOk = false;
+  const errors = [];
+
+  try {
+    const res = runComposeDown({
+      command: 'docker',
+      args: composeArgs,
+      composeFile,
+      cwd: repoRoot,
+      env,
+    });
+    if (!res) {
+      errors.push('docker compose down returned no result');
+    } else if (res.error) {
+      errors.push(
+        `docker compose down failed: ${
+          res.error instanceof Error ? res.error.message : String(res.error)
         }`,
       );
+    } else if (res.status !== 0) {
+      const detail = res.signal ? `signal ${res.signal}` : `exit code ${res.status}`;
+      errors.push(`docker compose down failed (${detail})`);
+    } else {
+      dockerDownOk = true;
+    }
+  } catch (err) {
+    errors.push(
+      `docker compose down failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let certCleanupOk = true;
+  const attemptedCertDirs = new Set();
+
+  if (certDir) {
+    attemptedCertDirs.add(path.resolve(certDir));
+    try {
+      removeCertDir(certDir);
+    } catch (err) {
+      certCleanupOk = false;
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`[WARN] Skipping certificate directory cleanup (${certDir}): ${message}`);
+      errors.push(`Certificate directory cleanup failed (${certDir}): ${message}`);
     }
   }
+
   if (cleanPersistedState) {
-    cleanupPersistedCertDir(statePath);
+    const savedCertDir = readKeepCertState(statePath);
+    if (
+      savedCertDir &&
+      dockerDownOk &&
+      certCleanupOk &&
+      !attemptedCertDirs.has(path.resolve(savedCertDir))
+    ) {
+      try {
+        removeCertDir(savedCertDir);
+      } catch (err) {
+        certCleanupOk = false;
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[WARN] Skipping persisted certificate directory cleanup (${savedCertDir}): ${message}`,
+        );
+        errors.push(
+          `Persisted certificate directory cleanup failed (${savedCertDir}): ${message}`,
+        );
+      }
+    }
+
+    if (dockerDownOk && certCleanupOk) {
+      try {
+        clearKeepCertState(statePath);
+      } catch (err) {
+        certCleanupOk = false;
+        const message = err instanceof Error ? err.message : String(err);
+        errors.push(`Persisted state file cleanup failed (${statePath}): ${message}`);
+      }
+    }
   }
+
+  const ok = dockerDownOk && certCleanupOk;
+  return {
+    ok,
+    dockerDownOk,
+    certCleanupOk,
+    error: errors.length > 0 ? errors.join('; ') : null,
+  };
 }
 
 async function waitForDockerHealth(certDir, pgPass, redisPass, timeoutMs = 60_000) {
@@ -260,7 +352,10 @@ async function main() {
   }
 
   if (opts.down) {
-    tearDownDocker(null, { cleanPersistedState: true });
+    const result = tearDownDocker(null, { cleanPersistedState: true });
+    if (!result.ok) {
+      throw new Error(result.error || 'Failed to tear down disposable Docker services.');
+    }
     console.log('\nCleanly stopped disposable Docker services and removed temp certs.');
     return;
   }
@@ -306,28 +401,40 @@ async function main() {
     process.env.DBGATE_TEST_REDIS_PASS || `rd_${crypto.randomBytes(12).toString('hex')}`;
 
   // Ensure any stale stack and previously kept run certs are cleaned up before starting fresh
-  tearDownDocker(null, { cleanPersistedState: true });
+  const preClean = tearDownDocker(null, { cleanPersistedState: true });
+  if (!preClean.ok) {
+    throw new Error(
+      `Pre-start Docker teardown failed: ${preClean.error || 'unknown error'}`,
+    );
+  }
 
   let activeCertDir = null;
   let keptRunning = false;
   let cleanedUp = false;
   const cleanup = () => {
-    if (cleanedUp || keptRunning) return;
+    if (cleanedUp || keptRunning) return null;
     cleanedUp = true;
-    tearDownDocker(activeCertDir, { cleanPersistedState: false });
+    return tearDownDocker(activeCertDir, { cleanPersistedState: false });
   };
 
   const onSignal = sig => {
     console.error(`\nReceived ${sig}, cleaning up...`);
     if (!keptRunning && !cleanedUp) {
       cleanedUp = true;
-      tearDownDocker(activeCertDir, { cleanPersistedState: false });
+      const result = tearDownDocker(activeCertDir, { cleanPersistedState: false });
+      if (!result.ok) {
+        console.error(
+          `[ERROR] Teardown on ${sig} failed: ${result.error || 'unknown error'}`,
+        );
+      }
     }
     process.exit(130);
   };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
 
+  let primaryError = null;
+  let teardownResult = null;
   try {
     console.log('\n==> Generating ephemeral TLS/mTLS certificates in temp directory');
     const certs = generateEphemeralCerts({ baseDir: certBaseDir, mtlsUser: MTLS_USER });
@@ -412,19 +519,37 @@ async function main() {
 
     if (opts.keep) {
       printManualConnectionInfo({ pgPass, redisPass, certs });
-    } else {
-      console.log('\nAll unit, build, and Docker live integration tests PASSED.');
     }
+  } catch (err) {
+    primaryError = err;
   } finally {
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
-    cleanup();
+    teardownResult = cleanup();
+  }
+
+  if (primaryError) {
+    if (teardownResult && !teardownResult.ok) {
+      console.error(
+        `\n[ERROR] Docker teardown also failed: ${teardownResult.error || 'unknown error'}`,
+      );
+    }
+    throw primaryError;
+  }
+
+  if (teardownResult && !teardownResult.ok) {
+    throw new Error(`Docker teardown failed: ${teardownResult.error || 'unknown error'}`);
+  }
+
+  if (!opts.keep) {
+    console.log('\nAll unit, build, and Docker live integration tests PASSED.');
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main().catch(err => {
     console.error(`\n[ERROR] ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    const exitCode = typeof err?.exitCode === 'number' && err.exitCode !== 0 ? err.exitCode : 1;
+    process.exit(exitCode);
   });
 }

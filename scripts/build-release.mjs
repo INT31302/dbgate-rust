@@ -110,27 +110,40 @@ export function selectReleaseDmg(dmgFiles, options = {}) {
 
   const normalizedVersion = version.trim();
   const normalizedArch = typeof arch === 'string' ? arch.trim() : '';
+  const normalizedProductName = typeof productName === 'string' ? productName.trim() : '';
   const candidates = Array.isArray(dmgFiles)
     ? dmgFiles.filter(f => typeof f === 'string' && f.endsWith('.dmg'))
     : [];
 
   const location = dmgDir ? ` in ${dmgDir}` : '';
+  const archSuffix = normalizedArch ? ` (${normalizedArch})` : '';
+  const productSuffix = normalizedProductName ? ` for product "${normalizedProductName}"` : '';
+
   if (candidates.length === 0) {
-    const archSuffix = normalizedArch ? ` (${normalizedArch})` : '';
-    throw new Error(`No .dmg bundle found${location} for version ${normalizedVersion}${archSuffix}.`);
+    throw new Error(
+      `No .dmg bundle found${location} for version ${normalizedVersion}${archSuffix}${productSuffix}.`,
+    );
   }
 
   const aliases = archAliases(normalizedArch);
-  if (aliases.length > 0) {
-    if (productName) {
+  if (normalizedProductName) {
+    const productVersionPrefix = `${normalizedProductName}_${normalizedVersion}_`;
+    if (aliases.length > 0) {
       for (const alias of aliases) {
         const exactProductMatch = candidates.find(
-          f => f === `${productName}_${normalizedVersion}_${alias}.dmg`,
+          f => f === `${productVersionPrefix}${alias}.dmg`,
         );
         if (exactProductMatch) return exactProductMatch;
       }
+    } else {
+      const productVersionMatch = candidates.find(
+        f =>
+          f.startsWith(productVersionPrefix) &&
+          f.length > productVersionPrefix.length + '.dmg'.length,
+      );
+      if (productVersionMatch) return productVersionMatch;
     }
-
+  } else if (aliases.length > 0) {
     for (const alias of aliases) {
       const suffixMatch = candidates.find(f => f.endsWith(`_${normalizedVersion}_${alias}.dmg`));
       if (suffixMatch) return suffixMatch;
@@ -142,9 +155,8 @@ export function selectReleaseDmg(dmgFiles, options = {}) {
     if (versionTokenMatch) return versionTokenMatch;
   }
 
-  const archSuffix = normalizedArch ? ` (${normalizedArch})` : '';
   throw new Error(
-    `No .dmg bundle matching version ${normalizedVersion}${archSuffix} found${location}. Found: ${candidates.join(', ')}`,
+    `No .dmg bundle matching version ${normalizedVersion}${archSuffix}${productSuffix} found${location}. Found: ${candidates.join(', ')}`,
   );
 }
 

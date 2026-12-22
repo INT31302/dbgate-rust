@@ -146,7 +146,7 @@ OTA 업데이트 패키지를 서명하려면 `TAURI_SIGNING_PRIVATE_KEY` 환경
 TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --notes "릴리스 변경 사항"
 ```
 
-생성된 파일은 `src-tauri/target/release/bundle/release-assets/`에 모이며, 이를 GitHub Release에 업로드하면 기존 사용자 앱에서 OTA 업데이트가 감지됩니다.
+생성된 파일은 `target/release/bundle/release-assets/`에 모이며, 이를 GitHub Release에 업로드하면 기존 사용자 앱에서 OTA 업데이트가 감지됩니다.
 
 </details>
 

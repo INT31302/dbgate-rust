@@ -141,7 +141,72 @@ describe('build-release.mjs — strict version DMG selection and artifact lookup
     );
   });
 
-  test('findReleaseArtifacts reports missing bundle directories, stale DMGs, and missing OTA files', () => {
+  test('rejects foreign-product DMGs when productName is specified instead of falling through', () => {
+    assert.throws(
+      () =>
+        selectReleaseDmg(['OtherApp_0.1.0_aarch64.dmg'], {
+          version: '0.1.0',
+          arch: 'aarch64',
+          productName: 'Dbgate-rs',
+          dmgDir: '/shared/target/release/bundle/dmg',
+        }),
+      err => {
+        assert.match(err.message, /Dbgate-rs/);
+        assert.match(err.message, /0\.1\.0/);
+        assert.match(err.message, /aarch64/);
+        assert.match(err.message, /OtherApp_0\.1\.0_aarch64\.dmg/);
+        return true;
+      },
+    );
+
+    assert.throws(
+      () =>
+        selectReleaseDmg(['OtherApp_0.1.0_arm64.dmg', 'MyDbgate-rs_0.1.0_aarch64.dmg'], {
+          version: '0.1.0',
+          arch: 'aarch64',
+          productName: 'Dbgate-rs',
+        }),
+      /for product "Dbgate-rs"/,
+    );
+
+    // Without arch, still strictly requires the productName prefix
+    assert.throws(
+      () =>
+        selectReleaseDmg(['OtherApp_0.1.0_aarch64.dmg', 'Dbgate-rs_0.1.0_.dmg'], {
+          version: '0.1.0',
+          productName: 'Dbgate-rs',
+        }),
+      /for product "Dbgate-rs"/,
+    );
+
+    // When both foreign and matching product DMGs exist, selects only the matching product
+    assert.equal(
+      selectReleaseDmg(['OtherApp_0.1.0_aarch64.dmg', 'Dbgate-rs_0.1.0_arm64.dmg'], {
+        version: '0.1.0',
+        arch: 'aarch64',
+        productName: 'Dbgate-rs',
+      }),
+      'Dbgate-rs_0.1.0_arm64.dmg',
+    );
+    assert.equal(
+      selectReleaseDmg(['OtherApp_0.1.0_aarch64.dmg', 'Dbgate-rs_0.1.0_universal.dmg'], {
+        version: '0.1.0',
+        productName: 'Dbgate-rs',
+      }),
+      'Dbgate-rs_0.1.0_universal.dmg',
+    );
+
+    // When productName is omitted, suffix matching remains supported
+    assert.equal(
+      selectReleaseDmg(['OtherApp_0.1.0_aarch64.dmg'], {
+        version: '0.1.0',
+        arch: 'aarch64',
+      }),
+      'OtherApp_0.1.0_aarch64.dmg',
+    );
+  });
+
+  test('findReleaseArtifacts reports missing bundle directories, stale DMGs, foreign DMGs, and missing OTA files', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dbgate-release-bundle-'));
     try {
       const missingBundle = path.join(tmpRoot, 'target', 'release', 'bundle');
@@ -184,6 +249,19 @@ describe('build-release.mjs — strict version DMG selection and artifact lookup
             productName: 'Dbgate-rs',
           }),
         /Dbgate-rs_0\.1\.0_aarch64\.dmg/,
+      );
+
+      // Foreign product DMG matching version & arch -> rejected
+      fs.writeFileSync(path.join(dmgDir, 'OtherApp_0.2.0_aarch64.dmg'), 'foreign', 'utf8');
+      assert.throws(
+        () =>
+          findReleaseArtifacts({
+            bundleDir: missingBundle,
+            version: '0.2.0',
+            arch: 'aarch64',
+            productName: 'Dbgate-rs',
+          }),
+        /for product "Dbgate-rs".*OtherApp_0\.2\.0_aarch64\.dmg/,
       );
 
       // Add matching version DMG without OTA files -> reports missing updater artifacts

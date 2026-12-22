@@ -149,7 +149,7 @@ To sign update packages, set the `TAURI_SIGNING_PRIVATE_KEY` environment variabl
 TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --notes "Release notes"
 ```
 
-Upload the files from `src-tauri/target/release/bundle/release-assets/` to a GitHub Release so existing installations can discover the update.
+Upload the files from `target/release/bundle/release-assets/` to a GitHub Release so existing installations can discover the update.
 
 </details>
 
