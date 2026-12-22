@@ -660,6 +660,133 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
         detachedEdits: [{ kind: 'list', value: 'edited-third' }],
       },
     );
+
+    // Concurrent LPOP shifts element B into index 0 while saving TTL:
+    // index 0 still exists, but its server value changed ('A' -> 'B'), so the inline edit detaches
+    const listPreviewBeforeLpop = {
+      key: 'queue:jobs',
+      exists: true,
+      keyType: 'list',
+      ttlSeconds: -1,
+      rows: [
+        ['0', 'A'],
+        ['1', 'B'],
+      ],
+    };
+    const listPreviewAfterLpop = {
+      key: 'queue:jobs',
+      exists: true,
+      keyType: 'list',
+      ttlSeconds: 60,
+      rows: [['0', 'B']],
+    };
+    const afterConcurrentLpop = remainingRedisDraft(
+      {
+        key: 'queue:jobs',
+        keyPreview: listPreviewBeforeLpop,
+        redisDraft: {
+          ttlDraft: '60',
+          editingListIndex: 0,
+          listEditValue: 'A_edited',
+        },
+      },
+      { op: 'set_ttl', ttlSeconds: 60 },
+      listPreviewAfterLpop,
+    );
+    assert.deepEqual(afterConcurrentLpop, {
+      detachedEdits: [{ kind: 'list', value: 'A_edited' }],
+    });
+    assert.equal(redisSaveInput({ key: 'queue:jobs', redisDraft: afterConcurrentLpop }), null);
+    assert.deepEqual(detachedRedisDraftEntries(afterConcurrentLpop), [
+      {
+        key: 'detached_0_list_value',
+        labelKey: 'redis.preservedDraftField.detachedListEditValue',
+        value: 'A_edited',
+        multiline: false,
+      },
+    ]);
+
+    // Intentional empty-string inline edit also detaches on concurrent LPOP value change,
+    // and accumulates with any prior detachedEdits
+    const afterConcurrentLpopEmpty = remainingRedisDraft(
+      {
+        key: 'queue:jobs',
+        keyPreview: listPreviewBeforeLpop,
+        redisDraft: {
+          ttlDraft: '60',
+          editingListIndex: 0,
+          listEditValue: '',
+          detachedEdits: [{ kind: 'list', value: 'prior-detached' }],
+        },
+      },
+      { op: 'set_ttl', ttlSeconds: 60 },
+      listPreviewAfterLpop,
+    );
+    assert.deepEqual(afterConcurrentLpopEmpty, {
+      detachedEdits: [
+        { kind: 'list', value: 'prior-detached' },
+        { kind: 'list', value: '' },
+      ],
+    });
+
+    // Reloading the same value at index 0 ([0, 'A']) keeps editingListIndex: 0 active
+    const listPreviewSameIndex0 = {
+      key: 'queue:jobs',
+      exists: true,
+      keyType: 'list',
+      ttlSeconds: 60,
+      rows: [
+        ['0', 'A'],
+        ['1', 'B'],
+      ],
+    };
+    const afterSameValueTtl = remainingRedisDraft(
+      {
+        key: 'queue:jobs',
+        keyPreview: listPreviewBeforeLpop,
+        redisDraft: {
+          ttlDraft: '60',
+          editingListIndex: 0,
+          listEditValue: 'A_edited',
+        },
+      },
+      { op: 'set_ttl', ttlSeconds: 60 },
+      listPreviewSameIndex0,
+    );
+    assert.deepEqual(afterSameValueTtl, {
+      editingListIndex: 0,
+      listEditValue: 'A_edited',
+    });
+    assert.deepEqual(redisSaveInput({ key: 'queue:jobs', redisDraft: afterSameValueTtl }), {
+      op: 'list_set',
+      index: 0,
+      value: 'A_edited',
+      key: 'queue:jobs',
+    });
+
+    // Submitting list_set itself clears the active edit cleanly even though the reloaded value at index 0 changed
+    const afterListSet = remainingRedisDraft(
+      {
+        key: 'queue:jobs',
+        keyPreview: listPreviewBeforeLpop,
+        redisDraft: {
+          editingListIndex: 0,
+          listEditValue: 'A_edited',
+        },
+      },
+      { op: 'list_set', index: 0, value: 'A_edited' },
+      {
+        key: 'queue:jobs',
+        exists: true,
+        keyType: 'list',
+        ttlSeconds: -1,
+        rows: [
+          ['0', 'A_edited'],
+          ['1', 'B'],
+        ],
+      },
+    );
+    assert.equal(afterListSet, null);
   });
 
   test('remainingRedisDraft handles write-success + reload-failure (preview === null) safely', () => {

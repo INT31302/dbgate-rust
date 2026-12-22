@@ -195,14 +195,26 @@ function parseNonNegativeListIndex(raw) {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
+function findListRowValue(index, preview) {
+  const targetIdx = parseNonNegativeListIndex(index);
+  if (targetIdx === null) return { found: false };
+  if (
+    preview?.exists === false ||
+    String(preview?.keyType || '').toLowerCase() !== 'list' ||
+    !Array.isArray(preview?.rows)
+  ) {
+    return { found: false };
+  }
+  const row = preview.rows.find(entry => parseNonNegativeListIndex(entry?.[0]) === targetIdx);
+  if (!row) return { found: false };
+  return {
+    found: true,
+    value: row[1] === undefined || row[1] === null ? '' : String(row[1]),
+  };
+}
+
 function isListTargetInPreview(editingListIndex, preview) {
-  const targetIdx = parseNonNegativeListIndex(editingListIndex);
-  if (targetIdx === null) return false;
-  return (
-    String(preview?.keyType || '').toLowerCase() === 'list' &&
-    Array.isArray(preview?.rows) &&
-    preview.rows.some(row => parseNonNegativeListIndex(row?.[0]) === targetIdx)
-  );
+  return findListRowValue(editingListIndex, preview).found;
 }
 
 export function hasActiveInlineEditTargetInPreview(draft, preview) {
@@ -274,12 +286,15 @@ export function remainingRedisDraft(tab, input, preview) {
     ) {
       detachZsetEdit(draft);
     }
-    if (
-      draft.editingListIndex !== null &&
-      draft.editingListIndex !== undefined &&
-      !isListTargetInPreview(draft.editingListIndex, preview)
-    ) {
-      detachListEdit(draft);
+    if (draft.editingListIndex !== null && draft.editingListIndex !== undefined) {
+      const reloadedListRow = findListRowValue(draft.editingListIndex, preview);
+      const previousListRow = findListRowValue(draft.editingListIndex, tab?.keyPreview);
+      if (
+        !reloadedListRow.found ||
+        (previousListRow.found && previousListRow.value !== reloadedListRow.value)
+      ) {
+        detachListEdit(draft);
+      }
     }
   }
   return redisChanges({ ...initialRedisValues(preview), ...draft }, preview);

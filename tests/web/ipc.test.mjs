@@ -1481,6 +1481,96 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
       canSaveGuardedTab(unDetachedMissingList, owner, redisSaveInput(unDetachedMissingList)),
       false,
     );
+
+    // Concurrent LPOP shifts [A, B] -> [B] while saving TTL with inline edit open on index 0:
+    // index 0 still exists, but its value changed ('A' -> 'B'), so applyRedisMutationOutcome detaches A_edited
+    const concurrentListTab = {
+      id: 't-list-lpop',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 0,
+      key: 'jobs:lpop',
+      keyPreview: {
+        key: 'jobs:lpop',
+        exists: true,
+        keyType: 'list',
+        ttlSeconds: -1,
+        rows: [
+          ['0', 'A'],
+          ['1', 'B'],
+        ],
+      },
+      redisDraft: {
+        ttlDraft: '60',
+        editingListIndex: 0,
+        listEditValue: 'A_edited',
+      },
+    };
+    const previewAfterConcurrentLpop = {
+      key: 'jobs:lpop',
+      exists: true,
+      keyType: 'list',
+      ttlSeconds: 60,
+      rows: [['0', 'B']],
+    };
+    const lpopApplied = applyRedisMutationOutcome(
+      concurrentListTab,
+      { op: 'set_ttl', key: 'jobs:lpop', ttlSeconds: 60 },
+      { preview: previewAfterConcurrentLpop, reloadError: null },
+      { normalizeError, lang: 'en', elapsed: 6, now: 8000 },
+    );
+    assert.equal(lpopApplied.reloaded, true);
+    assert.equal(lpopApplied.tabPatch.keyPreview, previewAfterConcurrentLpop);
+    assert.equal(lpopApplied.tabPatch.error, null);
+    assert.deepEqual(lpopApplied.tabPatch.redisDraft, {
+      detachedEdits: [{ kind: 'list', value: 'A_edited' }],
+    });
+    const updatedLpopTab = { ...concurrentListTab, ...lpopApplied.tabPatch };
+    assert.equal(hasChanges(updatedLpopTab), true);
+    assert.equal(redisSaveInput(updatedLpopTab), null);
+    assert.equal(canSaveGuardedTab(updatedLpopTab, owner, redisSaveInput(updatedLpopTab)), false);
+    assert.deepEqual(detachedRedisDraftEntries(updatedLpopTab.redisDraft), [
+      {
+        key: 'detached_0_list_value',
+        labelKey: 'redis.preservedDraftField.detachedListEditValue',
+        value: 'A_edited',
+        multiline: false,
+      },
+    ]);
+
+    // When reloaded preview still has [0, 'A'], set_ttl keeps editingListIndex: 0 active and saveable
+    const previewUnchangedIndex0 = {
+      key: 'jobs:lpop',
+      exists: true,
+      keyType: 'list',
+      ttlSeconds: 60,
+      rows: [
+        ['0', 'A'],
+        ['1', 'B'],
+      ],
+    };
+    const sameValApplied = applyRedisMutationOutcome(
+      concurrentListTab,
+      { op: 'set_ttl', key: 'jobs:lpop', ttlSeconds: 60 },
+      { preview: previewUnchangedIndex0, reloadError: null },
+      { normalizeError, lang: 'en', elapsed: 6, now: 8100 },
+    );
+    assert.equal(sameValApplied.reloaded, true);
+    assert.deepEqual(sameValApplied.tabPatch.redisDraft, {
+      editingListIndex: 0,
+      listEditValue: 'A_edited',
+    });
+    const updatedSameValTab = { ...concurrentListTab, ...sameValApplied.tabPatch };
+    assert.deepEqual(redisSaveInput(updatedSameValTab), {
+      op: 'list_set',
+      index: 0,
+      value: 'A_edited',
+      key: 'jobs:lpop',
+    });
+    assert.equal(
+      canSaveGuardedTab(updatedSameValTab, owner, redisSaveInput(updatedSameValTab)),
+      true,
+    );
   });
 
   test('reconcileRedisDbChange updates session DB, clears stale keys/tabs, and preserves dirty key tab db binding', () => {

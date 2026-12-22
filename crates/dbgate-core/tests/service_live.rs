@@ -3217,3 +3217,435 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
     .unwrap();
     svc.disconnect(&conn_id).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejection() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+
+    let env = IsolatedServiceEnv::new("pg_export_stepped_seq");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url,
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Postgres { connection_id, .. } => connection_id,
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+
+    let schema = format!("dbgate_export_stepped_live_{}", std::process::id());
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+               CREATE SCHEMA "{schema}";
+
+               CREATE TABLE "{schema}".step_asc_src (
+                 id integer GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 2 MAXVALUE 10 NO CYCLE) PRIMARY KEY,
+                 label text NOT NULL
+               );
+               CREATE TABLE "{schema}".step_asc_dst1 (
+                 LIKE "{schema}".step_asc_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".step_asc_dst2 (
+                 LIKE "{schema}".step_asc_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".step_asc_dst3 (
+                 LIKE "{schema}".step_asc_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".step_desc_src (
+                 id integer GENERATED ALWAYS AS IDENTITY (START WITH -1 INCREMENT BY -2 MINVALUE -10 MAXVALUE -1 NO CYCLE) PRIMARY KEY,
+                 label text NOT NULL
+               );
+               CREATE TABLE "{schema}".step_desc_dst1 (
+                 LIKE "{schema}".step_desc_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".step_desc_dst2 (
+                 LIKE "{schema}".step_desc_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".step_desc_dst3 (
+                 LIKE "{schema}".step_desc_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".step_multi_src (
+                 a integer GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 2 MAXVALUE 10 NO CYCLE) UNIQUE,
+                 b integer GENERATED ALWAYS AS IDENTITY UNIQUE,
+                 label text NOT NULL,
+                 PRIMARY KEY (a, b)
+               );
+               CREATE TABLE "{schema}".step_multi_dst (
+                 LIKE "{schema}".step_multi_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".non_int_src (
+                 a integer GENERATED ALWAYS AS IDENTITY UNIQUE,
+                 b integer GENERATED ALWAYS AS IDENTITY UNIQUE,
+                 label text NOT NULL,
+                 PRIMARY KEY (a, b)
+               );
+               CREATE TABLE "{schema}".non_int_dst (
+                 LIKE "{schema}".non_int_src INCLUDING ALL
+               );"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    // ------------------------------------------------------------------
+    // 1. Ascending START 1 INCREMENT 2 MAXVALUE 10 NO CYCLE (lattice {1, 3, 5, 7, 9})
+    // ------------------------------------------------------------------
+    let step_asc_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "step_asc_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // 1a. Explicit 10 (unreachable even value) + DEFAULT + plain INSERT -> 10, 1, 3
+    let asc_10_sql = export_pg_table_cells(
+        &step_asc_meta,
+        &[
+            vec![SqlExportCell::Value("10".into()), SqlExportCell::Value("even".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"step_asc_src\""),
+        &format!("\"{schema}\".\"step_asc_dst1\""),
+    );
+    svc.execute(&conn_id, &asc_10_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".step_asc_dst1 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let asc_10_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".step_asc_dst1 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_10_rows.rows,
+        vec![
+            vec![Some("1".into()), Some("def".into())],
+            vec![Some("3".into()), Some("post".into())],
+            vec![Some("10".into()), Some("even".into())],
+        ]
+    );
+
+    // 1b. Explicit 3, 10 + DEFAULT + plain INSERT -> 3, 10, 5, 7
+    let asc_3_10_sql = export_pg_table_cells(
+        &step_asc_meta,
+        &[
+            vec![SqlExportCell::Value("3".into()), SqlExportCell::Value("odd".into())],
+            vec![SqlExportCell::Value("10".into()), SqlExportCell::Value("even".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"step_asc_src\""),
+        &format!("\"{schema}\".\"step_asc_dst2\""),
+    );
+    svc.execute(&conn_id, &asc_3_10_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".step_asc_dst2 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let asc_3_10_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".step_asc_dst2 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_3_10_rows.rows,
+        vec![
+            vec![Some("3".into()), Some("odd".into())],
+            vec![Some("5".into()), Some("def".into())],
+            vec![Some("7".into()), Some("post".into())],
+            vec![Some("10".into()), Some("even".into())],
+        ]
+    );
+
+    // 1c. Explicit 1, 9 (9 is terminal on lattice: 9 + 2 = 11 > 10) + DEFAULT -> 1, 9, 3
+    let asc_1_9_sql = export_pg_table_cells(
+        &step_asc_meta,
+        &[
+            vec![SqlExportCell::Value("1".into()), SqlExportCell::Value("first".into())],
+            vec![SqlExportCell::Value("9".into()), SqlExportCell::Value("last".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"step_asc_src\""),
+        &format!("\"{schema}\".\"step_asc_dst3\""),
+    );
+    svc.execute(&conn_id, &asc_1_9_sql).await.unwrap();
+    let asc_1_9_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".step_asc_dst3 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_1_9_rows.rows,
+        vec![
+            vec![Some("1".into()), Some("first".into())],
+            vec![Some("3".into()), Some("def".into())],
+            vec![Some("9".into()), Some("last".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 2. Descending START -1 INCREMENT -2 MINVALUE -10 MAXVALUE -1 NO CYCLE (lattice {-1, -3, -5, -7, -9})
+    // ------------------------------------------------------------------
+    let step_desc_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "step_desc_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // 2a. Explicit -10 (unreachable) + DEFAULT + plain INSERT -> -10, -1, -3
+    let desc_neg10_sql = export_pg_table_cells(
+        &step_desc_meta,
+        &[
+            vec![SqlExportCell::Value("-10".into()), SqlExportCell::Value("even".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"step_desc_src\""),
+        &format!("\"{schema}\".\"step_desc_dst1\""),
+    );
+    svc.execute(&conn_id, &desc_neg10_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".step_desc_dst1 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let desc_neg10_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".step_desc_dst1 ORDER BY id DESC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_neg10_rows.rows,
+        vec![
+            vec![Some("-1".into()), Some("def".into())],
+            vec![Some("-3".into()), Some("post".into())],
+            vec![Some("-10".into()), Some("even".into())],
+        ]
+    );
+
+    // 2b. Explicit -3, -10 + DEFAULT + plain INSERT -> -3, -10, -5, -7
+    let desc_neg3_neg10_sql = export_pg_table_cells(
+        &step_desc_meta,
+        &[
+            vec![SqlExportCell::Value("-3".into()), SqlExportCell::Value("odd".into())],
+            vec![SqlExportCell::Value("-10".into()), SqlExportCell::Value("even".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"step_desc_src\""),
+        &format!("\"{schema}\".\"step_desc_dst2\""),
+    );
+    svc.execute(&conn_id, &desc_neg3_neg10_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".step_desc_dst2 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let desc_neg3_neg10_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".step_desc_dst2 ORDER BY id DESC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_neg3_neg10_rows.rows,
+        vec![
+            vec![Some("-3".into()), Some("odd".into())],
+            vec![Some("-5".into()), Some("def".into())],
+            vec![Some("-7".into()), Some("post".into())],
+            vec![Some("-10".into()), Some("even".into())],
+        ]
+    );
+
+    // 2c. Explicit -1, -9 (-9 is terminal on lattice: -9 + -2 = -11 < -10) + DEFAULT -> -1, -9, -3
+    let desc_neg1_neg9_sql = export_pg_table_cells(
+        &step_desc_meta,
+        &[
+            vec![SqlExportCell::Value("-1".into()), SqlExportCell::Value("first".into())],
+            vec![SqlExportCell::Value("-9".into()), SqlExportCell::Value("last".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"step_desc_src\""),
+        &format!("\"{schema}\".\"step_desc_dst3\""),
+    );
+    svc.execute(&conn_id, &desc_neg1_neg9_sql).await.unwrap();
+    let desc_neg1_neg9_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".step_desc_dst3 ORDER BY id DESC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_neg1_neg9_rows.rows,
+        vec![
+            vec![Some("-1".into()), Some("first".into())],
+            vec![Some("-3".into()), Some("def".into())],
+            vec![Some("-9".into()), Some("last".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 3. Cross-mixed multi-identity with stepped batch VALUES (a: 3 reachable, 10 unreachable)
+    // ------------------------------------------------------------------
+    let step_multi_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "step_multi_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let step_multi_sql = export_pg_table_cells(
+        &step_multi_meta,
+        &[
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Value("r1".into()),
+            ],
+            vec![
+                SqlExportCell::Value("10".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r2".into()),
+            ],
+            vec![
+                SqlExportCell::Value("3".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r3".into()),
+            ],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"step_multi_src\""),
+        &format!("\"{schema}\".\"step_multi_dst\""),
+    );
+    svc.execute(&conn_id, &step_multi_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".step_multi_dst (label) VALUES ('r4');"#),
+    )
+    .await
+    .unwrap();
+    let step_multi_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT a, b, label FROM "{schema}".step_multi_dst ORDER BY a ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        step_multi_rows.rows,
+        vec![
+            vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+            vec![Some("5".into()), Some("1".into()), Some("r1".into())],
+            vec![Some("7".into()), Some("4".into()), Some("r4".into())],
+            vec![Some("10".into()), Some("2".into()), Some("r2".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 4. Non-integer literal "1.2" on identity column is quoted and rejected by PostgreSQL
+    //    with SQLSTATE 22P02 instead of silently rounding to 1 and causing a PK collision (23505)
+    // ------------------------------------------------------------------
+    let non_int_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "non_int_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let non_int_sql = export_pg_table_cells(
+        &non_int_meta,
+        &[
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Value("r1".into()),
+            ],
+            vec![
+                SqlExportCell::Value("1.2".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r2".into()),
+            ],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"non_int_src\""),
+        &format!("\"{schema}\".\"non_int_dst\""),
+    );
+    assert!(non_int_sql.contains("VALUES ('1.2', DEFAULT, 'r2');"));
+    let non_int_err = svc
+        .execute(&conn_id, &non_int_sql)
+        .await
+        .expect_err("fractional literal '1.2' must fail with SQLSTATE 22P02");
+    assert_eq!(non_int_err.kind, ErrorKind::Sql);
+    assert_eq!(
+        non_int_err.code.as_deref(),
+        Some("22P02"),
+        "expected invalid_text_representation (22P02), got {non_int_err:?}"
+    );
+
+    svc.execute(
+        &conn_id,
+        &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#),
+    )
+    .await
+    .unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+}

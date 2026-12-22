@@ -514,9 +514,10 @@ fn format_sql_str_value(
     }
 
     if is_identity || (!base_type.is_empty() && is_pg_integer_base_type(&base_type)) {
-        if let Some(int_val) = parse_sql_integer_literal(str_val) {
-            return int_val.to_string();
-        }
+        return match parse_sql_integer_literal(str_val) {
+            Some(int_val) => int_val.to_string(),
+            None => format!("'{}'", str_val.replace('\'', "''")),
+        };
     }
 
     if !base_type.is_empty() && is_pg_numeric_base_type(&base_type) {
@@ -544,9 +545,10 @@ fn format_sql_json_value(
             let rendered = n.to_string();
             let base_type = col_type.map(normalize_type_base).unwrap_or_default();
             if is_identity || (!base_type.is_empty() && is_pg_integer_base_type(&base_type)) {
-                if let Some(int_val) = parse_sql_integer_literal(&rendered) {
-                    return int_val.to_string();
-                }
+                return match parse_sql_integer_literal(&rendered) {
+                    Some(int_val) => int_val.to_string(),
+                    None => format!("'{}'", rendered),
+                };
             }
             rendered
         }
@@ -710,6 +712,12 @@ fn parse_sql_integer_literal(raw: &str) -> Option<i64> {
     }
 }
 
+fn format_identity_candidate_predicate(val_bigint: &str, val_numeric: &str) -> String {
+    format!(
+        "((__dbgate_seq.seqincrement > 0 AND {val_bigint} BETWEEN (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqstart END) AND __dbgate_seq.seqmax AND (MOD({val_numeric} - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0 OR (__dbgate_seq.seqcycle AND MOD({val_numeric} - __dbgate_seq.seqmin::numeric, __dbgate_seq.seqincrement::numeric) = 0)) AND (__dbgate_seq.seqcycle OR {val_numeric} + __dbgate_seq.seqincrement::numeric <= __dbgate_seq.seqmax::numeric)) OR (__dbgate_seq.seqincrement < 0 AND {val_bigint} BETWEEN __dbgate_seq.seqmin AND (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmax ELSE __dbgate_seq.seqstart END) AND (MOD({val_numeric} - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0 OR (__dbgate_seq.seqcycle AND MOD({val_numeric} - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) = 0)) AND (__dbgate_seq.seqcycle OR {val_numeric} + __dbgate_seq.seqincrement::numeric >= __dbgate_seq.seqmin::numeric)))"
+    )
+}
+
 fn format_identity_setval_sql(
     target: &str,
     col_name: &str,
@@ -718,6 +726,9 @@ fn format_identity_setval_sql(
     let target_lit = escape_sql_string_literal(target);
     let col_lit = escape_sql_string_literal(col_name);
     let quoted_col = quote_sql_ident(col_name);
+    let table_bigint = format!("__dbgate_tbl.{quoted_col}::bigint");
+    let table_numeric = format!("__dbgate_tbl.{quoted_col}::numeric");
+    let table_pred = format_identity_candidate_predicate(&table_bigint, &table_numeric);
     let batch_union = if later_explicit_values.is_empty() {
         String::new()
     } else {
@@ -726,12 +737,14 @@ fn format_identity_setval_sql(
             .map(|&v| format!("({})", format_sql_bigint_literal(v)))
             .collect::<Vec<_>>()
             .join(", ");
+        let batch_pred =
+            format_identity_candidate_predicate("__dbgate_b.x", "__dbgate_b.x::numeric");
         format!(
-            " UNION ALL SELECT __dbgate_b.x FROM (VALUES {values}) AS __dbgate_b(x) WHERE __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"
+            " UNION ALL SELECT __dbgate_b.x FROM (VALUES {values}) AS __dbgate_b(x) WHERE {batch_pred}"
         )
     };
     format!(
-        "SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_bounds.max_val ELSE __dbgate_bounds.min_val END, true) FROM pg_catalog.pg_sequence AS __dbgate_seq CROSS JOIN LATERAL (SELECT MIN(__dbgate_src.x)::bigint AS min_val, MAX(__dbgate_src.x)::bigint AS max_val FROM (SELECT __dbgate_tbl.{quoted_col}::bigint AS x FROM {target} AS __dbgate_tbl WHERE __dbgate_tbl.{quoted_col} IS NOT NULL AND __dbgate_tbl.{quoted_col}::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax{batch_union}) AS __dbgate_src) AS __dbgate_bounds WHERE __dbgate_seq.seqrelid = pg_get_serial_sequence('{target_lit}', '{col_lit}')::regclass AND ((__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL) OR (__dbgate_seq.seqincrement < 0 AND __dbgate_bounds.min_val IS NOT NULL));"
+        "SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_bounds.max_val ELSE __dbgate_bounds.min_val END, true) FROM pg_catalog.pg_sequence AS __dbgate_seq CROSS JOIN LATERAL (SELECT MIN(__dbgate_src.x)::bigint AS min_val, MAX(__dbgate_src.x)::bigint AS max_val FROM (SELECT {table_bigint} AS x FROM {target} AS __dbgate_tbl WHERE __dbgate_tbl.{quoted_col} IS NOT NULL AND {table_pred}{batch_union}) AS __dbgate_src) AS __dbgate_bounds WHERE __dbgate_seq.seqrelid = pg_get_serial_sequence('{target_lit}', '{col_lit}')::regclass AND ((__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL) OR (__dbgate_seq.seqincrement < 0 AND __dbgate_bounds.min_val IS NOT NULL));"
     )
 }
 
@@ -2039,7 +2052,8 @@ mod tests {
             overriding_system_value: true,
             identity_columns: cols(&["id"]),
         };
-        let expected_setval = "SELECT setval(pg_get_serial_sequence('\"public\".\"items\"', 'id'), CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_bounds.max_val ELSE __dbgate_bounds.min_val END, true) FROM pg_catalog.pg_sequence AS __dbgate_seq CROSS JOIN LATERAL (SELECT MIN(__dbgate_src.x)::bigint AS min_val, MAX(__dbgate_src.x)::bigint AS max_val FROM (SELECT __dbgate_tbl.\"id\"::bigint AS x FROM \"public\".\"items\" AS __dbgate_tbl WHERE __dbgate_tbl.\"id\" IS NOT NULL AND __dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax) AS __dbgate_src) AS __dbgate_bounds WHERE __dbgate_seq.seqrelid = pg_get_serial_sequence('\"public\".\"items\"', 'id')::regclass AND ((__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL) OR (__dbgate_seq.seqincrement < 0 AND __dbgate_bounds.min_val IS NOT NULL));";
+        let expected_setval = format_identity_setval_sql("\"public\".\"items\"", "id", &[]);
+        let expected_setval = expected_setval.as_str();
 
         // 1. Explicit id=1 followed by DEFAULT row -> explicit insert, then setval, then DEFAULT insert
         let explicit_then_default = format_sql_insert_cells(
@@ -2167,15 +2181,18 @@ mod tests {
                 identity_columns: cols(&["id'col\"1"]),
             },
         );
+        let quoted_setval = format_identity_setval_sql("\"o'brien\".\"a\"\"b'c\"", "id'col\"1", &[]);
         assert_eq!(
             quoted_sql,
             [
                 "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'a');",
-                "SELECT setval(pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1'), CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_bounds.max_val ELSE __dbgate_bounds.min_val END, true) FROM pg_catalog.pg_sequence AS __dbgate_seq CROSS JOIN LATERAL (SELECT MIN(__dbgate_src.x)::bigint AS min_val, MAX(__dbgate_src.x)::bigint AS max_val FROM (SELECT __dbgate_tbl.\"id'col\"\"1\"::bigint AS x FROM \"o'brien\".\"a\"\"b'c\" AS __dbgate_tbl WHERE __dbgate_tbl.\"id'col\"\"1\" IS NOT NULL AND __dbgate_tbl.\"id'col\"\"1\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax) AS __dbgate_src) AS __dbgate_bounds WHERE __dbgate_seq.seqrelid = pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1')::regclass AND ((__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL) OR (__dbgate_seq.seqincrement < 0 AND __dbgate_bounds.min_val IS NOT NULL));",
+                quoted_setval.as_str(),
                 "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'b');",
             ]
             .join("\n")
         );
+        assert!(quoted_setval.contains("pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1')"));
+        assert!(quoted_setval.contains("FROM \"o'brien\".\"a\"\"b'c\" AS __dbgate_tbl"));
 
         // 7. Table literally named "s" uses explicit non-colliding aliases (__dbgate_seq / __dbgate_tbl)
         let table_s_sql = format_sql_insert_cells(
@@ -2195,7 +2212,7 @@ mod tests {
         assert!(table_s_sql.contains("FROM pg_catalog.pg_sequence AS __dbgate_seq"));
         assert!(table_s_sql.contains("FROM \"public\".\"s\" AS __dbgate_tbl"));
         assert!(table_s_sql.contains("pg_get_serial_sequence('\"public\".\"s\"', 'id')"));
-        assert!(table_s_sql.contains("__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"));
+        assert!(table_s_sql.contains("__dbgate_tbl.\"id\"::bigint BETWEEN (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqstart END) AND __dbgate_seq.seqmax"));
         assert!(!table_s_sql.contains(" s."));
     }
 
@@ -2228,7 +2245,9 @@ mod tests {
             .join("\n")
         );
         assert!(asc_zero.contains("CROSS JOIN LATERAL"));
-        assert!(asc_zero.contains("__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"));
+        assert!(asc_zero.contains("__dbgate_tbl.\"id\"::bigint BETWEEN (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqstart END) AND __dbgate_seq.seqmax"));
+        assert!(asc_zero.contains("MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0"));
+        assert!(asc_zero.contains("__dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric <= __dbgate_seq.seqmax::numeric"));
         assert!(asc_zero.contains("__dbgate_seq.seqincrement > 0 AND __dbgate_bounds.max_val IS NOT NULL"));
         assert!(!asc_zero.contains("LEAST(__dbgate_bounds.max_val, __dbgate_seq.seqmax)"));
         assert!(!asc_zero.contains("GREATEST(__dbgate_bounds.min_val, __dbgate_seq.seqmin)"));
@@ -2321,7 +2340,13 @@ mod tests {
             .join("\n")
         );
         assert!(cross_mixed.contains(
-            "UNION ALL SELECT __dbgate_b.x FROM (VALUES (1::bigint)) AS __dbgate_b(x) WHERE __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"
+            "UNION ALL SELECT __dbgate_b.x FROM (VALUES (1::bigint)) AS __dbgate_b(x) WHERE ((__dbgate_seq.seqincrement > 0 AND __dbgate_b.x BETWEEN (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqstart END) AND __dbgate_seq.seqmax"
+        ));
+        assert!(cross_mixed.contains(
+            "MOD(__dbgate_b.x::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0"
+        ));
+        assert!(cross_mixed.contains(
+            "__dbgate_b.x::numeric + __dbgate_seq.seqincrement::numeric >= __dbgate_seq.seqmin::numeric"
         ));
 
         // 5. Table-rename string replacement updates both FROM target and pg_get_serial_sequence target
@@ -2494,7 +2519,7 @@ mod tests {
             &multi_opts,
         );
         assert!(cross_bounded_asc.contains(
-            "UNION ALL SELECT __dbgate_b.x FROM (VALUES (3::bigint), (11::bigint)) AS __dbgate_b(x) WHERE __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"
+            "UNION ALL SELECT __dbgate_b.x FROM (VALUES (3::bigint), (11::bigint)) AS __dbgate_b(x) WHERE ((__dbgate_seq.seqincrement > 0 AND __dbgate_b.x BETWEEN (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqstart END) AND __dbgate_seq.seqmax"
         ));
 
         let cross_bounded_desc = format_sql_insert_cells(
@@ -2519,7 +2544,7 @@ mod tests {
             &multi_opts,
         );
         assert!(cross_bounded_desc.contains(
-            "UNION ALL SELECT __dbgate_b.x FROM (VALUES ((-11)::bigint), ((-2)::bigint)) AS __dbgate_b(x) WHERE __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax"
+            "UNION ALL SELECT __dbgate_b.x FROM (VALUES ((-11)::bigint), ((-2)::bigint)) AS __dbgate_b(x) WHERE ((__dbgate_seq.seqincrement > 0 AND __dbgate_b.x BETWEEN (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqstart END) AND __dbgate_seq.seqmax"
         ));
 
         // 4. Exact integral numeric literals canonicalize consistently in INSERT VALUES and later_explicit_values
@@ -2610,5 +2635,168 @@ mod tests {
             ]
             .join("\n")
         );
+    }
+
+    #[test]
+    fn format_sql_quotes_non_integer_numeric_literals_on_integer_and_identity_columns() {
+        // String values on integer and identity columns: fractional values like "1.2" must be quoted
+        // so PostgreSQL rejects them with 22P02 instead of silently rounding to integer 1,
+        // while exact integer-valued literals ("1.0", "1.", ".5e1", "+1.0") canonicalize to integers
+        // and numeric/float8 columns keep unquoted "1.2".
+        let typed_sql = format_sql_insert(
+            &cols(&[
+                "c_int",
+                "c_big",
+                "c_exact_dec",
+                "c_trailing_dot",
+                "c_sci",
+                "c_signed",
+                "c_numeric",
+                "c_float8",
+            ]),
+            &[row(&[
+                Some("1.2"),
+                Some("-2.5"),
+                Some("1.0"),
+                Some("1."),
+                Some(".5e1"),
+                Some("+1.0"),
+                Some("1.2"),
+                Some("1.2"),
+            ])],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("typed_nums".into()),
+                column_types: cols(&[
+                    "integer",
+                    "bigint",
+                    "int4",
+                    "smallint",
+                    "serial",
+                    "int8",
+                    "numeric(10,2)",
+                    "float8",
+                ]),
+                overriding_system_value: false,
+                identity_columns: vec![],
+            },
+        );
+        assert_eq!(
+            typed_sql,
+            "INSERT INTO \"public\".\"typed_nums\" (\"c_int\", \"c_big\", \"c_exact_dec\", \"c_trailing_dot\", \"c_sci\", \"c_signed\", \"c_numeric\", \"c_float8\") VALUES ('1.2', '-2.5', 1, 1, 5, 1, 1.2, 1.2);"
+        );
+
+        // Untyped identity column also quotes "1.2" while canonicalizing exact integers
+        let identity_cells_sql = format_sql_insert_cells(
+            &cols(&["a", "b", "label"]),
+            &[
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Value("r1".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("1.2".into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r2".into()),
+                ],
+            ],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("dual".into()),
+                column_types: cols(&["integer", "integer", "text"]),
+                overriding_system_value: true,
+                identity_columns: cols(&["a", "b"]),
+            },
+        );
+        assert_eq!(
+            identity_cells_sql,
+            [
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
+                format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES ('1.2', DEFAULT, 'r2');",
+                format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
+            ]
+            .join("\n")
+        );
+
+        // JSON numeric values on integer/identity columns quote fractional numbers (e.g. 1.2 -> '1.2')
+        // while keeping exact integer numbers unquoted and keeping numeric/float8 columns unquoted
+        let json_sql = format_sql_insert_values(
+            &cols(&["id", "c_int", "c_int_whole", "c_numeric", "c_float8"]),
+            &[vec![
+                serde_json::json!(1.2),
+                serde_json::json!(3.4),
+                serde_json::json!(1.0),
+                serde_json::json!(1.2),
+                serde_json::json!(1.2),
+            ]],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("json_nums".into()),
+                column_types: cols(&["", "integer", "bigint", "numeric", "float8"]),
+                overriding_system_value: true,
+                identity_columns: cols(&["id"]),
+            },
+        );
+        assert_eq!(
+            json_sql,
+            [
+                "INSERT INTO \"public\".\"json_nums\" (\"id\", \"c_int\", \"c_int_whole\", \"c_numeric\", \"c_float8\") OVERRIDING SYSTEM VALUE VALUES ('1.2', '3.4', 1, 1.2, 1.2);",
+                format_identity_setval_sql("\"public\".\"json_nums\"", "id", &[]).as_str(),
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn format_identity_setval_sql_filters_by_sequence_lattice_and_next_value_availability() {
+        let sql_no_batch = format_identity_setval_sql("\"public\".\"stepped\"", "id", &[]);
+        assert!(sql_no_batch.contains("FROM pg_catalog.pg_sequence AS __dbgate_seq"));
+        assert!(sql_no_batch.contains("FROM \"public\".\"stepped\" AS __dbgate_tbl"));
+        assert!(sql_no_batch.contains("AS __dbgate_src"));
+        assert!(sql_no_batch.contains("AS __dbgate_bounds"));
+        // Ascending lattice & next-value availability
+        assert!(sql_no_batch.contains(
+            "__dbgate_seq.seqincrement > 0 AND __dbgate_tbl.\"id\"::bigint BETWEEN (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqstart END) AND __dbgate_seq.seqmax"
+        ));
+        assert!(sql_no_batch.contains(
+            "(MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0 OR (__dbgate_seq.seqcycle AND MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqmin::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
+        ));
+        assert!(sql_no_batch.contains(
+            "(__dbgate_seq.seqcycle OR __dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric <= __dbgate_seq.seqmax::numeric)"
+        ));
+        // Descending lattice & next-value availability
+        assert!(sql_no_batch.contains(
+            "__dbgate_seq.seqincrement < 0 AND __dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmax ELSE __dbgate_seq.seqstart END)"
+        ));
+        assert!(sql_no_batch.contains(
+            "(MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0 OR (__dbgate_seq.seqcycle AND MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
+        ));
+        assert!(sql_no_batch.contains(
+            "(__dbgate_seq.seqcycle OR __dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric >= __dbgate_seq.seqmin::numeric)"
+        ));
+
+        // Batch VALUES branch applies the exact same lattice & next-value availability predicate
+        let sql_with_batch = format_identity_setval_sql("\"public\".\"stepped\"", "id", &[3, 10]);
+        assert!(sql_with_batch.contains("FROM (VALUES (3::bigint), (10::bigint)) AS __dbgate_b(x) WHERE "));
+        assert!(sql_with_batch.contains(
+            "__dbgate_seq.seqincrement > 0 AND __dbgate_b.x BETWEEN (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqstart END) AND __dbgate_seq.seqmax"
+        ));
+        assert!(sql_with_batch.contains(
+            "(MOD(__dbgate_b.x::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0 OR (__dbgate_seq.seqcycle AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqmin::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
+        ));
+        assert!(sql_with_batch.contains(
+            "(__dbgate_seq.seqcycle OR __dbgate_b.x::numeric + __dbgate_seq.seqincrement::numeric <= __dbgate_seq.seqmax::numeric)"
+        ));
+        assert!(sql_with_batch.contains(
+            "__dbgate_seq.seqincrement < 0 AND __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND (CASE WHEN __dbgate_seq.seqcycle THEN __dbgate_seq.seqmax ELSE __dbgate_seq.seqstart END)"
+        ));
+        assert!(sql_with_batch.contains(
+            "(MOD(__dbgate_b.x::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0 OR (__dbgate_seq.seqcycle AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
+        ));
+        assert!(sql_with_batch.contains(
+            "(__dbgate_seq.seqcycle OR __dbgate_b.x::numeric + __dbgate_seq.seqincrement::numeric >= __dbgate_seq.seqmin::numeric)"
+        ));
     }
 }
