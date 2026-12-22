@@ -1606,6 +1606,215 @@ async fn live_service_pg_sql_insert_export_restores_generated_and_identity_table
         assert_eq!(copy.cells, orig.cells);
     }
 
+    // 3. Table where EVERY column is GENERATED ALWAYS AS (...) STORED emits
+    //    `INSERT INTO ... DEFAULT VALUES;` per row and restores exact row count into an empty clone.
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"CREATE TABLE "{schema}".all_generated_only (
+                 tag text GENERATED ALWAYS AS ('const') STORED
+               );
+               INSERT INTO "{schema}".all_generated_only DEFAULT VALUES;
+               INSERT INTO "{schema}".all_generated_only DEFAULT VALUES;
+               CREATE TABLE "{schema}".all_generated_only_clone (
+                 LIKE "{schema}".all_generated_only INCLUDING ALL
+               );"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    let all_gen_data = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "all_generated_only",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_gen_data.rows.len(), 2);
+    assert!(all_gen_data.columns.iter().all(|c| c.is_generated));
+
+    let all_gen_sql = export_pg_table_data(&all_gen_data, ExportFormat::SqlInsert);
+    assert_eq!(
+        all_gen_sql,
+        [
+            format!("INSERT INTO \"{schema}\".\"all_generated_only\" DEFAULT VALUES;"),
+            format!("INSERT INTO \"{schema}\".\"all_generated_only\" DEFAULT VALUES;"),
+        ]
+        .join("\n")
+    );
+
+    let clone_gen_sql = all_gen_sql.replace(
+        &format!("\"{schema}\".\"all_generated_only\""),
+        &format!("\"{schema}\".\"all_generated_only_clone\""),
+    );
+    svc.execute(&conn_id, &clone_gen_sql).await.unwrap();
+
+    let count_res = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT count(*) FROM "{schema}".all_generated_only_clone"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_res.rows[0][0].as_deref(), Some("2"));
+
+    let clone_rows = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "all_generated_only_clone",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clone_rows.rows.len(), 2);
+    assert!(clone_rows
+        .rows
+        .iter()
+        .all(|r| r.cells[0].as_deref() == Some("const")));
+
+    svc.execute(&conn_id, &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .await
+        .unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+
+    let env = IsolatedServiceEnv::new("pg_inherits");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url,
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Postgres { connection_id, .. } => connection_id,
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+
+    let schema = format!("dbgate_inherits_live_{}", std::process::id());
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+               CREATE SCHEMA "{schema}";
+               CREATE TABLE "{schema}".inherit_parent (
+                 note text NOT NULL
+               );
+               CREATE TABLE "{schema}".inherit_child ()
+                 INHERITS ("{schema}".inherit_parent);
+               INSERT INTO "{schema}".inherit_parent (note) VALUES ('parent_row');
+               INSERT INTO "{schema}".inherit_child (note) VALUES ('child_row');"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Confirm both parent and child rows share the exact same physical ctid `(0,1)`.
+    let ctids = svc
+        .execute(
+            &conn_id,
+            &format!(
+                r#"SELECT tableoid::regclass::text, ctid::text, note FROM "{schema}".inherit_parent"#
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctids.rows.len(), 2);
+    assert_eq!(ctids.rows[0][1].as_deref(), Some("(0,1)"));
+    assert_eq!(ctids.rows[1][1].as_deref(), Some("(0,1)"));
+    assert_ne!(ctids.rows[0][0], ctids.rows[1][0]);
+
+    // Parent table without PK is strictly read-only with distinct row_ids.
+    let parent_data = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "inherit_parent",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!parent_data.editable);
+    assert_eq!(parent_data.identity_mode, PgIdentityMode::None);
+    assert_eq!(
+        parent_data.read_only_reason.as_deref(),
+        Some("기본 키가 없는 상속 부모 테이블은 인라인 편집을 지원하지 않습니다.")
+    );
+    assert!(parent_data.columns.iter().all(|c| !c.editable));
+    assert_eq!(parent_data.rows.len(), 2);
+    let unique_ids: HashSet<&str> = parent_data.rows.iter().map(|r| r.row_id.as_str()).collect();
+    assert_eq!(
+        unique_ids.len(),
+        2,
+        "inherited parent rows sharing ctid (0,1) must still have unique row_ids"
+    );
+
+    // Attempting to apply changes against the PK-less inherited parent is rejected.
+    let mut expected_cells = HashMap::new();
+    expected_cells.insert("note".into(), Some("parent_row".into()));
+    let reject_ctid = svc
+        .pg_apply_table_changes(
+            &conn_id,
+            &PgTableChangesInput {
+                schema: schema.clone(),
+                name: "inherit_parent".into(),
+                identity_mode: PgIdentityMode::Ctid,
+                inserts: vec![],
+                updates: vec![],
+                deletes: vec![PgDeleteRowInput {
+                    identity: PgRowIdentity::Ctid {
+                        ctid: "(0,1)".into(),
+                    },
+                    expected_cells,
+                }],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reject_ctid.kind, ErrorKind::Validation);
+    assert!(!reject_ctid.disconnected);
+    assert_eq!(
+        reject_ctid.message,
+        "기본 키가 없는 상속 부모 테이블은 인라인 편집을 지원하지 않습니다."
+    );
+
+    // Neither row was touched.
+    let intact = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT count(*) FROM "{schema}".inherit_parent"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(intact.rows[0][0].as_deref(), Some("2"));
+
+    // Leaf child table without children of its own remains safely editable via ctid.
+    let child_data = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "inherit_child",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(child_data.editable);
+    assert_eq!(child_data.identity_mode, PgIdentityMode::Ctid);
+    assert_eq!(child_data.rows.len(), 1);
+
     svc.execute(&conn_id, &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
         .await
         .unwrap();
@@ -1617,6 +1826,7 @@ async fn live_service_pg_sql_insert_export_restores_generated_and_identity_table
 async fn live_service_redis_current_db_propagation_and_db_guard() {
     let redis_url = std::env::var("DBGATE_REDIS_TEST_URL")
         .expect("Set DBGATE_REDIS_TEST_URL=redis://:pass@127.0.0.1:56379/0");
+    let parsed_redis = parse_redis_url(&redis_url);
 
     let env = IsolatedServiceEnv::new("redis_guard");
     let svc = &env.service;
@@ -1642,6 +1852,7 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
         ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
     };
     assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 0);
+    assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 0);
 
     let prefix = format!("__dbgate_guard_live_{}", std::process::id());
     let stale_key = format!("{prefix}:stale_must_not_exist");
@@ -1752,6 +1963,7 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     assert_eq!(partial_err.kind, ErrorKind::RedisCommand);
     assert_eq!(partial_err.code.as_deref(), Some("WRONGTYPE"));
     assert!(!partial_err.disconnected);
+    assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 1);
     assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 3);
 
     let rejected_after_partial = svc
@@ -1760,9 +1972,98 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
         .unwrap_err();
     assert_eq!(rejected_after_partial.kind, ErrorKind::Validation);
 
+    // Unbalanced MULTI / EXEC / DISCARD scripts are rejected before executing on the wire
+    for unbalanced in [
+        "MULTI\nSELECT 2",
+        "EXEC",
+        "DISCARD",
+        "MULTI\nMULTI\nEXEC",
+    ] {
+        let err = svc
+            .redis_execute_in_db(&conn_id, Some(1), unbalanced.into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Validation, "script:\n{unbalanced}");
+        assert!(!err.disconnected);
+        assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 1);
+        assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 3);
+    }
+
+    // Discarded transaction inside one script leaves DB and generation unchanged
+    let discarded = svc
+        .redis_execute_in_db(&conn_id, Some(1), "MULTI\nSELECT 2\nDISCARD".into())
+        .await
+        .unwrap();
+    assert_eq!(discarded.current_db, 1);
+    assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 1);
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 3);
+
+    // Queue-time error inside MULTI automatically cleans up via DISCARD without poisoning session
+    let queue_err = svc
+        .redis_execute_in_db(
+            &conn_id,
+            Some(1),
+            "MULTI\nSELECT 2\nNO_SUCH_REDIS_COMMAND\nEXEC".into(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(queue_err.kind, ErrorKind::RedisCommand);
+    assert!(!queue_err.disconnected);
+    assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 1);
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 3);
+    let ping_after_queue_err = svc
+        .redis_execute_in_db(&conn_id, Some(1), "PING".into())
+        .await
+        .unwrap();
+    assert_eq!(ping_after_queue_err.formatted, "PONG");
+
+    // Balanced MULTI; SELECT 0; EXEC within one script updates authoritative DB & bumps generation
+    let multi_exec = svc
+        .redis_execute_in_db(&conn_id, Some(1), "MULTI\nSELECT 0\nPING\nEXEC".into())
+        .await
+        .unwrap();
+    assert_eq!(multi_exec.current_db, 0);
+    assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 0);
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 4);
+
+    // Partial runtime command error inside MULTI/EXEC still tracks committed SELECT 1 accurately
+    let multi_partial = svc
+        .redis_execute_in_db(
+            &conn_id,
+            Some(0),
+            format!("MULTI\nSELECT 1\nHGETALL {db1_key}\nEXEC"),
+        )
+        .await;
+    match multi_partial {
+        Ok(res) => assert_eq!(res.current_db, 1),
+        Err(err) => assert!(!err.disconnected),
+    }
+    assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 1);
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 5);
+    let ping_after_multi_partial = svc
+        .redis_execute_in_db(&conn_id, Some(1), "PING".into())
+        .await
+        .unwrap();
+    assert_eq!(ping_after_multi_partial.formatted, "PONG");
+
+    // RESET resets authoritative DB back to 0 and bumps generation (re-authenticating if needed)
+    let reset_script = match (&parsed_redis.username, &parsed_redis.password) {
+        (Some(u), Some(p)) => format!("RESET\nAUTH \"{u}\" \"{p}\"\nPING"),
+        (None, Some(p)) => format!("RESET\nAUTH \"{p}\"\nPING"),
+        _ => "RESET\nPING".into(),
+    };
+    let reset_res = svc
+        .redis_execute_in_db(&conn_id, Some(1), reset_script)
+        .await
+        .unwrap();
+    assert_eq!(reset_res.formatted, "PONG");
+    assert_eq!(reset_res.current_db, 0);
+    assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 0);
+    assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 6);
+
     // Clean up temporary key on DB 1 and disconnect
     let cleanup = svc
-        .redis_execute_in_db(&conn_id, Some(1), format!("DEL {db1_key}"))
+        .redis_execute_in_db(&conn_id, Some(0), format!("SELECT 1\nDEL {db1_key}"))
         .await
         .unwrap();
     assert_eq!(cleanup.current_db, 1);

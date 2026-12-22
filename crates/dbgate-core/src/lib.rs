@@ -48,9 +48,11 @@ pub use profiles::{
     DEFAULT_APP_IDENTIFIER, DEFAULT_KEYCHAIN_SERVICE,
 };
 pub use redis_db::{
-    ensure_rustls_crypto_provider, parse_redis_commands, RedisCommandResult, RedisConnectInput,
-    RedisConnectionInfo, RedisKeyEntry, RedisKeyMutationInput, RedisKeyPreview,
-    RedisListPushPosition, RedisScanResponse, RedisSession, RedisValueKind,
+    detect_redis_db_change_in_script, ensure_rustls_crypto_provider, parse_redis_command_line,
+    parse_redis_commands, sanitize_redis_script_for_history, script_may_change_redis_db,
+    RedisCommandResult, RedisConnectInput, RedisConnectionInfo, RedisKeyEntry,
+    RedisKeyMutationInput, RedisKeyPreview, RedisListPushPosition, RedisScanResponse, RedisSession,
+    RedisValueKind,
 };
 pub use service::{
     normalize_export_extension, resolve_save_dialog_title, run_test_connection,

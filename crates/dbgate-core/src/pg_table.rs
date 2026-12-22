@@ -805,6 +805,60 @@ fn format_foreign_options(options: Option<&[String]>) -> Option<String> {
     }
 }
 
+fn resolve_relation_editability(
+    relkind: &str,
+    has_columns: bool,
+    has_primary_key: bool,
+    has_children: bool,
+) -> (bool, PgIdentityMode, Option<String>) {
+    if !has_columns {
+        return (
+            false,
+            PgIdentityMode::None,
+            Some("표시할 열이 없는 개체입니다.".into()),
+        );
+    }
+    match relkind {
+        "r" if has_primary_key => (true, PgIdentityMode::PrimaryKey, None),
+        "r" if has_children => (
+            false,
+            PgIdentityMode::None,
+            Some(
+                "기본 키가 없는 상속 부모 테이블은 인라인 편집을 지원하지 않습니다.".into(),
+            ),
+        ),
+        "r" => (true, PgIdentityMode::Ctid, None),
+        "p" if has_primary_key => (true, PgIdentityMode::PrimaryKey, None),
+        "p" => (
+            false,
+            PgIdentityMode::None,
+            Some(
+                "기본 키가 없는 파티션 테이블은 인라인 편집을 지원하지 않습니다.".into(),
+            ),
+        ),
+        "v" => (
+            false,
+            PgIdentityMode::None,
+            Some("뷰(view)는 읽기 전용으로 표시됩니다. SQL 탭에서 수정하세요.".into()),
+        ),
+        "m" => (
+            false,
+            PgIdentityMode::None,
+            Some("구체화된 뷰(materialized view)는 읽기 전용입니다.".into()),
+        ),
+        "f" => (
+            false,
+            PgIdentityMode::None,
+            Some("외부 테이블(foreign table)은 읽기 전용으로 표시됩니다.".into()),
+        ),
+        _ => (
+            false,
+            PgIdentityMode::None,
+            Some("이 개체는 읽기 전용으로 표시됩니다.".into()),
+        ),
+    }
+}
+
 impl Database {
     async fn introspect_relation_meta_cached(
         &self,
@@ -858,7 +912,13 @@ impl Database {
 
         let rel_row = self
             .bounded(self.client.query_typed_opt(
-                "SELECT c.oid, c.relkind::text
+                "SELECT c.oid,
+                        c.relkind::text,
+                        EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_inherits
+                            WHERE inhparent = c.oid
+                        )
                  FROM pg_catalog.pg_class c
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
                  WHERE n.nspname = $1
@@ -877,6 +937,7 @@ impl Database {
 
         let rel_oid: u32 = rel_row.get(0);
         let relkind: String = rel_row.get(1);
+        let has_children: bool = rel_row.get(2);
         let kind = relkind_to_kind(&relkind).to_owned();
         let is_partitioned = relkind == "p";
 
@@ -1027,50 +1088,12 @@ impl Database {
             });
         }
 
-        let (editable, identity_mode, read_only_reason) = if col_rows.is_empty() {
-            (
-                false,
-                PgIdentityMode::None,
-                Some("표시할 열이 없는 개체입니다.".into()),
-            )
-        } else {
-            match relkind.as_str() {
-                "r" if !primary_key_columns.is_empty() => {
-                    (true, PgIdentityMode::PrimaryKey, None)
-                }
-                "r" => (true, PgIdentityMode::Ctid, None),
-                "p" if !primary_key_columns.is_empty() => {
-                    (true, PgIdentityMode::PrimaryKey, None)
-                }
-                "p" => (
-                    false,
-                    PgIdentityMode::None,
-                    Some(
-                        "기본 키가 없는 파티션 테이블은 인라인 편집을 지원하지 않습니다.".into(),
-                    ),
-                ),
-                "v" => (
-                    false,
-                    PgIdentityMode::None,
-                    Some("뷰(view)는 읽기 전용으로 표시됩니다. SQL 탭에서 수정하세요.".into()),
-                ),
-                "m" => (
-                    false,
-                    PgIdentityMode::None,
-                    Some("구체화된 뷰(materialized view)는 읽기 전용입니다.".into()),
-                ),
-                "f" => (
-                    false,
-                    PgIdentityMode::None,
-                    Some("외부 테이블(foreign table)은 읽기 전용으로 표시됩니다.".into()),
-                ),
-                _ => (
-                    false,
-                    PgIdentityMode::None,
-                    Some("이 개체는 읽기 전용으로 표시됩니다.".into()),
-                ),
-            }
-        };
+        let (editable, identity_mode, read_only_reason) = resolve_relation_editability(
+            relkind.as_str(),
+            !col_rows.is_empty(),
+            !primary_key_columns.is_empty(),
+            has_children,
+        );
 
         let columns: Vec<PgColumnMeta> = col_rows
             .iter()
@@ -1900,6 +1923,50 @@ mod tests {
             ],
             foreign_keys: Vec::new(),
         }
+    }
+
+    #[test]
+    fn resolve_relation_editability_marks_pkless_inherited_parent_read_only() {
+        assert_eq!(
+            resolve_relation_editability("r", true, true, false),
+            (true, PgIdentityMode::PrimaryKey, None)
+        );
+        assert_eq!(
+            resolve_relation_editability("r", true, true, true),
+            (true, PgIdentityMode::PrimaryKey, None)
+        );
+        assert_eq!(
+            resolve_relation_editability("r", true, false, false),
+            (true, PgIdentityMode::Ctid, None)
+        );
+        assert_eq!(
+            resolve_relation_editability("r", true, false, true),
+            (
+                false,
+                PgIdentityMode::None,
+                Some(
+                    "기본 키가 없는 상속 부모 테이블은 인라인 편집을 지원하지 않습니다.".into()
+                )
+            )
+        );
+        assert_eq!(
+            resolve_relation_editability("p", true, false, true),
+            (
+                false,
+                PgIdentityMode::None,
+                Some(
+                    "기본 키가 없는 파티션 테이블은 인라인 편집을 지원하지 않습니다.".into()
+                )
+            )
+        );
+        assert_eq!(
+            resolve_relation_editability("r", false, false, false),
+            (
+                false,
+                PgIdentityMode::None,
+                Some("표시할 열이 없는 개체입니다.".into())
+            )
+        );
     }
 
     #[test]

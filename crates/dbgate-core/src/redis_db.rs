@@ -2045,6 +2045,48 @@ impl RedisSession {
         self.get_key(key).await
     }
 
+    async fn discard_open_multi(&mut self) -> Result<(), CommandError> {
+        let mut conn = self.conn.clone();
+        let _: Value = self
+            .run_bounded(false, async move {
+                redis::cmd("DISCARD").query_async(&mut conn).await
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn resync_current_db(&mut self) -> Result<i64, CommandError> {
+        let mut conn = self.conn.clone();
+        let info_text: String = match self
+            .run_bounded(false, async move {
+                redis::cmd("CLIENT")
+                    .arg("INFO")
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(text) => text,
+            Err(mut err) => {
+                self.closed.store(true, Ordering::Release);
+                err.disconnected = true;
+                return Err(err);
+            }
+        };
+
+        if let Some(db) = parse_redis_client_info_db(&info_text) {
+            self.info.db = db;
+            self.spec.db = db;
+            Ok(db)
+        } else {
+            self.closed.store(true, Ordering::Release);
+            Err(CommandError::connection_closed(
+                None,
+                "트랜잭션 실행 후 Redis 현재 데이터베이스 상태를 확인할 수 없어 세션 연결을 종료했습니다. 다시 연결해 주세요.",
+            ))
+        }
+    }
+
     pub async fn execute(&mut self, script: &str) -> Result<RedisCommandResult, CommandError> {
         if self.is_closed() {
             return Err(CommandError::connection_closed(
@@ -2060,24 +2102,27 @@ impl RedisSession {
                 false,
             ));
         }
+        validate_redis_transaction_balance(&commands)?;
 
         let command_count = commands.len();
         let mut last_value = Value::Nil;
         let mut in_multi = false;
         let mut queued_cmd_idx = 0usize;
-        let mut queued_selects: Vec<(usize, i64)> = Vec::new();
+        let mut queued_db_changes: Vec<(usize, i64)> = Vec::new();
+        let mut queued_uncertain_db = false;
 
         for tokens in commands {
             let cmd_name = tokens[0].to_ascii_uppercase();
             let redact = matches!(cmd_name.as_str(), "AUTH" | "HELLO");
             let maybe_select_db = if cmd_name == "SELECT" && tokens.len() == 2 {
-                tokens[1].parse::<i64>().ok()
+                tokens[1].parse::<i64>().ok().filter(|&n| n >= 0)
             } else {
                 None
             };
+            let is_reset = cmd_name == "RESET" && tokens.len() == 1;
 
             let mut conn = self.conn.clone();
-            let val: Value = self
+            let step_res: Result<Value, CommandError> = self
                 .run_bounded(redact, async move {
                     let mut cmd = redis::cmd(&tokens[0]);
                     for arg in &tokens[1..] {
@@ -2085,36 +2130,107 @@ impl RedisSession {
                     }
                     cmd.query_async(&mut conn).await
                 })
-                .await?;
+                .await;
 
-            if cmd_name == "MULTI" && matches!(val, Value::Okay) {
+            let val = match step_res {
+                Ok(val) => val,
+                Err(mut err) => {
+                    if in_multi {
+                        let had_db_change = !queued_db_changes.is_empty() || queued_uncertain_db;
+                        if cmd_name == "EXEC" {
+                            if had_db_change && !err.disconnected && !self.is_closed() {
+                                if let Err(resync_err) = self.resync_current_db().await {
+                                    err.disconnected = true;
+                                    if err.message.is_empty() {
+                                        return Err(resync_err);
+                                    }
+                                }
+                            }
+                        } else if !err.disconnected
+                            && !self.is_closed()
+                            && self.discard_open_multi().await.is_err()
+                        {
+                            self.closed.store(true, Ordering::Release);
+                            err.disconnected = true;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+
+            if cmd_name == "MULTI"
+                && (matches!(val, Value::Okay)
+                    || matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("OK")))
+            {
                 in_multi = true;
                 queued_cmd_idx = 0;
-                queued_selects.clear();
+                queued_db_changes.clear();
+                queued_uncertain_db = false;
             } else if cmd_name == "DISCARD" && !matches!(val, Value::ServerError(_)) {
                 in_multi = false;
                 queued_cmd_idx = 0;
-                queued_selects.clear();
+                queued_db_changes.clear();
+                queued_uncertain_db = false;
             } else if cmd_name == "EXEC" {
-                if let Value::Array(ref replies) = val {
-                    for &(q_idx, db_num) in &queued_selects {
-                        if let Some(reply) = replies.get(q_idx) {
-                            if !matches!(reply, Value::ServerError(_)) {
-                                self.info.db = db_num;
-                                self.spec.db = db_num;
+                let had_db_change = !queued_db_changes.is_empty() || queued_uncertain_db;
+                let mut needs_resync = false;
+                match &val {
+                    Value::Array(replies) => {
+                        if queued_uncertain_db {
+                            needs_resync = true;
+                        } else {
+                            for &(q_idx, db_num) in &queued_db_changes {
+                                match replies.get(q_idx) {
+                                    Some(Value::ServerError(_)) => {}
+                                    Some(_) => {
+                                        self.info.db = db_num;
+                                        self.spec.db = db_num;
+                                    }
+                                    None => {
+                                        needs_resync = true;
+                                        break;
+                                    }
+                                }
                             }
+                        }
+                    }
+                    Value::Nil => {}
+                    _ => {
+                        if had_db_change {
+                            needs_resync = true;
                         }
                     }
                 }
                 in_multi = false;
                 queued_cmd_idx = 0;
-                queued_selects.clear();
+                queued_db_changes.clear();
+                queued_uncertain_db = false;
+
+                if needs_resync {
+                    self.resync_current_db().await?;
+                }
             } else if in_multi {
                 if matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("QUEUED")) {
                     if let Some(db_num) = maybe_select_db {
-                        queued_selects.push((queued_cmd_idx, db_num));
+                        queued_db_changes.push((queued_cmd_idx, db_num));
+                    } else if is_reset {
+                        queued_db_changes.push((queued_cmd_idx, 0));
+                    } else if cmd_name == "SELECT" || cmd_name == "RESET" {
+                        queued_uncertain_db = true;
                     }
                     queued_cmd_idx += 1;
+                } else if is_reset && !matches!(val, Value::ServerError(_)) {
+                    in_multi = false;
+                    queued_cmd_idx = 0;
+                    queued_db_changes.clear();
+                    queued_uncertain_db = false;
+                    self.info.db = 0;
+                    self.spec.db = 0;
+                }
+            } else if is_reset {
+                if !matches!(val, Value::ServerError(_)) {
+                    self.info.db = 0;
+                    self.spec.db = 0;
                 }
             } else if let Some(db_num) = maybe_select_db {
                 if matches!(val, Value::Okay)
@@ -2123,6 +2239,15 @@ impl RedisSession {
                     self.info.db = db_num;
                     self.spec.db = db_num;
                 }
+            } else if cmd_name == "SELECT"
+                && (matches!(val, Value::Okay)
+                    || matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("OK")))
+            {
+                self.resync_current_db().await?;
+            }
+
+            if matches!(val, Value::ServerError(_)) {
+                return format_redis_value(val, command_count, self.info.db);
             }
 
             last_value = val;
@@ -2548,6 +2673,63 @@ fn format_redis_value(
     }
 }
 
+fn parse_redis_client_info_db(info: &str) -> Option<i64> {
+    for token in info.split_whitespace() {
+        if let Some(raw_db) = token.strip_prefix("db=") {
+            if let Ok(db) = raw_db.parse::<i64>() {
+                if db >= 0 {
+                    return Some(db);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn validate_redis_transaction_balance(commands: &[Vec<String>]) -> Result<(), CommandError> {
+    let mut in_multi = false;
+    for tokens in commands {
+        let cmd = tokens[0].to_ascii_uppercase();
+        match cmd.as_str() {
+            "MULTI" => {
+                if in_multi {
+                    return Err(CommandError::validation(
+                        "MULTI 트랜잭션은 중첩할 수 없습니다. 기존 MULTI를 EXEC 또는 DISCARD로 먼저 종료하세요.",
+                        false,
+                    ));
+                }
+                in_multi = true;
+            }
+            "EXEC" => {
+                if !in_multi {
+                    return Err(CommandError::validation(
+                        "EXEC 명령은 같은 스크립트 내의 MULTI 이후에만 실행할 수 있습니다.",
+                        false,
+                    ));
+                }
+                in_multi = false;
+            }
+            "DISCARD" => {
+                if !in_multi {
+                    return Err(CommandError::validation(
+                        "DISCARD 명령은 같은 스크립트 내의 MULTI 이후에만 실행할 수 있습니다.",
+                        false,
+                    ));
+                }
+                in_multi = false;
+            }
+            _ => {}
+        }
+    }
+    if in_multi {
+        return Err(CommandError::validation(
+            "MULTI 트랜잭션이 스크립트 끝에서 닫히지 않았습니다. 같은 스크립트 내에서 EXEC 또는 DISCARD로 종료하세요.",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 pub fn parse_redis_commands(script: &str) -> Result<Vec<Vec<String>>, CommandError> {
     let mut commands = Vec::new();
     for raw_line in script.lines() {
@@ -2555,7 +2737,7 @@ pub fn parse_redis_commands(script: &str) -> Result<Vec<Vec<String>>, CommandErr
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let tokens = tokenize_redis_line(trimmed)?;
+        let tokens = parse_redis_command_line(trimmed)?;
         if !tokens.is_empty() {
             commands.push(tokens);
         }
@@ -2563,7 +2745,7 @@ pub fn parse_redis_commands(script: &str) -> Result<Vec<Vec<String>>, CommandErr
     Ok(commands)
 }
 
-fn tokenize_redis_line(line: &str) -> Result<Vec<String>, CommandError> {
+pub fn parse_redis_command_line(line: &str) -> Result<Vec<String>, CommandError> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -2632,6 +2814,201 @@ fn tokenize_redis_line(line: &str) -> Result<Vec<String>, CommandError> {
     }
 
     Ok(tokens)
+}
+
+fn format_redis_token(token: &str) -> String {
+    if token.is_empty() {
+        return "\"\"".to_owned();
+    }
+    let needs_quote = token
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\') || ch.is_control());
+    if !needs_quote {
+        return token.to_owned();
+    }
+    let mut out = String::with_capacity(token.len() + 2);
+    out.push('"');
+    for ch in token.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_redis_command_tokens(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|t| format_redis_token(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const REDACTED_INVALID_SYNTAX: &str = "<redacted: invalid command syntax>";
+
+/// Sanitizes credentials in single-line and multi-line Redis console scripts using the exact
+/// execution tokenizer (`parse_redis_command_line`).
+///
+/// - Comment (`#`, `//`) and blank lines pass through unchanged.
+/// - `AUTH ...` replaces every argument after `AUTH` with `***`.
+/// - `HELLO ... AUTH <user> <pass> ...` replaces the credentials following `AUTH` with `***`.
+/// - Unparseable lines (e.g. unclosed quotes) fail closed as `<redacted: invalid command syntax>`.
+pub fn sanitize_redis_script_for_history(script: &str) -> String {
+    if script.is_empty() {
+        return String::new();
+    }
+
+    let mut sanitized_lines = Vec::new();
+    for raw_line in script.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            sanitized_lines.push(raw_line.to_owned());
+            continue;
+        }
+
+        let mut tokens = match parse_redis_command_line(trimmed) {
+            Ok(tokens) => tokens,
+            Err(_) => {
+                sanitized_lines.push(REDACTED_INVALID_SYNTAX.to_owned());
+                continue;
+            }
+        };
+
+        if tokens.is_empty() {
+            sanitized_lines.push(raw_line.to_owned());
+            continue;
+        }
+
+        if tokens[0].eq_ignore_ascii_case("AUTH") {
+            if tokens.len() > 1 {
+                for arg in &mut tokens[1..] {
+                    *arg = "***".to_owned();
+                }
+                sanitized_lines.push(format_redis_command_tokens(&tokens));
+            } else {
+                sanitized_lines.push(raw_line.to_owned());
+            }
+        } else if tokens[0].eq_ignore_ascii_case("HELLO") {
+            let mut redacted = false;
+            let mut idx = 1;
+            while idx < tokens.len() {
+                if tokens[idx].eq_ignore_ascii_case("AUTH") {
+                    if idx + 1 < tokens.len() {
+                        tokens[idx + 1] = "***".to_owned();
+                        redacted = true;
+                    }
+                    if idx + 2 < tokens.len() {
+                        tokens[idx + 2] = "***".to_owned();
+                        redacted = true;
+                    }
+                    idx += 3;
+                } else if tokens[idx].eq_ignore_ascii_case("SETNAME") {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            if redacted {
+                sanitized_lines.push(format_redis_command_tokens(&tokens));
+            } else {
+                sanitized_lines.push(raw_line.to_owned());
+            }
+        } else {
+            sanitized_lines.push(raw_line.to_owned());
+        }
+    }
+
+    sanitized_lines.join("\n")
+}
+
+/// Detects the final target Redis DB index if `script` changes the active DB via `SELECT <db>`
+/// or `RESET`, respecting `MULTI`/`EXEC`/`DISCARD` blocks and using `parse_redis_command_line`.
+pub fn detect_redis_db_change_in_script(script: &str) -> Option<i64> {
+    let mut commands = Vec::new();
+    for raw_line in script.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let tokens = parse_redis_command_line(trimmed).ok()?;
+        if !tokens.is_empty() {
+            commands.push(tokens);
+        }
+    }
+
+    if validate_redis_transaction_balance(&commands).is_err() {
+        return None;
+    }
+
+    let mut detected_db: Option<i64> = None;
+    let mut in_multi = false;
+    let mut queued_db: Option<i64> = None;
+
+    for tokens in commands {
+        let cmd = tokens[0].to_ascii_uppercase();
+        match cmd.as_str() {
+            "MULTI" => {
+                in_multi = true;
+                queued_db = None;
+            }
+            "DISCARD" => {
+                in_multi = false;
+                queued_db = None;
+            }
+            "EXEC" => {
+                if let Some(db) = queued_db.take() {
+                    detected_db = Some(db);
+                }
+                in_multi = false;
+            }
+            "SELECT" if tokens.len() == 2 => {
+                if let Ok(db) = tokens[1].parse::<i64>() {
+                    if db >= 0 {
+                        if in_multi {
+                            queued_db = Some(db);
+                        } else {
+                            detected_db = Some(db);
+                        }
+                    }
+                }
+            }
+            "RESET" if tokens.len() == 1 => {
+                if in_multi {
+                    queued_db = Some(0);
+                } else {
+                    detected_db = Some(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    detected_db
+}
+
+/// Returns `true` if `script` contains any `SELECT` or `RESET` command that may change
+/// the active Redis database index, parsed with `parse_redis_command_line`.
+pub fn script_may_change_redis_db(script: &str) -> bool {
+    for raw_line in script.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        if let Ok(tokens) = parse_redis_command_line(trimmed) {
+            if let Some(cmd) = tokens.first() {
+                if cmd.eq_ignore_ascii_case("SELECT") || cmd.eq_ignore_ascii_case("RESET") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -2716,6 +3093,489 @@ mod tests {
         let err = parse_redis_commands("SET \"unterminated").unwrap_err();
         assert_eq!(err.kind, ErrorKind::Validation);
         assert!(!err.disconnected);
+    }
+
+    #[test]
+    fn sanitize_redis_script_for_history_uses_canonical_tokenizer_and_fails_closed() {
+        assert_eq!(sanitize_redis_script_for_history(""), "");
+        assert_eq!(
+            sanitize_redis_script_for_history("AUTH s3cr3t"),
+            "AUTH ***"
+        );
+        assert_eq!(
+            sanitize_redis_script_for_history("auth default s3cr3t"),
+            "auth *** ***"
+        );
+        // Concatenated quotes split the verb across quote boundaries
+        assert_eq!(
+            sanitize_redis_script_for_history(r#"AU"TH" default secret"#),
+            "AUTH *** ***"
+        );
+        assert_eq!(
+            sanitize_redis_script_for_history("'AU''TH' secret"),
+            "AUTH ***"
+        );
+        assert_eq!(
+            sanitize_redis_script_for_history(r#"AUTH "admin user" "my \"quoted\" pass""#),
+            "AUTH *** ***"
+        );
+        // Backslash-escaped spaces stay inside a single token (zero trailing fragment leak)
+        assert_eq!(
+            sanitize_redis_script_for_history(r#"HELLO 3 AUTH default pass\ word"#),
+            "HELLO 3 AUTH *** ***"
+        );
+        assert_eq!(
+            sanitize_redis_script_for_history(
+                r#"HELLO 3 AUTH default pass\ word SETNAME "my client""#
+            ),
+            r#"HELLO 3 AUTH *** *** SETNAME "my client""#
+        );
+        assert_eq!(
+            sanitize_redis_script_for_history(
+                r#"hello 3 SETNAME AUTH auth "alice" "p@ss word""#
+            ),
+            "hello 3 SETNAME AUTH auth *** ***"
+        );
+        assert_eq!(
+            sanitize_redis_script_for_history("HELLO 3 AUTH onlyuser"),
+            "HELLO 3 AUTH ***"
+        );
+        assert_eq!(sanitize_redis_script_for_history("HELLO 3"), "HELLO 3");
+        assert_eq!(sanitize_redis_script_for_history("GET auth"), "GET auth");
+
+        // Unicode whitespace (NBSP and ideographic space) matches execution tokenizer
+        assert_eq!(
+            sanitize_redis_script_for_history("AUTH\u{00A0}default\u{3000}topsecret"),
+            "AUTH *** ***"
+        );
+        assert_eq!(
+            sanitize_redis_script_for_history("HELLO\u{00A0}3\u{3000}AUTH\u{00A0}admin\u{3000}p@ss"),
+            "HELLO 3 AUTH *** ***"
+        );
+
+        // Unclosed quotes / invalid escape syntax fail closed (never leak raw text)
+        for invalid in [
+            "AUTH \"unclosed topsecret",
+            "AUTH 'unclosed topsecret",
+            "AUTH \"secret\\",
+            "AU\"TH default topsecret",
+            "GET \"unclosed",
+        ] {
+            let redacted = sanitize_redis_script_for_history(invalid);
+            assert_eq!(redacted, "<redacted: invalid command syntax>");
+            assert!(!redacted.contains("topsecret"));
+            assert!(!redacted.contains("secret"));
+        }
+
+        // Multi-line script preserves comments, blank lines, and non-auth commands verbatim
+        let multi = [
+            "# comment line",
+            "// slash comment",
+            "",
+            r#"AU"TH" default supersecret"#,
+            "SELECT 2",
+            r#"HELLO 3 AUTH admin pass\ word SETNAME cli"#,
+            "AUTH \"unclosed leaked_pw",
+            "GET foo",
+        ]
+        .join("\n");
+        let sanitized = sanitize_redis_script_for_history(&multi);
+        assert!(!sanitized.contains("supersecret"));
+        assert!(!sanitized.contains("pass"));
+        assert!(!sanitized.contains("word"));
+        assert!(!sanitized.contains("leaked_pw"));
+        assert_eq!(
+            sanitized,
+            [
+                "# comment line",
+                "// slash comment",
+                "",
+                "AUTH *** ***",
+                "SELECT 2",
+                "HELLO 3 AUTH *** *** SETNAME cli",
+                "<redacted: invalid command syntax>",
+                "GET foo",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn detect_redis_db_change_and_script_may_change_handle_select_reset_quotes_and_multi() {
+        assert_eq!(detect_redis_db_change_in_script("PING"), None);
+        assert!(!script_may_change_redis_db("PING"));
+        assert!(!script_may_change_redis_db("GET select\nSET reset 1"));
+        assert!(!script_may_change_redis_db("# SELECT 3\n// RESET\nPING"));
+
+        assert_eq!(detect_redis_db_change_in_script("SELECT 3"), Some(3));
+        assert_eq!(detect_redis_db_change_in_script("select \"12\""), Some(12));
+        assert_eq!(detect_redis_db_change_in_script(r#"SE"LE"CT 5"#), Some(5));
+        assert_eq!(detect_redis_db_change_in_script("'SE''LE'CT 6"), Some(6));
+        assert_eq!(
+            detect_redis_db_change_in_script("SELECT\u{00A0}4\nSELECT\u{3000}8"),
+            Some(8)
+        );
+        assert!(script_may_change_redis_db(r#"SE"LE"CT 5"#));
+        assert!(script_may_change_redis_db("SELECT\u{3000}8"));
+
+        assert_eq!(detect_redis_db_change_in_script("SELECT -1"), None);
+        assert!(script_may_change_redis_db("SELECT -1"));
+
+        assert_eq!(detect_redis_db_change_in_script("RESET"), Some(0));
+        assert_eq!(detect_redis_db_change_in_script(r#"RE"SE"T"#), Some(0));
+        assert!(script_may_change_redis_db(r#"RE"SE"T"#));
+        assert_eq!(detect_redis_db_change_in_script("SELECT 3\nRESET"), Some(0));
+        assert_eq!(detect_redis_db_change_in_script("RESET\nSELECT 4"), Some(4));
+
+        assert_eq!(
+            detect_redis_db_change_in_script("MULTI\nSELECT 2\nEXEC"),
+            Some(2)
+        );
+        assert_eq!(
+            detect_redis_db_change_in_script("MULTI\nSELECT 2\nDISCARD"),
+            None
+        );
+        assert_eq!(
+            detect_redis_db_change_in_script("SELECT 1\nMULTI\nSELECT 2\nDISCARD"),
+            Some(1)
+        );
+        assert_eq!(
+            detect_redis_db_change_in_script("MULTI\nSELECT 2"),
+            None
+        );
+        assert_eq!(
+            detect_redis_db_change_in_script("SELECT 1\nSET \"unclosed"),
+            None
+        );
+    }
+
+    #[test]
+    fn redis_transaction_balance_validation_and_client_info_db_parser() {
+        for valid in [
+            "PING",
+            "MULTI\nSELECT 1\nEXEC",
+            "MULTI\nSELECT 1\nDISCARD",
+            "MULTI\nSELECT 1\nEXEC\nMULTI\nSELECT 2\nDISCARD",
+        ] {
+            let cmds = parse_redis_commands(valid).unwrap();
+            assert!(
+                validate_redis_transaction_balance(&cmds).is_ok(),
+                "expected valid balance for:\n{valid}"
+            );
+        }
+
+        for invalid in [
+            "MULTI",
+            "MULTI\nSELECT 1",
+            "EXEC",
+            "DISCARD",
+            "PING\nEXEC",
+            "MULTI\nMULTI\nEXEC",
+            "MULTI\nSELECT 1\nEXEC\nEXEC",
+            "MULTI\nSELECT 1\nEXEC\nMULTI\nSET a b",
+        ] {
+            let cmds = parse_redis_commands(invalid).unwrap();
+            let err = validate_redis_transaction_balance(&cmds).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Validation, "case:\n{invalid}");
+            assert!(!err.disconnected, "case:\n{invalid}");
+        }
+
+        assert_eq!(
+            parse_redis_client_info_db(
+                "id=12 addr=127.0.0.1:54321 fd=9 name= db=0 sub=0 multi=-1 cmd=client|info"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            parse_redis_client_info_db("id=12 flags=N db=12 cmd=client|info\r\n"),
+            Some(12)
+        );
+        assert_eq!(parse_redis_client_info_db("id=12 flags=N cmd=client|info"), None);
+        assert_eq!(parse_redis_client_info_db("id=12 db=-1"), None);
+        assert_eq!(parse_redis_client_info_db("id=12 db=notanint"), None);
+    }
+
+    #[test]
+    fn mock_redis_transaction_boundary_reset_and_client_info_resync() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+            let mut header = String::new();
+            let n = reader.read_line(&mut header).ok()?;
+            if n == 0 {
+                return None;
+            }
+            let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut len_line = String::new();
+                reader.read_line(&mut len_line).ok()?;
+                let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            Some(args)
+        }
+
+        #[derive(Clone, Copy)]
+        enum MockScenario {
+            ResyncSuccess,
+            ResyncFailure,
+        }
+
+        fn spawn_mock_redis(
+            scenario: MockScenario,
+        ) -> (u16, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let exec_cmd_count = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&exec_cmd_count);
+
+            let handle = std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut current_db: i64 = 0;
+                let mut in_multi = false;
+                let mut queued: Vec<Vec<String>> = Vec::new();
+
+                while let Some(args) = read_resp_command(&mut reader) {
+                    let cmd = args[0].to_ascii_uppercase();
+                    match cmd.as_str() {
+                        "INFO" => {
+                            let body = "redis_version:7.4.0\r\n";
+                            let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                        }
+                        "CONFIG" => {
+                            let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                        }
+                        "SCAN" => {
+                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                        }
+                        "DBSIZE" => {
+                            let _ = writer.write_all(b":0\r\n");
+                        }
+                        "CLIENT" => {
+                            if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("INFO")) {
+                                match scenario {
+                                    MockScenario::ResyncSuccess => {
+                                        let body = format!("id=1 db={current_db} flags=N\n");
+                                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                                    }
+                                    MockScenario::ResyncFailure => {
+                                        let _ = writer.write_all(
+                                            b"-NOPERM client info restricted\r\n",
+                                        );
+                                    }
+                                }
+                            } else {
+                                let _ = writer.write_all(b"+OK\r\n");
+                            }
+                        }
+                        "PING" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if in_multi {
+                                let _ = writer.write_all(b"+QUEUED\r\n");
+                                queued.push(args);
+                            } else {
+                                let _ = writer.write_all(b"+PONG\r\n");
+                            }
+                        }
+                        "SELECT" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if in_multi {
+                                let _ = writer.write_all(b"+QUEUED\r\n");
+                                queued.push(args);
+                            } else if let Some(db) = args.get(1).and_then(|s| s.parse::<i64>().ok())
+                            {
+                                current_db = db;
+                                let _ = writer.write_all(b"+OK\r\n");
+                            } else {
+                                let _ = writer.write_all(b"-ERR invalid DB index\r\n");
+                            }
+                        }
+                        "RESET" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            in_multi = false;
+                            queued.clear();
+                            current_db = 0;
+                            let _ = writer.write_all(b"+RESET\r\n");
+                        }
+                        "MULTI" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            in_multi = true;
+                            queued.clear();
+                            let _ = writer.write_all(b"+OK\r\n");
+                        }
+                        "DISCARD" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            in_multi = false;
+                            queued.clear();
+                            let _ = writer.write_all(b"+OK\r\n");
+                        }
+                        "BADCMD" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let _ = writer.write_all(b"-ERR unknown command 'BADCMD'\r\n");
+                        }
+                        "WEIRD_EXEC_MARKER" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if in_multi {
+                                let _ = writer.write_all(b"+QUEUED\r\n");
+                                queued.push(args);
+                            } else {
+                                let _ = writer.write_all(b"+OK\r\n");
+                            }
+                        }
+                        "ERR_EXEC_MARKER" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if in_multi {
+                                let _ = writer.write_all(b"+QUEUED\r\n");
+                                queued.push(args);
+                            } else {
+                                let _ = writer.write_all(b"+OK\r\n");
+                            }
+                        }
+                        "EXEC" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let mut return_non_array = false;
+                            let mut return_server_err = false;
+                            for q in &queued {
+                                if q[0].eq_ignore_ascii_case("SELECT") {
+                                    if let Some(db) = q.get(1).and_then(|s| s.parse::<i64>().ok()) {
+                                        current_db = db;
+                                    }
+                                } else if q[0].eq_ignore_ascii_case("WEIRD_EXEC_MARKER") {
+                                    return_non_array = true;
+                                } else if q[0].eq_ignore_ascii_case("ERR_EXEC_MARKER") {
+                                    return_server_err = true;
+                                }
+                            }
+                            in_multi = false;
+                            queued.clear();
+                            if return_non_array {
+                                let _ = writer.write_all(b"+UNEXPECTED_NON_ARRAY\r\n");
+                            } else if return_server_err {
+                                let _ = writer.write_all(b"-ERR partial exec error\r\n");
+                            } else {
+                                let _ = writer.write_all(b"*1\r\n+OK\r\n");
+                            }
+                        }
+                        _ => {
+                            let _ = writer.write_all(b"+OK\r\n");
+                        }
+                    }
+                    let _ = writer.flush();
+                }
+            });
+
+            (port, exec_cmd_count, handle)
+        }
+
+        // Scenario 1: Unclosed MULTI rejection (zero wire cmds), RESET, queue-error DISCARD cleanup,
+        // non-Array EXEC reply resync via CLIENT INFO, and server-error EXEC resync via CLIENT INFO.
+        let (port1, wire_cmds1, server1) = spawn_mock_redis(MockScenario::ResyncSuccess);
+        crate::block_on(async {
+            let (mut session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port1),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(wire_cmds1.load(Ordering::SeqCst), 0);
+
+            // Unclosed MULTI is rejected strictly before sending anything on the wire
+            let unclosed = session.execute("MULTI\nSELECT 1").await.unwrap_err();
+            assert_eq!(unclosed.kind, ErrorKind::Validation);
+            assert!(!unclosed.disconnected);
+            assert_eq!(wire_cmds1.load(Ordering::SeqCst), 0);
+            assert_eq!(session.info().db, 0);
+
+            // SELECT 1 then RESET resets session DB back to 0
+            let sel = session.execute("SELECT 1").await.unwrap();
+            assert_eq!(sel.current_db, 1);
+            assert_eq!(session.info().db, 1);
+
+            let reset = session.execute("RESET").await.unwrap();
+            assert_eq!(reset.current_db, 0);
+            assert_eq!(session.info().db, 0);
+
+            // Queue-time error inside MULTI automatically runs DISCARD so session stays healthy
+            let q_err = session
+                .execute("MULTI\nSELECT 5\nBADCMD\nEXEC")
+                .await
+                .unwrap_err();
+            assert_eq!(q_err.kind, ErrorKind::RedisCommand);
+            assert!(!q_err.disconnected);
+            assert_eq!(session.info().db, 0);
+            let ping = session.execute("PING").await.unwrap();
+            assert_eq!(ping.formatted, "PONG");
+            assert_eq!(ping.current_db, 0);
+
+            // Non-Array, non-Nil EXEC reply after queued SELECT triggers CLIENT INFO resync
+            let weird = session
+                .execute("MULTI\nSELECT 2\nWEIRD_EXEC_MARKER\nEXEC")
+                .await
+                .unwrap();
+            assert_eq!(weird.current_db, 2);
+            assert_eq!(session.info().db, 2);
+            assert!(!session.is_closed());
+
+            // Server error on EXEC after queued SELECT triggers CLIENT INFO resync without dropping
+            let err_exec = session
+                .execute("MULTI\nSELECT 3\nERR_EXEC_MARKER\nEXEC")
+                .await
+                .unwrap_err();
+            assert_eq!(err_exec.kind, ErrorKind::RedisCommand);
+            assert!(!err_exec.disconnected);
+            assert_eq!(session.info().db, 3);
+            assert!(!session.is_closed());
+
+            drop(session);
+        });
+        let _ = server1.join();
+
+        // Scenario 2: Uncertain EXEC reply where CLIENT INFO resync fails closes the session
+        let (port2, _, server2) = spawn_mock_redis(MockScenario::ResyncFailure);
+        crate::block_on(async {
+            let (mut session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port2),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+
+            let resync_fail = session
+                .execute("MULTI\nSELECT 4\nERR_EXEC_MARKER\nEXEC")
+                .await
+                .unwrap_err();
+            assert!(
+                resync_fail.disconnected,
+                "failed CLIENT INFO resync after uncertain EXEC must disconnect session"
+            );
+            assert!(session.is_closed());
+
+            drop(session);
+        });
+        let _ = server2.join();
     }
 
     #[test]

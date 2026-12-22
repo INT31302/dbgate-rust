@@ -740,11 +740,29 @@ pub fn export_query_result(
 /// For [`ExportFormat::SqlInsert`], excludes PostgreSQL `GENERATED` columns (while preserving exact
 /// alignment across column names, PostgreSQL type hints, and row cells) and emits
 /// `OVERRIDING SYSTEM VALUE` when identity columns are present so exported statements restore
-/// cleanly into an identical empty table. Display formats (CSV, TSV, JSON, Markdown) retain all
-/// columns.
+/// cleanly into an identical empty table. When every column is generated and rows exist, emits one
+/// `INSERT INTO ... DEFAULT VALUES;` statement per row so row count is preserved on restore.
+/// Display formats (CSV, TSV, JSON, Markdown) retain all columns.
 pub fn export_pg_table_data(table: &PgTableDataResponse, format: ExportFormat) -> String {
     if format == ExportFormat::SqlInsert {
         let kept = sql_insert_column_indices(table);
+        let sql_opts = SqlInsertOptions {
+            schema: Some(table.schema.clone()),
+            table: Some(table.name.clone()),
+            column_types: kept
+                .iter()
+                .map(|&idx| table.columns[idx].type_name.clone())
+                .collect(),
+            overriding_system_value: kept.iter().any(|&idx| table.columns[idx].is_identity),
+        };
+        if kept.is_empty() {
+            if table.rows.is_empty() {
+                return String::new();
+            }
+            let target = resolve_sql_target(&sql_opts);
+            let stmt = format!("INSERT INTO {target} DEFAULT VALUES;");
+            return vec![stmt; table.rows.len()].join("\n");
+        }
         let columns: Vec<String> = kept
             .iter()
             .map(|&idx| table.columns[idx].name.clone())
@@ -758,15 +776,6 @@ pub fn export_pg_table_data(table: &PgTableDataResponse, format: ExportFormat) -
                     .collect()
             })
             .collect();
-        let sql_opts = SqlInsertOptions {
-            schema: Some(table.schema.clone()),
-            table: Some(table.name.clone()),
-            column_types: kept
-                .iter()
-                .map(|&idx| table.columns[idx].type_name.clone())
-                .collect(),
-            overriding_system_value: kept.iter().any(|&idx| table.columns[idx].is_identity),
-        };
         return format_sql_insert(&columns, &rows, &sql_opts);
     }
 
@@ -1331,11 +1340,22 @@ mod tests {
         assert!(!sql_no_identity.contains("OVERRIDING SYSTEM VALUE"));
         assert!(!sql_no_identity.contains("upper_sku"));
 
-        // Degenerate table where every column is generated returns empty SQL cleanly
+        // Table where every column is generated emits one DEFAULT VALUES statement per row
         let mut all_generated = table.clone();
         for col in &mut all_generated.columns {
             col.is_generated = true;
         }
+        assert_eq!(
+            export_pg_table_data(&all_generated, ExportFormat::SqlInsert),
+            [
+                "INSERT INTO \"public\".\"order items\" DEFAULT VALUES;",
+                "INSERT INTO \"public\".\"order items\" DEFAULT VALUES;",
+            ]
+            .join("\n")
+        );
+
+        // All-generated table with zero rows returns empty SQL cleanly
+        all_generated.rows.clear();
         assert_eq!(export_pg_table_data(&all_generated, ExportFormat::SqlInsert), "");
 
         // Deserializing SqlInsertOptions without overridingSystemValue defaults to false

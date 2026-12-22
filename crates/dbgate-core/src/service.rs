@@ -489,6 +489,35 @@ impl DbGateService {
         Ok(entry.generation)
     }
 
+    /// Returns the authoritative active Redis database index for an open Redis session.
+    pub async fn redis_current_db(&self, connection_id: &str) -> Result<i64, CommandError> {
+        let entry_arc = self.sessions.get(connection_id).await?;
+        let (result, is_closed) = {
+            let entry = entry_arc.read().await;
+            let res = match &entry.kind {
+                SessionKind::Redis(r) => {
+                    if r.is_closed() {
+                        Err(CommandError::connection_closed(
+                            None,
+                            "Redis 연결이 종료되었습니다. 다시 연결해 주세요.",
+                        ))
+                    } else {
+                        Ok(r.info().db)
+                    }
+                }
+                SessionKind::Postgres(_) => Err(CommandError::validation(
+                    "Redis 데이터베이스 조회는 Redis 연결에서만 지원됩니다.",
+                    false,
+                )),
+            };
+            (res, entry.is_closed())
+        };
+        if should_drop_session(&result, is_closed) {
+            self.sessions.remove(connection_id).await;
+        }
+        result
+    }
+
     pub async fn refresh(&self, connection_id: &str) -> Result<RefreshResponse, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
@@ -1671,6 +1700,10 @@ mod tests {
 
             let gen_missing = service.session_generation("conn-missing").await.unwrap_err();
             assert_eq!(gen_missing.kind, ErrorKind::ConnectionClosed);
+
+            let db_missing = service.redis_current_db("conn-missing").await.unwrap_err();
+            assert_eq!(db_missing.kind, ErrorKind::ConnectionClosed);
+            assert!(db_missing.disconnected);
         });
     }
 
