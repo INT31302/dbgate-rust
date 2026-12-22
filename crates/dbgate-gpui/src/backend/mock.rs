@@ -2585,7 +2585,7 @@ impl DbGateBackend for MockBackend {
 
     async fn redis_execute(
         &self,
-        _connection_id: &str,
+        connection_id: &str,
         command: &str,
     ) -> BackendResult<RedisCommandOutput> {
         let started = Instant::now();
@@ -2596,12 +2596,33 @@ impl DbGateBackend for MockBackend {
                 false,
             ));
         }
+        let sanitized_command = sanitize_redis_command_for_history(trimmed);
+        let detected_db = detect_redis_select_db(trimmed);
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         let verb = parts[0].to_ascii_uppercase();
+
+        if let Some(next_db) = detected_db {
+            self.state
+                .write()
+                .await
+                .active_dbs
+                .insert(connection_id.to_owned(), next_db.to_string());
+        }
+
         let state = self.state.read().await;
 
         let (kind, text, columns, rows) = match verb.as_str() {
             "PING" => (RedisValueKind::Simple, "PONG".to_string(), vec![], vec![]),
+            "SELECT" => {
+                if detected_db.is_some() {
+                    (RedisValueKind::Simple, "OK".to_string(), vec![], vec![])
+                } else {
+                    return Err(CommandError::redis_command(
+                        Some("ERR".into()),
+                        "ERR value is not an integer or out of range",
+                    ));
+                }
+            }
             "DBSIZE" => (
                 RedisValueKind::Integer,
                 format!("(integer) {}", state.redis_keys.len()),
@@ -2661,7 +2682,7 @@ impl DbGateBackend for MockBackend {
             }
             _ => (
                 RedisValueKind::Simple,
-                format!("OK (mock executed `{trimmed}`)"),
+                format!("OK (mock executed `{sanitized_command}`)"),
                 vec![],
                 vec![],
             ),
@@ -2669,7 +2690,7 @@ impl DbGateBackend for MockBackend {
 
         let count = rows.len() as u64;
         Ok(RedisCommandOutput {
-            command: trimmed.to_string(),
+            command: sanitized_command,
             kind,
             text,
             rows,
@@ -2677,7 +2698,8 @@ impl DbGateBackend for MockBackend {
             count,
             truncated: false,
             truncation_reason: None,
-            command_count: 1,
+            command_count: trimmed.lines().filter(|l| !l.trim().is_empty()).count().max(1),
+            current_db: detected_db,
             elapsed_ms: started.elapsed().as_millis().max(1) as u64,
         })
     }

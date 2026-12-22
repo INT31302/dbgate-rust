@@ -1,8 +1,8 @@
 use crate::backend::{
     CommandError, DbGateBackend, ExportFormat, PgCellValue, PgColumnMeta, PgDataRow,
-    PgDeleteRowInput, PgFilterOperator, PgIdentityMode, PgInsertRowInput, PgSortDirection,
-    PgTableChangesInput, PgTableData, PgTableFilterInput, PgTableQueryOptions, PgTableSortInput,
-    PgUpdateRowInput,
+    PgDeleteRowInput, PgFilterOperator, PgIdentityMode, PgInsertRowInput, PgRowIdentity,
+    PgSortDirection, PgTableChangesInput, PgTableData, PgTableFilterInput, PgTableQueryOptions,
+    PgTableSortInput, PgUpdateRowInput, TruncationReason,
 };
 use crate::export_flow::{prepare_pg_table_export, save_export_with_dialog};
 use crate::theme::DbGatePalette;
@@ -109,13 +109,93 @@ fn operator_needs_value(op: PgFilterOperator) -> bool {
 #[derive(Clone, Debug)]
 struct ActiveEditCell {
     row_ix: usize,
-    row_id: String,
+    row_key: String,
     data_col_ix: usize,
     col_name: String,
     nullable: bool,
     can_default: bool,
     initial_cell_value: PgCellValue,
     initial_text: String,
+}
+
+/// Derives a canonical, collision-free edit key from a row's identity so staged updates,
+/// deletes, and snapshots never collide across re-sorts, filters, or pagination even if
+/// positional `row_id` values are reused.
+pub fn stable_row_edit_key(row: &PgDataRow) -> String {
+    match &row.identity {
+        PgRowIdentity::PrimaryKey { values } => {
+            let mut out = String::from("pk:");
+            for val in values {
+                out.push_str(&val.len().to_string());
+                out.push(':');
+                out.push_str(val);
+                out.push(';');
+            }
+            out
+        }
+        PgRowIdentity::Ctid { ctid } => format!("ctid:{ctid}"),
+        PgRowIdentity::None => format!("row:{}", row.row_id),
+    }
+}
+
+/// Formats the pagination and truncation status copy, explicitly distinguishing byte-cap
+/// truncation (including 0-row oversized responses) from row-cap truncation.
+pub fn format_page_range_label(
+    shown_rows: usize,
+    offset: usize,
+    total_rows: Option<usize>,
+    has_more: bool,
+    truncated: bool,
+    truncation_reason: Option<TruncationReason>,
+) -> String {
+    if shown_rows == 0 {
+        return match (truncated, truncation_reason) {
+            (true, Some(TruncationReason::Bytes)) => {
+                "0행 표시 (4 MiB 미리보기 용량 한도 초과)".to_string()
+            }
+            (true, Some(TruncationReason::Rows)) => "0행 (5,000행 미리보기 한도)".to_string(),
+            _ => "0행".to_string(),
+        };
+    }
+
+    let start = offset + 1;
+    let end = offset + shown_rows;
+    if truncated && truncation_reason == Some(TruncationReason::Bytes) {
+        return match total_rows {
+            Some(total) => format!(
+                "{}–{} / {}행 (4 MiB 미리보기 용량 한도)",
+                format_count(start),
+                format_count(end),
+                format_count(total)
+            ),
+            None => format!(
+                "{}–{}행 (4 MiB 미리보기 용량 한도)",
+                format_count(start),
+                format_count(end),
+            ),
+        };
+    }
+
+    match total_rows {
+        Some(total) => format!(
+            "{}–{} / {}행",
+            format_count(start),
+            format_count(end),
+            format_count(total)
+        ),
+        None => format!(
+            "{}–{}행{}",
+            format_count(start),
+            format_count(end),
+            if has_more {
+                "+"
+            } else if truncated {
+                " (5,000행 미리보기 한도)"
+            } else {
+                ""
+            }
+        ),
+    }
 }
 
 /// Resolves an inline text submission against the cell's initial value so leaving an
@@ -148,17 +228,18 @@ pub struct PgGridDelegate {
     col_meta: Vec<PgColumnMeta>,
     rows: Vec<PgDataRow>,
     editable: bool,
+    locked: bool,
     identity_mode: PgIdentityMode,
     read_only_reason: Option<String>,
     selected_cell: Option<(usize, usize)>,
     editing_cell: Option<ActiveEditCell>,
     inline_input: Entity<InputState>,
-    /// Map of `row_id -> (column_name -> PgCellValue)`
+    /// Map of `stable_row_edit_key -> (column_name -> PgCellValue)`
     staged_updates: BTreeMap<String, BTreeMap<String, PgCellValue>>,
     staged_deletes: HashSet<String>,
     staged_inserts: Vec<StagedInsertRow>,
-    /// Original row snapshots keyed by `row_id` so `PgRowIdentity` and `expected_cells`
-    /// survive server-side pagination/sorting before Apply.
+    /// Original row snapshots keyed by `stable_row_edit_key` so `PgRowIdentity` and
+    /// `expected_cells` survive server-side pagination/sorting before Apply.
     staged_row_snapshots: HashMap<String, PgDataRow>,
     next_insert_seq: usize,
 }
@@ -225,16 +306,16 @@ pub fn build_pg_table_changes_input(
     staged_deletes: &HashSet<String>,
     staged_inserts: &[StagedInsertRow],
 ) -> PgTableChangesInput {
-    let find_orig = |row_id: &str| -> Option<&PgDataRow> {
+    let find_orig = |row_key: &str| -> Option<&PgDataRow> {
         row_snapshots
-            .get(row_id)
-            .or_else(|| rows.iter().find(|r| r.row_id == row_id))
+            .get(row_key)
+            .or_else(|| rows.iter().find(|r| stable_row_edit_key(r) == row_key))
     };
 
     let effective_updates = build_effective_updates(staged_updates, staged_deletes);
     let mut updates = Vec::with_capacity(effective_updates.len());
-    for (row_id, col_edits) in effective_updates {
-        if let Some(orig_row) = find_orig(&row_id) {
+    for (row_key, col_edits) in effective_updates {
+        if let Some(orig_row) = find_orig(&row_key) {
             updates.push(PgUpdateRowInput {
                 identity: orig_row.identity.clone(),
                 expected_cells: build_expected_cells(col_meta, orig_row),
@@ -244,8 +325,8 @@ pub fn build_pg_table_changes_input(
     }
 
     let mut deletes = Vec::with_capacity(staged_deletes.len());
-    for row_id in staged_deletes {
-        if let Some(orig_row) = find_orig(row_id) {
+    for row_key in staged_deletes {
+        if let Some(orig_row) = find_orig(row_key) {
             deletes.push(PgDeleteRowInput {
                 identity: orig_row.identity.clone(),
                 expected_cells: build_expected_cells(col_meta, orig_row),
@@ -282,6 +363,7 @@ impl PgGridDelegate {
             col_meta: Vec::new(),
             rows: Vec::new(),
             editable: true,
+            locked: false,
             identity_mode: PgIdentityMode::PrimaryKey,
             read_only_reason: None,
             selected_cell: None,
@@ -313,13 +395,13 @@ impl PgGridDelegate {
         self.staged_inserts.len() + self.rows.len()
     }
 
-    fn row_id_at(&self, visual_row_ix: usize) -> Option<(String, bool)> {
+    fn row_key_at(&self, visual_row_ix: usize) -> Option<(String, bool)> {
         if visual_row_ix < self.staged_inserts.len() {
             Some((self.staged_inserts[visual_row_ix].temp_id.clone(), true))
         } else {
             self.rows
                 .get(visual_row_ix - self.staged_inserts.len())
-                .map(|r| (r.row_id.clone(), false))
+                .map(|r| (stable_row_edit_key(r), false))
         }
     }
 
@@ -341,9 +423,10 @@ impl PgGridDelegate {
         let Some(row) = self.rows.get(visual_row_ix - self.staged_inserts.len()) else {
             return (None, false);
         };
+        let row_key = stable_row_edit_key(row);
         if let Some(edit) = self
             .staged_updates
-            .get(&row.row_id)
+            .get(&row_key)
             .and_then(|cols| cols.get(&meta.name))
         {
             return (Some(edit.clone()), true);
@@ -549,14 +632,15 @@ impl TableDelegate for PgGridDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
-        let Some((row_id, is_insert)) = self.row_id_at(row_ix) else {
+        let Some((row_key, is_insert)) = self.row_key_at(row_ix) else {
             return div().into_any_element();
         };
-        let is_deleted = !is_insert && self.staged_deletes.contains(&row_id);
+        let is_deleted = !is_insert && self.staged_deletes.contains(&row_key);
 
         if col_ix == 0 {
             let owner = self.owner.clone();
-            let row_id_btn = row_id.clone();
+            let row_key_btn = row_key.clone();
+            let locked = self.locked;
             return h_flex()
                 .size_full()
                 .justify_center()
@@ -580,7 +664,8 @@ impl TableDelegate for PgGridDelegate {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
+                        .when(!locked, |d| d.cursor_pointer())
+                        .when(locked, |d| d.opacity(0.5))
                         .text_size(px(11.))
                         .font_weight(FontWeight::BOLD)
                         .bg(if is_deleted {
@@ -597,7 +682,13 @@ impl TableDelegate for PgGridDelegate {
                         } else {
                             palette.text_muted
                         })
-                        .hover(|s| s.bg(palette.control_hover).text_color(palette.text))
+                        .hover(|s| {
+                            if locked {
+                                s
+                            } else {
+                                s.bg(palette.control_hover).text_color(palette.text)
+                            }
+                        })
                         .child(if is_insert {
                             "+"
                         } else if is_deleted {
@@ -607,9 +698,12 @@ impl TableDelegate for PgGridDelegate {
                         })
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
+                            if locked {
+                                return;
+                            }
                             if let Some(owner) = owner.upgrade() {
                                 owner.update(cx, |view, cx| {
-                                    view.toggle_row_delete(&row_id_btn, is_insert, window, cx);
+                                    view.toggle_row_delete(&row_key_btn, is_insert, window, cx);
                                 });
                             }
                         })
@@ -720,7 +814,7 @@ impl TableDelegate for PgGridDelegate {
             dbgate_core::classify_pg_type(&meta.type_name),
             dbgate_core::PgTypeClass::Json | dbgate_core::PgTypeClass::Jsonb
         );
-        let can_edit_cell = self.editable && meta.editable && !is_deleted;
+        let can_edit_cell = self.editable && !self.locked && meta.editable && !is_deleted;
 
         let cell_bg = if is_deleted {
             Some(palette.deleted_bg)
@@ -845,6 +939,7 @@ pub struct PgDataGridView {
     offset: usize,
     has_more: bool,
     truncated: bool,
+    truncation_reason: Option<TruncationReason>,
     active_sort: Vec<PgTableSortInput>,
     active_filters: Vec<PgTableFilterInput>,
     filter_col_idx: usize,
@@ -853,6 +948,12 @@ pub struct PgDataGridView {
     shown_rows: usize,
     elapsed_ms: u64,
     loading: bool,
+    applying: bool,
+    db_switching: bool,
+    session_generation: u64,
+    load_seq: u64,
+    ddl_seq: u64,
+    ddl_loading: bool,
     exporting: bool,
     status_notice: Option<String>,
     error_message: Option<String>,
@@ -944,8 +1045,7 @@ impl PgDataGridView {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.offset = 0;
-                    this.reload_data(window, cx);
+                    this.run_quick_filter(window, cx);
                 }
             },
         ));
@@ -968,6 +1068,9 @@ impl PgDataGridView {
                 InputEvent::Blur => {
                     this.commit_inline_edit(window, cx);
                 }
+                InputEvent::Change => {
+                    cx.notify();
+                }
                 _ => {}
             },
         ));
@@ -983,6 +1086,7 @@ impl PgDataGridView {
             offset: 0,
             has_more: false,
             truncated: false,
+            truncation_reason: None,
             active_sort: Vec::new(),
             active_filters: Vec::new(),
             filter_col_idx: 0,
@@ -991,6 +1095,12 @@ impl PgDataGridView {
             shown_rows: 0,
             elapsed_ms: 0,
             loading: true,
+            applying: false,
+            db_switching: false,
+            session_generation: 0,
+            load_seq: 0,
+            ddl_seq: 0,
+            ddl_loading: false,
             exporting: false,
             status_notice: None,
             error_message: None,
@@ -1010,8 +1120,174 @@ impl PgDataGridView {
         view
     }
 
+    pub fn set_db_switching(
+        &mut self,
+        switching: bool,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.db_switching = switching;
+        self.session_generation = generation;
+        if switching {
+            self.load_seq = self.load_seq.wrapping_add(1);
+            self.ddl_seq = self.ddl_seq.wrapping_add(1);
+            self._load_task = None;
+            self.loading = false;
+            self.ddl_loading = false;
+        }
+        let locked = self.applying || self.db_switching;
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().locked = locked;
+            if switching {
+                table.delegate_mut().editing_cell = None;
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn is_applying(&self) -> bool {
+        self.applying
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn is_db_switching(&self) -> bool {
+        self.db_switching
+    }
+
+    pub fn truncation_reason(&self) -> Option<TruncationReason> {
+        self.truncation_reason
+    }
+
+    pub fn ddl_text(&self, cx: &App) -> String {
+        self.ddl_input.read(cx).value().to_string()
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    pub fn has_uncommitted_inline_edit(&self, cx: &App) -> bool {
+        let table = self.table_state.read(cx);
+        let Some(active) = table.delegate().editing_cell.as_ref() else {
+            return false;
+        };
+        let current = self.inline_input.read(cx).value();
+        current.as_str() != active.initial_text.as_str()
+    }
+
     pub fn dirty_count(&self, cx: &App) -> usize {
-        self.table_state.read(cx).delegate().dirty_change_count()
+        let table = self.table_state.read(cx);
+        let delegate = table.delegate();
+        let base = delegate.dirty_change_count();
+        let extra = match delegate.editing_cell.as_ref() {
+            Some(active)
+                if self.inline_input.read(cx).value().as_str() != active.initial_text.as_str() =>
+            {
+                let already_counted = active.row_ix < delegate.staged_inserts.len()
+                    || delegate.staged_deletes.contains(&active.row_key)
+                    || delegate
+                        .staged_updates
+                        .get(&active.row_key)
+                        .is_some_and(|cols| cols.contains_key(&active.col_name));
+                usize::from(!already_counted)
+            }
+            _ => 0,
+        };
+        base + extra
+    }
+
+    pub fn has_dirty_changes(&self, cx: &App) -> bool {
+        self.dirty_count(cx) > 0
+    }
+
+    pub fn set_inline_edit_text(
+        &mut self,
+        text: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = text.into();
+        self.inline_input.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn build_pending_changes_preview(&self, cx: &App) -> PgTableChangesInput {
+        let table = self.table_state.read(cx);
+        let delegate = table.delegate();
+        build_pg_table_changes_input(
+            &self.schema,
+            &self.table_name,
+            delegate.identity_mode,
+            &delegate.col_meta,
+            &delegate.rows,
+            &delegate.staged_row_snapshots,
+            &delegate.staged_updates,
+            &delegate.staged_deletes,
+            &delegate.staged_inserts,
+        )
+    }
+
+    pub fn switch_to_ddl_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view_mode = GridViewMode::Ddl;
+        self.load_ddl_if_needed(window, cx);
+        cx.notify();
+    }
+
+    pub fn refresh_current_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying || self.db_switching {
+            return;
+        }
+        match self.view_mode {
+            GridViewMode::Ddl => {
+                self.reload_ddl(window, cx);
+            }
+            GridViewMode::Data => {
+                if !self.guard_reload_for_dirty_state(window, cx) {
+                    return;
+                }
+                self.ddl_loaded = false;
+                self.reload_data(window, cx);
+            }
+        }
+    }
+
+    fn guard_reload_for_dirty_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.applying || self.db_switching {
+            return false;
+        }
+        let identity_mode = self.table_state.read(cx).delegate().identity_mode;
+        if identity_mode != PgIdentityMode::PrimaryKey && self.dirty_count(cx) > 0 {
+            self.error_message = Some(
+                "기본 키(PK)가 없는 테이블에 저장되지 않은 변경 사항이 있습니다. 정렬·필터·페이지 이동·새로고침 전에 적용(Apply) 또는 변경 취소(Discard)를 먼저 수행하세요."
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        }
+        self.table_state
+            .read(cx)
+            .delegate()
+            .editing_cell
+            .is_none()
+            || self.commit_inline_edit(window, cx)
+    }
+
+    fn run_quick_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
+        self.offset = 0;
+        self.reload_data(window, cx);
     }
 
     pub fn table_selection_config(
@@ -1045,26 +1321,25 @@ impl PgDataGridView {
                 let r0 = delegate.rows[0].clone();
                 let r1 = delegate.rows[1].clone();
                 let r2 = delegate.rows[2].clone();
-                delegate
-                    .staged_row_snapshots
-                    .insert(r0.row_id.clone(), r0.clone());
-                delegate
-                    .staged_row_snapshots
-                    .insert(r1.row_id.clone(), r1.clone());
-                delegate
-                    .staged_row_snapshots
-                    .insert(r2.row_id.clone(), r2.clone());
-                delegate
-                    .staged_updates
-                    .entry(r0.row_id)
-                    .or_default()
-                    .insert("status".into(), PgCellValue::Value { value: "delivered".into() });
-                delegate
-                    .staged_updates
-                    .entry(r1.row_id)
-                    .or_default()
-                    .insert("amount_krw".into(), PgCellValue::Value { value: "79500".into() });
-                delegate.staged_updates.entry(r2.row_id).or_default().insert(
+                let k0 = stable_row_edit_key(&r0);
+                let k1 = stable_row_edit_key(&r1);
+                let k2 = stable_row_edit_key(&r2);
+                delegate.staged_row_snapshots.insert(k0.clone(), r0);
+                delegate.staged_row_snapshots.insert(k1.clone(), r1);
+                delegate.staged_row_snapshots.insert(k2.clone(), r2);
+                delegate.staged_updates.entry(k0).or_default().insert(
+                    "status".into(),
+                    PgCellValue::Value {
+                        value: "delivered".into(),
+                    },
+                );
+                delegate.staged_updates.entry(k1).or_default().insert(
+                    "amount_krw".into(),
+                    PgCellValue::Value {
+                        value: "79500".into(),
+                    },
+                );
+                delegate.staged_updates.entry(k2).or_default().insert(
                     "memo".into(),
                     PgCellValue::Value {
                         value: "GPUI 네이티브 인라인 편집 확인".into(),
@@ -1080,6 +1355,12 @@ impl PgDataGridView {
     }
 
     pub fn reload_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.db_switching {
+            return;
+        }
+        self.load_seq = self.load_seq.wrapping_add(1);
+        let req_seq = self.load_seq;
+        let expected_gen = self.session_generation;
         self.loading = true;
         self.error_message = None;
         let backend = self.backend.clone();
@@ -1108,6 +1389,9 @@ impl PgDataGridView {
         self._load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                if view.load_seq != req_seq || view.session_generation != expected_gen {
+                    return;
+                }
                 view.loading = false;
                 match result {
                     Ok(data) => {
@@ -1116,6 +1400,7 @@ impl PgDataGridView {
                         view.offset = data.offset;
                         view.has_more = data.has_more;
                         view.truncated = data.truncated;
+                        view.truncation_reason = data.truncation_reason;
                         view.elapsed_ms = data.elapsed_ms;
                         view.error_message = None;
                         if view.filter_col_idx >= data.columns.len() {
@@ -1153,9 +1438,23 @@ impl PgDataGridView {
     }
 
     fn load_ddl_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ddl_loaded {
+        if self.ddl_loaded || self.ddl_loading || self.db_switching {
             return;
         }
+        self.reload_ddl(window, cx);
+    }
+
+    fn reload_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.db_switching {
+            return;
+        }
+        self.ddl_loaded = false;
+        self.ddl_loading = true;
+        self.ddl_seq = self.ddl_seq.wrapping_add(1);
+        let req_seq = self.ddl_seq;
+        let expected_gen = self.session_generation;
+        self.error_message = None;
+
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
         let schema = self.schema.clone();
@@ -1166,6 +1465,10 @@ impl PgDataGridView {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                if view.ddl_seq != req_seq || view.session_generation != expected_gen {
+                    return;
+                }
+                view.ddl_loading = false;
                 match res {
                     Ok(ddl) => {
                         view.ddl_loaded = true;
@@ -1204,15 +1507,26 @@ impl PgDataGridView {
             });
         })
         .detach();
+        cx.notify();
     }
 
-    fn apply_column_sort(
+    pub fn apply_column_sort(
         &mut self,
         col_name: String,
         direction: Option<PgSortDirection>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            let active_sort = self.active_sort.clone();
+            self.table_state.update(cx, |table, cx| {
+                let col_meta = table.delegate().col_meta.clone();
+                table.delegate_mut().columns = build_table_columns(&col_meta, &active_sort);
+                table.refresh(cx);
+                cx.notify();
+            });
+            return;
+        }
         self.active_sort.retain(|s| s.column != col_name);
         if let Some(dir) = direction {
             self.active_sort.insert(
@@ -1230,12 +1544,18 @@ impl PgDataGridView {
     }
 
     fn clear_sort_column(&mut self, col_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
         self.active_sort.retain(|s| s.column != col_name);
         self.offset = 0;
         self.reload_data(window, cx);
     }
 
     fn add_structured_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
         let col_name = {
             let table = self.table_state.read(cx);
             table
@@ -1273,6 +1593,9 @@ impl PgDataGridView {
     }
 
     fn remove_structured_filter(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
         if idx < self.active_filters.len() {
             self.active_filters.remove(idx);
             self.offset = 0;
@@ -1281,6 +1604,9 @@ impl PgDataGridView {
     }
 
     fn go_prev_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
         if let Some(limit) = self.page_size.as_limit() {
             self.offset = self.offset.saturating_sub(limit);
             self.reload_data(window, cx);
@@ -1288,6 +1614,9 @@ impl PgDataGridView {
     }
 
     fn go_next_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
         if self.has_more
             && let Some(limit) = self.page_size.as_limit()
         {
@@ -1344,6 +1673,9 @@ impl PgDataGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.applying || self.db_switching {
+            return;
+        }
         let already_editing_other = self
             .table_state
             .read(cx)
@@ -1365,13 +1697,16 @@ impl PgDataGridView {
         }
     }
 
-    fn begin_edit_cell(
+    pub fn begin_edit_cell(
         &mut self,
         row_ix: usize,
         data_col_ix: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.applying || self.db_switching {
+            return;
+        }
         let edit_info = {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
@@ -1384,10 +1719,10 @@ impl PgDataGridView {
             if !meta.editable {
                 return;
             }
-            let Some((row_id, is_insert)) = delegate.row_id_at(row_ix) else {
+            let Some((row_key, is_insert)) = delegate.row_key_at(row_ix) else {
                 return;
             };
-            if !is_insert && delegate.staged_deletes.contains(&row_id) {
+            if !is_insert && delegate.staged_deletes.contains(&row_key) {
                 return;
             }
             let (current_val, _) = delegate.effective_cell_value(row_ix, data_col_ix);
@@ -1399,7 +1734,7 @@ impl PgDataGridView {
             (
                 ActiveEditCell {
                     row_ix,
-                    row_id,
+                    row_key,
                     data_col_ix,
                     col_name: meta.name.clone(),
                     nullable: meta.nullable,
@@ -1424,16 +1759,19 @@ impl PgDataGridView {
         });
     }
 
-    fn commit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn commit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.applying || self.db_switching {
+            return false;
+        }
         let new_val = self.inline_input.read(cx).value().to_string();
         let candidate = {
             let table = self.table_state.read(cx);
             let Some(active) = table.delegate().editing_cell.as_ref() else {
-                return;
+                return true;
             };
             resolve_inline_text_commit(&active.initial_cell_value, &active.initial_text, &new_val)
         };
-        self.commit_inline_edit_value(candidate, window, cx);
+        self.commit_inline_edit_value(candidate, window, cx)
     }
 
     fn commit_inline_edit_special(
@@ -1442,7 +1780,10 @@ impl PgDataGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_inline_edit_value(val, window, cx);
+        if self.applying || self.db_switching {
+            return;
+        }
+        let _ = self.commit_inline_edit_value(val, window, cx);
     }
 
     fn commit_inline_edit_value(
@@ -1450,7 +1791,7 @@ impl PgDataGridView {
         candidate: PgCellValue,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let mut validation_error: Option<String> = None;
 
         self.table_state.update(cx, |table, cx| {
@@ -1464,11 +1805,17 @@ impl PgDataGridView {
             };
 
             if matches!(candidate, PgCellValue::Null) && !active.nullable {
-                validation_error = Some(format!("열 '{}': NOT NULL 열에는 NULL을 저장할 수 없습니다.", meta.name));
+                validation_error = Some(format!(
+                    "열 '{}': NOT NULL 열에는 NULL을 저장할 수 없습니다.",
+                    meta.name
+                ));
                 return;
             }
             if matches!(candidate, PgCellValue::Default) && !active.can_default {
-                validation_error = Some(format!("열 '{}': DEFAULT를 사용할 수 없는 열입니다.", meta.name));
+                validation_error = Some(format!(
+                    "열 '{}': DEFAULT를 사용할 수 없는 열입니다.",
+                    meta.name
+                ));
                 return;
             }
 
@@ -1489,7 +1836,7 @@ impl PgDataGridView {
             } else if let Some(orig_row) = delegate
                 .rows
                 .iter()
-                .find(|r| r.row_id == active.row_id)
+                .find(|r| stable_row_edit_key(r) == active.row_key)
                 .cloned()
             {
                 let orig_cell = orig_row.cells.get(active.data_col_ix).cloned().flatten();
@@ -1499,23 +1846,23 @@ impl PgDataGridView {
                     _ => false,
                 };
                 if matches_original {
-                    if let Some(cols) = delegate.staged_updates.get_mut(&active.row_id) {
+                    if let Some(cols) = delegate.staged_updates.get_mut(&active.row_key) {
                         cols.remove(&active.col_name);
                         if cols.is_empty() {
-                            delegate.staged_updates.remove(&active.row_id);
-                            if !delegate.staged_deletes.contains(&active.row_id) {
-                                delegate.staged_row_snapshots.remove(&active.row_id);
+                            delegate.staged_updates.remove(&active.row_key);
+                            if !delegate.staged_deletes.contains(&active.row_key) {
+                                delegate.staged_row_snapshots.remove(&active.row_key);
                             }
                         }
                     }
                 } else {
                     delegate
                         .staged_row_snapshots
-                        .entry(active.row_id.clone())
+                        .entry(active.row_key.clone())
                         .or_insert(orig_row);
                     delegate
                         .staged_updates
-                        .entry(active.row_id)
+                        .entry(active.row_key)
                         .or_default()
                         .insert(active.col_name, normalized);
                 }
@@ -1523,12 +1870,14 @@ impl PgDataGridView {
             cx.notify();
         });
 
+        let ok = validation_error.is_none();
         if let Some(err_msg) = validation_error {
             self.error_message = Some(format!("셀 유효성 오류: {err_msg}"));
         } else {
             self.error_message = None;
         }
         cx.notify();
+        ok
     }
 
     fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
@@ -1541,6 +1890,9 @@ impl PgDataGridView {
     }
 
     fn add_staged_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying || self.db_switching {
+            return;
+        }
         let mut first_editable_col = 0usize;
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -1581,38 +1933,61 @@ impl PgDataGridView {
         cx.notify();
     }
 
-    fn toggle_row_delete(
+    pub fn toggle_row_delete(
         &mut self,
-        row_id: &str,
+        row_key: &str,
         is_insert: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.applying || self.db_switching {
+            return;
+        }
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.editing_cell = None;
             if is_insert {
-                delegate.staged_inserts.retain(|r| r.temp_id != row_id);
-            } else if delegate.staged_deletes.contains(row_id) {
-                delegate.staged_deletes.remove(row_id);
-                if !delegate.staged_updates.contains_key(row_id) {
-                    delegate.staged_row_snapshots.remove(row_id);
+                delegate.staged_inserts.retain(|r| r.temp_id != row_key);
+            } else if delegate.staged_deletes.contains(row_key) {
+                delegate.staged_deletes.remove(row_key);
+                if !delegate.staged_updates.contains_key(row_key) {
+                    delegate.staged_row_snapshots.remove(row_key);
                 }
             } else {
-                if let Some(orig_row) = delegate.rows.iter().find(|r| r.row_id == row_id).cloned() {
+                if let Some(orig_row) = delegate
+                    .rows
+                    .iter()
+                    .find(|r| stable_row_edit_key(r) == row_key)
+                    .cloned()
+                {
                     delegate
                         .staged_row_snapshots
-                        .entry(row_id.to_string())
+                        .entry(row_key.to_string())
                         .or_insert(orig_row);
                 }
-                delegate.staged_deletes.insert(row_id.to_string());
+                delegate.staged_deletes.insert(row_key.to_string());
             }
             cx.notify();
         });
         cx.notify();
     }
 
-    fn discard_changes(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_row_delete_at(
+        &mut self,
+        visual_row_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.table_state.read(cx).delegate().row_key_at(visual_row_ix);
+        if let Some((row_key, is_insert)) = target {
+            self.toggle_row_delete(&row_key, is_insert, window, cx);
+        }
+    }
+
+    pub fn discard_changes(&mut self, cx: &mut Context<Self>) {
+        if self.applying || self.db_switching {
+            return;
+        }
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.editing_cell = None;
@@ -1627,12 +2002,14 @@ impl PgDataGridView {
         cx.notify();
     }
 
-    fn apply_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_inline_edit(window, cx);
-        if self.error_message.is_some() {
+    pub fn apply_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying || self.db_switching {
             return;
         }
-        let validated = {
+        if !self.commit_inline_edit(window, cx) {
+            return;
+        }
+        let (validated, submitted_updates, submitted_deletes, submitted_insert_ids) = {
             let table = self.table_state.read(cx);
             let delegate = table.delegate();
             if delegate.dirty_change_count() == 0 {
@@ -1649,7 +2026,20 @@ impl PgDataGridView {
                 &delegate.staged_deletes,
                 &delegate.staged_inserts,
             );
-            validate_and_normalize_table_changes(&delegate.col_meta, &raw)
+            let submitted_updates =
+                build_effective_updates(&delegate.staged_updates, &delegate.staged_deletes);
+            let submitted_deletes = delegate.staged_deletes.clone();
+            let submitted_insert_ids: HashSet<String> = delegate
+                .staged_inserts
+                .iter()
+                .map(|ins| ins.temp_id.clone())
+                .collect();
+            (
+                validate_and_normalize_table_changes(&delegate.col_meta, &raw),
+                submitted_updates,
+                submitted_deletes,
+                submitted_insert_ids,
+            )
         };
 
         let changes = match validated {
@@ -1667,6 +2057,17 @@ impl PgDataGridView {
             }
         };
 
+        self.applying = true;
+        self.error_message = None;
+        self.status_notice = Some("변경 사항을 트랜잭션으로 적용하는 중...".into());
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().locked = true;
+            table.delegate_mut().editing_cell = None;
+            cx.notify();
+        });
+        cx.notify();
+
+        let expected_gen = self.session_generation;
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
         let task = TokioBridge::spawn(cx, async move {
@@ -1676,15 +2077,45 @@ impl PgDataGridView {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                view.applying = false;
+                let still_locked = view.db_switching;
+                view.table_state.update(cx, |table, cx| {
+                    table.delegate_mut().locked = still_locked;
+                    cx.notify();
+                });
+
+                if view.session_generation != expected_gen {
+                    cx.notify();
+                    return;
+                }
+
                 match result {
                     Ok(res) => {
                         view.table_state.update(cx, |table, cx| {
                             let d = table.delegate_mut();
                             d.editing_cell = None;
-                            d.staged_updates.clear();
-                            d.staged_deletes.clear();
-                            d.staged_inserts.clear();
-                            d.staged_row_snapshots.clear();
+                            // Remove only the submitted change set so any subsequent edits are preserved.
+                            for (row_key, cols) in &submitted_updates {
+                                if let Some(staged_cols) = d.staged_updates.get_mut(row_key) {
+                                    for (col_name, submitted_val) in cols {
+                                        if staged_cols.get(col_name) == Some(submitted_val) {
+                                            staged_cols.remove(col_name);
+                                        }
+                                    }
+                                    if staged_cols.is_empty() {
+                                        d.staged_updates.remove(row_key);
+                                    }
+                                }
+                            }
+                            for row_key in &submitted_deletes {
+                                d.staged_deletes.remove(row_key);
+                                d.staged_updates.remove(row_key);
+                            }
+                            d.staged_inserts
+                                .retain(|ins| !submitted_insert_ids.contains(&ins.temp_id));
+                            d.staged_row_snapshots.retain(|k, _| {
+                                d.staged_updates.contains_key(k) || d.staged_deletes.contains(k)
+                            });
                             cx.notify();
                         });
                         view.error_message = None;
@@ -1734,40 +2165,26 @@ impl Render for PgDataGridView {
             .copied()
             .unwrap_or((PgFilterOperator::Contains, "포함"));
 
-        let page_range_label = if self.shown_rows == 0 {
-            "0행".to_string()
-        } else {
-            let start = self.offset + 1;
-            let end = self.offset + self.shown_rows;
-            match self.total_rows {
-                Some(total) => format!(
-                    "{}–{} / {}행",
-                    format_count(start),
-                    format_count(end),
-                    format_count(total)
-                ),
-                None => format!(
-                    "{}–{}행{}",
-                    format_count(start),
-                    format_count(end),
-                    if self.has_more {
-                        "+"
-                    } else if self.truncated {
-                        " (5,000행 미리보기 한도)"
-                    } else {
-                        ""
-                    }
-                ),
-            }
-        };
+        let page_range_label = format_page_range_label(
+            self.shown_rows,
+            self.offset,
+            self.total_rows,
+            self.has_more,
+            self.truncated,
+            self.truncation_reason,
+        );
+        let controls_locked = self.applying || self.db_switching;
+        let refresh_disabled = controls_locked
+            || (self.view_mode == GridViewMode::Data && self.loading)
+            || (self.view_mode == GridViewMode::Ddl && self.ddl_loading);
 
         v_flex()
             .size_full()
             .bg(palette.canvas)
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && is_editing {
-                    // Pre-GPUI F-02 guard: let Escape cancel active Korean IME preedit
-                    // composition instead of discarding the inline cell editor.
+                    // Let Escape cancel active Korean IME preedit composition instead of
+                    // discarding the inline cell editor.
                     let ime_composing = this
                         .inline_input
                         .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
@@ -1779,6 +2196,8 @@ impl Render for PgDataGridView {
                 } else if event.keystroke.key == "enter"
                     && !event.keystroke.modifiers.modified()
                     && !is_editing
+                    && !this.applying
+                    && !this.db_switching
                     && this.view_mode == GridViewMode::Data
                     && let Some((row_ix, col_ix)) = selected_cell
                 {
@@ -1898,10 +2317,16 @@ impl Render for PgDataGridView {
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_muted)
-                                    .child(if self.view_mode == GridViewMode::Ddl {
-                                        match self.ddl_elapsed_ms {
-                                            Some(ms) => format!("DDL · {ms} ms"),
-                                            None => "DDL 로딩 중...".to_string(),
+                                    .child(if self.db_switching {
+                                        "DB 전환 중...".to_string()
+                                    } else if self.view_mode == GridViewMode::Ddl {
+                                        if self.ddl_loading {
+                                            "DDL 로딩 중...".to_string()
+                                        } else {
+                                            match self.ddl_elapsed_ms {
+                                                Some(ms) => format!("DDL · {ms} ms"),
+                                                None => "DDL 로딩 중...".to_string(),
+                                            }
                                         }
                                     } else if self.loading {
                                         "로딩 중...".to_string()
@@ -1958,6 +2383,7 @@ impl Render for PgDataGridView {
                                     Button::new("add-row")
                                         .label("+ 행 추가")
                                         .xsmall()
+                                        .disabled(controls_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_staged_insert(window, cx);
                                         })),
@@ -1967,9 +2393,9 @@ impl Render for PgDataGridView {
                                 Button::new("refresh-grid")
                                     .label("새로고침")
                                     .xsmall()
-                                    .disabled(self.loading)
+                                    .disabled(refresh_disabled)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reload_data(window, cx);
+                                        this.refresh_current_view(window, cx);
                                     })),
                             ),
                     ),
@@ -2038,15 +2464,21 @@ impl Render for PgDataGridView {
                                         .label("변경 취소 (Discard)")
                                         .xsmall()
                                         .ghost()
+                                        .disabled(controls_locked)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.discard_changes(cx);
                                         })),
                                 )
                                 .child(
                                     Button::new("apply-changes")
-                                        .label(format!("적용 (Apply {dirty_count})"))
+                                        .label(if self.applying {
+                                            "적용 중...".to_string()
+                                        } else {
+                                            format!("적용 (Apply {dirty_count})")
+                                        })
                                         .xsmall()
                                         .primary()
+                                        .disabled(controls_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.apply_changes(window, cx);
                                         })),
@@ -2080,9 +2512,9 @@ impl Render for PgDataGridView {
                                         .icon(IconName::Search)
                                         .label("검색")
                                         .xsmall()
+                                        .disabled(controls_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.offset = 0;
-                                            this.reload_data(window, cx);
+                                            this.run_quick_filter(window, cx);
                                         })),
                                 )
                                 // Structured filter builder
@@ -2126,6 +2558,7 @@ impl Render for PgDataGridView {
                                         Button::new("sf-add-btn")
                                             .label("+ 필터")
                                             .xsmall()
+                                            .disabled(controls_locked)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_structured_filter(window, cx);
                                             })),
@@ -2142,7 +2575,8 @@ impl Render for PgDataGridView {
                                                 .label("← 이전")
                                                 .xsmall()
                                                 .disabled(
-                                                    self.loading
+                                                    controls_locked
+                                                        || self.loading
                                                         || self.offset == 0
                                                         || self.page_size.as_limit().is_none(),
                                                 )
@@ -2154,7 +2588,12 @@ impl Render for PgDataGridView {
                                             Button::new("limit-toggle")
                                                 .label(self.page_size.label())
                                                 .xsmall()
+                                                .disabled(controls_locked)
                                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if !this.guard_reload_for_dirty_state(window, cx)
+                                                    {
+                                                        return;
+                                                    }
                                                     this.page_size = this.page_size.next(allow_all);
                                                     this.offset = 0;
                                                     this.reload_data(window, cx);
@@ -2165,7 +2604,8 @@ impl Render for PgDataGridView {
                                                 .label("다음 →")
                                                 .xsmall()
                                                 .disabled(
-                                                    self.loading
+                                                    controls_locked
+                                                        || self.loading
                                                         || !self.has_more
                                                         || self.page_size.as_limit().is_none(),
                                                 )
@@ -2281,6 +2721,29 @@ impl Render for PgDataGridView {
                         ),
                 )
             })
+            .when(
+                self.view_mode == GridViewMode::Data
+                    && self.truncated
+                    && self.truncation_reason == Some(TruncationReason::Bytes),
+                |this| {
+                    let msg = if self.shown_rows == 0 {
+                        "첫 번째 행이 4 MiB 미리보기 용량 한도를 초과하여 행을 표시하지 못했습니다. 필터 또는 SQL 편집기에서 필요한 열만 조회하세요."
+                    } else {
+                        "응답 데이터가 4 MiB 미리보기 용량 한도에 도달하여 나머지 행이 생략되었습니다."
+                    };
+                    this.child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .bg(palette.dirty_bg)
+                            .border_b_1()
+                            .border_color(palette.dirty_border)
+                            .text_color(palette.dirty_fg)
+                            .text_xs()
+                            .child(msg),
+                    )
+                },
+            )
             .when_some(self.error_message.clone(), |this, err| {
                 this.child(
                     div()

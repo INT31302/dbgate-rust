@@ -22,7 +22,9 @@ use dbgate_gpui::export_flow::{
     prepare_pg_query_export, prepare_pg_table_export, write_export_to_path,
 };
 use dbgate_gpui::tokio_bridge::TokioBridge;
-use dbgate_gpui::ui::pg_data_grid::{StagedInsertRow, build_pg_table_changes_input};
+use dbgate_gpui::ui::pg_data_grid::{
+    StagedInsertRow, build_pg_table_changes_input, stable_row_edit_key,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -510,8 +512,9 @@ async fn live_core_backend_postgres_end_to_end() {
         .unwrap();
 
     let mut staged_updates: BTreeMap<String, BTreeMap<String, PgCellValue>> = BTreeMap::new();
+    let row0_key = stable_row_edit_key(&full.rows[0]);
     staged_updates
-        .entry(full.rows[0].row_id.clone())
+        .entry(row0_key.clone())
         .or_default()
         .insert(
             "memo".into(),
@@ -520,7 +523,7 @@ async fn live_core_backend_postgres_end_to_end() {
             },
         );
     staged_updates
-        .entry(full.rows[0].row_id.clone())
+        .entry(row0_key)
         .or_default()
         .insert(
             "active".into(),
@@ -528,7 +531,7 @@ async fn live_core_backend_postgres_end_to_end() {
         );
 
     let mut staged_deletes = HashSet::new();
-    staged_deletes.insert(full.rows[1].row_id.clone());
+    staged_deletes.insert(stable_row_edit_key(&full.rows[1]));
 
     let mut ins_vals = BTreeMap::new();
     ins_vals.insert("id".into(), PgCellValue::Value { value: "5".into() });

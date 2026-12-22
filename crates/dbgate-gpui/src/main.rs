@@ -103,7 +103,8 @@ mod tests {
     };
     use dbgate_gpui::ui::pg_data_grid::{
         StagedInsertRow, build_effective_updates, build_pg_table_changes_input,
-        compute_dirty_change_count, next_staged_insert_id, resolve_inline_text_commit,
+        compute_dirty_change_count, format_page_range_label, next_staged_insert_id,
+        resolve_inline_text_commit, stable_row_edit_key,
     };
     use dbgate_gpui::ui::sidebar::partition_profiles_by_folder;
     use dbgate_gpui::ui::workbench::{
@@ -190,7 +191,7 @@ mod tests {
                 value: "한글 메모 저장 확인".into(),
             },
         );
-        updates.insert("90421".to_string(), row_edits);
+        updates.insert(stable_row_edit_key(&full.rows[0]), row_edits);
 
         let changes = build_pg_table_changes_input(
             "public",
@@ -337,18 +338,20 @@ mod tests {
             },
         ];
 
+        let key0 = stable_row_edit_key(&rows[0]);
+        let key1 = stable_row_edit_key(&rows[1]);
         let mut updates: BTreeMap<String, BTreeMap<String, PgCellValue>> = BTreeMap::new();
-        updates.entry("90421".into()).or_default().insert(
+        updates.entry(key0.clone()).or_default().insert(
             "amount".into(),
             PgCellValue::Value {
                 value: "77000".into(),
             },
         );
         updates
-            .entry("90421".into())
+            .entry(key0.clone())
             .or_default()
             .insert("memo".into(), PgCellValue::Null);
-        updates.entry("90420".into()).or_default().insert(
+        updates.entry(key1.clone()).or_default().insert(
             "amount".into(),
             PgCellValue::Value {
                 value: " 88000 ".into(),
@@ -359,11 +362,11 @@ mod tests {
         assert_eq!(compute_dirty_change_count(&updates, &deletes, 1), 4);
 
         // Deleting row 90421 excludes its 2 cell edits from count & payload
-        deletes.insert("90421".to_string());
+        deletes.insert(key0.clone());
         assert_eq!(compute_dirty_change_count(&updates, &deletes, 1), 3);
         let eff = build_effective_updates(&updates, &deletes);
-        assert!(!eff.contains_key("90421"));
-        assert!(eff.contains_key("90420"));
+        assert!(!eff.contains_key(&key0));
+        assert!(eff.contains_key(&key1));
 
         let mut ins_vals = BTreeMap::new();
         ins_vals.insert(
@@ -380,8 +383,8 @@ mod tests {
 
         // Verify snapshot fallback preserves PgRowIdentity & expected_cells even when current page rows differ
         let mut snapshots = HashMap::new();
-        snapshots.insert(rows[0].row_id.clone(), rows[0].clone());
-        snapshots.insert(rows[1].row_id.clone(), rows[1].clone());
+        snapshots.insert(key0.clone(), rows[0].clone());
+        snapshots.insert(key1.clone(), rows[1].clone());
         let raw_changes = build_pg_table_changes_input(
             "public",
             "orders",
@@ -421,7 +424,7 @@ mod tests {
 
         // Invalid integer fails pg_type_editor validation before submit
         let mut bad_updates: BTreeMap<String, BTreeMap<String, PgCellValue>> = BTreeMap::new();
-        bad_updates.entry("90420".into()).or_default().insert(
+        bad_updates.entry(key1).or_default().insert(
             "amount".into(),
             PgCellValue::Value {
                 value: "not-a-number".into(),
@@ -1059,5 +1062,1686 @@ mod tests {
         });
         vcx.run_until_parked();
         let _ = HashMap::<String, String>::new();
+    }
+
+    // --- Configurable mock backend wrapper for deterministic async UI regression tests ---
+
+    struct TestBackendHarness {
+        inner: MockBackend,
+        executed_sql: std::sync::Mutex<Vec<String>>,
+        executed_redis: std::sync::Mutex<Vec<String>>,
+        apply_calls: std::sync::atomic::AtomicUsize,
+        ddl_calls: std::sync::atomic::AtomicUsize,
+        apply_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        apply_fail_once: std::sync::atomic::AtomicBool,
+        switch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        sql_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        sql_fail_next: std::sync::atomic::AtomicBool,
+        redis_get_slow_key: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>)>>,
+        positional_row_ids: std::sync::atomic::AtomicBool,
+        non_pk_mode: std::sync::atomic::AtomicBool,
+        zero_row_bytes_truncated: std::sync::atomic::AtomicBool,
+        fake_live_mode: std::sync::atomic::AtomicBool,
+    }
+
+    impl TestBackendHarness {
+        fn new() -> Self {
+            Self {
+                inner: MockBackend::new(),
+                executed_sql: std::sync::Mutex::new(Vec::new()),
+                executed_redis: std::sync::Mutex::new(Vec::new()),
+                apply_calls: std::sync::atomic::AtomicUsize::new(0),
+                ddl_calls: std::sync::atomic::AtomicUsize::new(0),
+                apply_gate: std::sync::Mutex::new(None),
+                apply_fail_once: std::sync::atomic::AtomicBool::new(false),
+                switch_gate: std::sync::Mutex::new(None),
+                sql_gate: std::sync::Mutex::new(None),
+                sql_fail_next: std::sync::atomic::AtomicBool::new(false),
+                redis_get_slow_key: std::sync::Mutex::new(None),
+                positional_row_ids: std::sync::atomic::AtomicBool::new(false),
+                non_pk_mode: std::sync::atomic::AtomicBool::new(false),
+                zero_row_bytes_truncated: std::sync::atomic::AtomicBool::new(false),
+                fake_live_mode: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DbGateBackend for TestBackendHarness {
+        fn is_mock(&self) -> bool {
+            !self
+                .fake_live_mode
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn default_table_limit(&self) -> Option<usize> {
+            Some(10)
+        }
+
+        async fn list_workspace_layout(
+            &self,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::WorkspaceLayout> {
+            self.inner.list_workspace_layout().await
+        }
+
+        async fn save_connection(
+            &self,
+            input: dbgate_gpui::backend::SaveConnectionInput,
+        ) -> dbgate_gpui::backend::BackendResult<SavedProfile> {
+            self.inner.save_connection(input).await
+        }
+
+        async fn delete_saved_connection(
+            &self,
+            profile_id: &str,
+        ) -> dbgate_gpui::backend::BackendResult<()> {
+            self.inner.delete_saved_connection(profile_id).await
+        }
+
+        async fn save_connection_folder(
+            &self,
+            input: dbgate_gpui::backend::SaveFolderInput,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::SavedFolder> {
+            self.inner.save_connection_folder(input).await
+        }
+
+        async fn delete_connection_folder(
+            &self,
+            folder_id: &str,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::WorkspaceLayout> {
+            self.inner.delete_connection_folder(folder_id).await
+        }
+
+        async fn reorder_connections(
+            &self,
+            input: dbgate_gpui::backend::ReorderConnectionsInput,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::WorkspaceLayout> {
+            self.inner.reorder_connections(input).await
+        }
+
+        async fn set_profile_appearance(
+            &self,
+            profile_id: &str,
+            appearance: ProfileAppearance,
+        ) -> dbgate_gpui::backend::BackendResult<()> {
+            self.inner
+                .set_profile_appearance(profile_id, appearance)
+                .await
+        }
+
+        async fn connect(
+            &self,
+            input: ConnectInput,
+            label: Option<String>,
+            appearance: Option<ProfileAppearance>,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::ConnectSession> {
+            self.inner.connect(input, label, appearance).await
+        }
+
+        async fn test_connection(
+            &self,
+            input: ConnectInput,
+            profile_id: Option<&str>,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::TestConnectionResponse> {
+            self.inner.test_connection(input, profile_id).await
+        }
+
+        async fn connect_saved_connection(
+            &self,
+            profile_id: &str,
+            secrets: Option<dbgate_gpui::backend::ConnectSecretsOverride>,
+            database_override: Option<&str>,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::ConnectSession> {
+            self.inner
+                .connect_saved_connection(profile_id, secrets, database_override)
+                .await
+        }
+
+        async fn disconnect(&self, connection_id: &str) -> dbgate_gpui::backend::BackendResult<()> {
+            self.inner.disconnect(connection_id).await
+        }
+
+        async fn disconnect_all(&self) -> dbgate_gpui::backend::BackendResult<()> {
+            self.inner.disconnect_all().await
+        }
+
+        async fn refresh(
+            &self,
+            connection_id: &str,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::RefreshResponse> {
+            self.inner.refresh(connection_id).await
+        }
+
+        async fn switch_database(
+            &self,
+            connection_id: &str,
+            database: &str,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::ConnectSession> {
+            let gate = self.switch_gate.lock().unwrap().clone();
+            if let Some(notify) = gate {
+                notify.notified().await;
+            }
+            self.inner.switch_database(connection_id, database).await
+        }
+
+        async fn execute(
+            &self,
+            connection_id: &str,
+            sql: &str,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::PgQueryResult> {
+            self.executed_sql.lock().unwrap().push(sql.to_owned());
+            let gate = self.sql_gate.lock().unwrap().take();
+            if let Some(notify) = gate {
+                notify.notified().await;
+            }
+            if self
+                .sql_fail_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(CommandError::sql(Some("42601".into()), "syntax error"));
+            }
+            self.inner.execute(connection_id, sql).await
+        }
+
+        async fn pg_get_ddl(
+            &self,
+            connection_id: &str,
+            schema: &str,
+            table: &str,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::PgDdl> {
+            let n = self
+                .ddl_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let mut ddl = self.inner.pg_get_ddl(connection_id, schema, table).await?;
+            ddl.ddl = format!("-- revision {n}\n{}", ddl.ddl);
+            Ok(ddl)
+        }
+
+        async fn pg_load_table_data(
+            &self,
+            connection_id: &str,
+            schema: &str,
+            table: &str,
+            options: PgTableQueryOptions,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::PgTableData> {
+            let mut data = self
+                .inner
+                .pg_load_table_data(connection_id, schema, table, options)
+                .await?;
+            if self
+                .zero_row_bytes_truncated
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                data.rows.clear();
+                data.total_rows = None;
+                data.has_more = false;
+                data.truncated = true;
+                data.truncation_reason = Some(TruncationReason::Bytes);
+                return Ok(data);
+            }
+            if self
+                .non_pk_mode
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                data.identity_mode = PgIdentityMode::Ctid;
+                for (ix, row) in data.rows.iter_mut().enumerate() {
+                    row.row_id = ix.to_string();
+                    row.identity = PgRowIdentity::Ctid {
+                        ctid: format!("(0,{})", ix + 1),
+                    };
+                }
+            } else if self
+                .positional_row_ids
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // Reassign positional 0..N row_ids on every load/re-sort to verify stable PK keying.
+                for (ix, row) in data.rows.iter_mut().enumerate() {
+                    row.row_id = ix.to_string();
+                }
+            }
+            Ok(data)
+        }
+
+        async fn pg_apply_table_changes(
+            &self,
+            connection_id: &str,
+            changes: PgTableChangesInput,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::PgApplyResult> {
+            self.apply_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.apply_gate.lock().unwrap().take();
+            if let Some(notify) = gate {
+                notify.notified().await;
+            }
+            if self
+                .apply_fail_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(CommandError::sql(
+                    Some("40001".into()),
+                    "serialization failure",
+                ));
+            }
+            self.inner
+                .pg_apply_table_changes(connection_id, changes)
+                .await
+        }
+
+        async fn redis_scan(
+            &self,
+            connection_id: &str,
+            pattern: Option<&str>,
+            cursor: Option<u64>,
+            count: Option<usize>,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::RedisScanPage> {
+            self.inner
+                .redis_scan(connection_id, pattern, cursor, count)
+                .await
+        }
+
+        async fn redis_get(
+            &self,
+            connection_id: &str,
+            key: &str,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::RedisKeyDetail> {
+            let slow_gate = {
+                let mut guard = self.redis_get_slow_key.lock().unwrap();
+                if guard.as_ref().is_some_and(|(k, _)| k == key) {
+                    guard.take().map(|(_, n)| n)
+                } else {
+                    None
+                }
+            };
+            if let Some(notify) = slow_gate {
+                notify.notified().await;
+            }
+            self.inner.redis_get(connection_id, key).await
+        }
+
+        async fn redis_mutate_key(
+            &self,
+            connection_id: &str,
+            mutation: RedisKeyMutationInput,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::RedisKeyDetail> {
+            self.inner.redis_mutate_key(connection_id, mutation).await
+        }
+
+        async fn redis_execute(
+            &self,
+            connection_id: &str,
+            command: &str,
+        ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::RedisCommandOutput> {
+            self.executed_redis
+                .lock()
+                .unwrap()
+                .push(command.to_owned());
+            self.inner.redis_execute(connection_id, command).await
+        }
+    }
+
+    #[test]
+    fn stable_row_edit_key_avoids_composite_pk_and_positional_row_id_collisions() {
+        let comp_a = PgDataRow {
+            row_id: "0".into(),
+            identity: PgRowIdentity::PrimaryKey {
+                values: vec!["a;b".into(), "c".into()],
+            },
+            cells: vec![Some("a;b".into()), Some("c".into())],
+        };
+        let comp_b = PgDataRow {
+            row_id: "0".into(),
+            identity: PgRowIdentity::PrimaryKey {
+                values: vec!["a".into(), "b;c".into()],
+            },
+            cells: vec![Some("a".into()), Some("b;c".into())],
+        };
+        assert_ne!(stable_row_edit_key(&comp_a), stable_row_edit_key(&comp_b));
+
+        // Simulate edit row A -> reverse sort (positional row_id "0" reused for B!) -> delete B
+        let cols = vec![
+            PgColumnMeta {
+                name: "id".into(),
+                type_name: "integer".into(),
+                type_oid: 23,
+                nullable: false,
+                has_default: false,
+                is_primary_key: true,
+                is_foreign_key: false,
+                is_generated: false,
+                is_identity: false,
+                editable: false,
+            },
+            PgColumnMeta {
+                name: "label".into(),
+                type_name: "text".into(),
+                type_oid: 25,
+                nullable: true,
+                has_default: false,
+                is_primary_key: false,
+                is_foreign_key: false,
+                is_generated: false,
+                is_identity: false,
+                editable: true,
+            },
+        ];
+        let row_a = PgDataRow {
+            row_id: "0".into(),
+            identity: PgRowIdentity::PrimaryKey {
+                values: vec!["101".into()],
+            },
+            cells: vec![Some("101".into()), Some("alpha".into())],
+        };
+        let row_b_after_reverse_sort = PgDataRow {
+            row_id: "0".into(),
+            identity: PgRowIdentity::PrimaryKey {
+                values: vec!["202".into()],
+            },
+            cells: vec![Some("202".into()), Some("beta".into())],
+        };
+        let row_a_after_reverse_sort = PgDataRow {
+            row_id: "1".into(),
+            identity: PgRowIdentity::PrimaryKey {
+                values: vec!["101".into()],
+            },
+            cells: vec![Some("101".into()), Some("alpha".into())],
+        };
+
+        let key_a = stable_row_edit_key(&row_a);
+        let key_b = stable_row_edit_key(&row_b_after_reverse_sort);
+        assert_ne!(key_a, key_b);
+
+        let mut snapshots = HashMap::new();
+        snapshots.insert(key_a.clone(), row_a);
+        let mut updates: BTreeMap<String, BTreeMap<String, PgCellValue>> = BTreeMap::new();
+        updates.entry(key_a).or_default().insert(
+            "label".into(),
+            PgCellValue::Value {
+                value: "alpha-edited".into(),
+            },
+        );
+
+        snapshots.insert(key_b.clone(), row_b_after_reverse_sort.clone());
+        let mut deletes = HashSet::new();
+        deletes.insert(key_b);
+
+        let changes = build_pg_table_changes_input(
+            "public",
+            "items",
+            PgIdentityMode::PrimaryKey,
+            &cols,
+            &[row_b_after_reverse_sort, row_a_after_reverse_sort],
+            &snapshots,
+            &updates,
+            &deletes,
+            &[],
+        );
+        assert_eq!(changes.updates.len(), 1);
+        assert_eq!(
+            changes.updates[0].identity,
+            PgRowIdentity::PrimaryKey {
+                values: vec!["101".into()]
+            }
+        );
+        assert_eq!(changes.deletes.len(), 1);
+        assert_eq!(
+            changes.deletes[0].identity,
+            PgRowIdentity::PrimaryKey {
+                values: vec!["202".into()]
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn pg_data_grid_preserves_distinct_pk_edits_across_reverse_sort_and_blocks_non_pk_resort(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::pg_data_grid::PgDataGridView;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        harness
+            .positional_row_ids
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+
+        let (grid, vcx) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).3 == 0)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Row 0 in default order is PK 90421 (with positional row_id "0"). Edit its memo cell.
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.set_inline_edit_text("edited-90421", window, cx);
+                g.commit_inline_edit(window, cx);
+            });
+        });
+
+        // Reverse sort by id ascending: row 0 now has a completely different PK (lowest id)
+        // while reusing positional row_id "0"!
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.apply_column_sort("id".into(), Some(PgSortDirection::Asc), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        // Mark new row 0 (different PK) for delete and verify updates/deletes target distinct PKs.
+        let preview = vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.toggle_row_delete_at(0, window, cx);
+                g.build_pending_changes_preview(cx)
+            })
+        });
+        assert_eq!(preview.updates.len(), 1);
+        assert_eq!(
+            preview.updates[0].identity,
+            PgRowIdentity::PrimaryKey {
+                values: vec!["90421".into()]
+            }
+        );
+        assert_eq!(preview.deletes.len(), 1);
+        assert_ne!(preview.deletes[0].identity, preview.updates[0].identity);
+
+        // Verify non-PK (Ctid) table blocks re-sort when unsaved changes exist.
+        let harness_ctid = Arc::new(TestBackendHarness::new());
+        harness_ctid
+            .non_pk_mode
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend_ctid: Arc<dyn DbGateBackend> = harness_ctid;
+        let (ctid_grid, vcx2) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend_ctid,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx2.update(|_, cx| ctid_grid.read(cx).table_selection_config(cx).3 == 0)
+            && Instant::now() < deadline
+        {
+            vcx2.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx2.update(|window, cx| {
+            ctid_grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.set_inline_edit_text("ctid-unsaved", window, cx);
+                g.commit_inline_edit(window, cx);
+                g.apply_column_sort("id".into(), Some(PgSortDirection::Asc), window, cx);
+            });
+        });
+        let err_msg = vcx2.update(|_, cx| ctid_grid.read(cx).error_message().map(str::to_owned));
+        assert!(
+            err_msg.as_deref().is_some_and(|m| m.contains("기본 키(PK)")),
+            "expected non-PK dirty sort guard error, got {err_msg:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn sql_editor_and_redis_console_execute_selected_text_first_with_korean_and_emoji(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::pg_sql_editor::PgSqlEditorView;
+        use dbgate_gpui::ui::redis_browser::{RedisBrowserView, RedisViewMode};
+        use gpui::EntityInputHandler as _;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        harness
+            .fake_live_mode
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+
+        // 1. SQL editor: select safe statement containing Korean & 4-byte emoji surrounded by destructive SQL
+        let (sql_view, vcx) = cx.add_window_view(|window, cx| {
+            PgSqlEditorView::new(
+                backend.clone(),
+                "conn-prof-shop-pg".into(),
+                "Shop / commerce".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let doc = "DELETE FROM public.orders;\n-- 한글 🚀 주석\nSELECT '한글 🎉 결과' AS note;\nDROP TABLE public.orders;";
+        let target_stmt = "SELECT '한글 🎉 결과' AS note;";
+        let start_byte = doc.find(target_stmt).unwrap();
+        let end_byte = start_byte + target_stmt.len();
+
+        // Test UTF-8 selection range
+        vcx.update(|window, cx| {
+            let ed = sql_view.read(cx).sql_editor_state();
+            ed.update(cx, |s, cx| {
+                s.set_value(doc, window, cx);
+                s.set_selected_range(start_byte..end_byte, cx);
+            });
+            sql_view.update(cx, |v, cx| v.execute_sql(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.executed_sql.lock().unwrap().is_empty() && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+        assert_eq!(harness.executed_sql.lock().unwrap().as_slice(), &[target_stmt]);
+
+        // Test UTF-16 selection range (matching macOS NSTextInputClient with 4-byte emoji surrogate pairs before selection)
+        let start_utf16 = doc[..start_byte].encode_utf16().count();
+        let end_utf16 = doc[..end_byte].encode_utf16().count();
+        vcx.update(|window, cx| {
+            let ed = sql_view.read(cx).sql_editor_state();
+            ed.update(cx, |s, cx| {
+                s.set_selected_text_range(start_utf16..end_utf16, window, cx);
+            });
+            assert_eq!(sql_view.read(cx).active_sql_to_execute(cx), target_stmt);
+        });
+
+        // Whitespace-only selection falls back to full buffer
+        let ws_doc = "   \nSELECT 1;";
+        vcx.update(|window, cx| {
+            let ed = sql_view.read(cx).sql_editor_state();
+            ed.update(cx, |s, cx| {
+                s.set_value(ws_doc, window, cx);
+                s.set_selected_range(0..4, cx);
+            });
+            assert_eq!(sql_view.read(cx).active_sql_to_execute(cx), ws_doc);
+        });
+
+        // 2. Redis console: select safe command with Korean & emoji surrounded by FLUSHALL / DEL
+        let (rd_view, vcx_rd) = cx.add_window_view(|window, cx| {
+            RedisBrowserView::new(
+                backend,
+                "conn-prof-cache-redis".into(),
+                0,
+                (0..16).collect(),
+                RedisViewMode::Console,
+                None,
+                window,
+                cx,
+            )
+        });
+        let rd_doc = "FLUSHALL\n# 한글 🔥 메모\nGET key:한글:🚀\nDEL critical:key";
+        let rd_target = "GET key:한글:🚀";
+        let r_start = rd_doc.find(rd_target).unwrap();
+        let r_end = r_start + rd_target.len();
+        vcx_rd.update(|window, cx| {
+            let ta = rd_view.read(cx).console_input_state();
+            ta.update(cx, |s, cx| {
+                s.set_value(rd_doc, window, cx);
+                s.set_selected_range(r_start..r_end, cx);
+            });
+            rd_view.update(cx, |v, cx| v.execute_console(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.executed_redis.lock().unwrap().is_empty() && Instant::now() < deadline {
+            vcx_rd.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx_rd.run_until_parked();
+        assert_eq!(
+            harness.executed_redis.lock().unwrap().as_slice(),
+            &[rd_target]
+        );
+    }
+
+    #[gpui::test]
+    fn redis_cross_tab_db_switch_and_console_select_synchronize_sibling_tabs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Open a second Redis console tab on the same connection
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_console_tab_for_connection("conn-prof-cache-redis", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let views = vcx.update(|_, cx| wb.read(cx).redis_views());
+        assert_eq!(views.len(), 2);
+        let browser_tab = views[0].clone();
+        let console_tab = views[1].clone();
+
+        // 1. Direct switch_db on browser tab to DB 12 (>= 8) must sync sibling console tab via SessionUpdated
+        vcx.update(|window, cx| {
+            browser_tab.update(cx, |v, cx| v.switch_db(12, window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| console_tab.read(cx).current_db() != 12)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| browser_tab.read(cx).current_db()), 12);
+        assert_eq!(vcx.update(|_, cx| console_tab.read(cx).current_db()), 12);
+        assert!(vcx.update(|_, cx| browser_tab.read(cx).databases().contains(&15)));
+
+        // 2. Running SELECT 14 in Console tab must synchronize sibling Key Browser tab to DB 14
+        vcx.update(|window, cx| {
+            let ta = console_tab.read(cx).console_input_state();
+            ta.update(cx, |s, cx| s.set_value("SELECT 14", window, cx));
+            console_tab.update(cx, |v, cx| v.execute_console(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| browser_tab.read(cx).current_db() != 14)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| console_tab.read(cx).current_db()), 14);
+        assert_eq!(vcx.update(|_, cx| browser_tab.read(cx).current_db()), 14);
+    }
+
+    #[gpui::test]
+    fn database_switch_locks_connection_immediately_clears_sql_results_and_drops_stale_responses(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::SqlEditor, window, cx)
+        });
+
+        // Wait for initial mock bootstrap & SQL execution to complete
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx)
+                .first_pg_sql_editor()
+                .is_none_or(|ed| !ed.read(cx).has_result())
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sql_ed = vcx.update(|_, cx| wb.read(cx).first_pg_sql_editor().unwrap());
+        assert!(vcx.update(|_, cx| sql_ed.read(cx).has_result()));
+
+        // Gate the next SQL execution and DB switch
+        let sql_gate = Arc::new(tokio::sync::Notify::new());
+        let switch_gate = Arc::new(tokio::sync::Notify::new());
+        *harness.sql_gate.lock().unwrap() = Some(sql_gate.clone());
+        *harness.switch_gate.lock().unwrap() = Some(switch_gate.clone());
+
+        // Start slow query Q1 -> previous result must be cleared immediately on start
+        vcx.update(|window, cx| {
+            sql_ed.update(cx, |ed, cx| ed.set_sql_and_run("SELECT 1", window, cx));
+        });
+        assert!(!vcx.update(|_, cx| sql_ed.read(cx).has_result()));
+
+        // Initiate DB switch BEFORE Q1 settles -> switching lock engages synchronously!
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                let deferred = app.request_switch_database(
+                    "conn-prof-shop-pg".into(),
+                    "warehouse".into(),
+                    window,
+                    cx,
+                );
+                assert!(!deferred);
+            });
+        });
+        assert!(vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-shop-pg")));
+        assert!(vcx.update(|_, cx| sql_ed.read(cx).is_db_switching()));
+
+        // Attempting to execute SQL while switching must be ignored
+        let count_before_blocked = harness.executed_sql.lock().unwrap().len();
+        vcx.update(|window, cx| {
+            sql_ed.update(cx, |ed, cx| ed.execute_sql(window, cx));
+        });
+        assert_eq!(
+            harness.executed_sql.lock().unwrap().len(),
+            count_before_blocked
+        );
+
+        // Release stale Q1 while DB switch is in flight -> stale response must be discarded!
+        sql_gate.notify_waiters();
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| sql_ed.read(cx).has_result()));
+
+        // Release DB switch -> connection unlocks and stale results remain cleared
+        switch_gate.notify_waiters();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-shop-pg"))
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| sql_ed.read(cx).is_db_switching()));
+        assert!(!vcx.update(|_, cx| sql_ed.read(cx).has_result()));
+
+        // Run a valid query then a failing query -> failing query must clear previous result
+        vcx.update(|window, cx| {
+            sql_ed.update(cx, |ed, cx| ed.set_sql_and_run("SELECT 2", window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| !sql_ed.read(cx).has_result()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vcx.update(|_, cx| sql_ed.read(cx).has_result()));
+
+        harness
+            .sql_fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        vcx.update(|window, cx| {
+            sql_ed.update(cx, |ed, cx| ed.set_sql_and_run("SELECT BAD", window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| !wb.read(cx).has_error_banner()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| sql_ed.read(cx).has_result()));
+    }
+
+    #[gpui::test]
+    fn pg_data_grid_rejects_duplicate_apply_and_resets_applying_on_error_and_success(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::pg_data_grid::PgDataGridView;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (grid, vcx) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).3 == 0)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Stage one edit
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.set_inline_edit_text("apply-guard-memo", window, cx);
+                g.commit_inline_edit(window, cx);
+            });
+        });
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
+
+        // Gate first apply and force it to return Err
+        let gate1 = Arc::new(tokio::sync::Notify::new());
+        *harness.apply_gate.lock().unwrap() = Some(gate1.clone());
+        harness
+            .apply_fail_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.apply_changes(window, cx);
+                // Second invocation while in flight must be ignored
+                g.apply_changes(window, cx);
+                // Discard while applying must also be ignored
+                g.discard_changes(cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| grid.read(cx).is_applying()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness
+            .apply_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            harness
+                .apply_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Release first apply -> Err resets applying=false and preserves dirty edit for retry
+        gate1.notify_waiters();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).is_applying()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| grid.read(cx).is_applying()));
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
+
+        // Retry apply -> Ok resets applying=false and clears submitted change
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| g.apply_changes(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).is_applying() || grid.read(cx).dirty_count(cx) > 0)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| grid.read(cx).is_applying()));
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+        assert_eq!(
+            harness
+                .apply_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[gpui::test]
+    fn unified_unsaved_guard_detects_active_inline_cell_and_redis_drafts_across_all_transitions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::workbench::PendingGuardAction;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::DefaultData, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx)
+                .first_pg_grid()
+                .is_none_or(|g| g.read(cx).table_selection_config(cx).3 == 0)
+                || wb.read(cx).redis_views().is_empty()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let grid = vcx.update(|_, cx| wb.read(cx).first_pg_grid().unwrap());
+        let pg_tab_id = vcx.update(|_, cx| wb.read(cx).active_tab_id().unwrap().to_owned());
+
+        // Start inline editing a cell and type a new value WITHOUT committing via Enter
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.set_inline_edit_text("uncommitted-cell-draft", window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| grid.read(cx).has_uncommitted_inline_edit(cx)));
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
+
+        // Guard blocks CloseTab, Disconnect, SwitchDatabase, and Quit
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(app.request_close_tab(&pg_tab_id, cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::CloseTab {
+                        tab_id: pg_tab_id.clone()
+                    })
+                );
+                app.cancel_pending_guard(cx);
+
+                assert!(app.request_disconnect_session("conn-prof-shop-pg", cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::Disconnect {
+                        connection_id: "conn-prof-shop-pg".into()
+                    })
+                );
+                app.cancel_pending_guard(cx);
+
+                assert!(app.request_switch_database(
+                    "conn-prof-shop-pg".into(),
+                    "warehouse".into(),
+                    window,
+                    cx,
+                ));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::SwitchDatabase {
+                        connection_id: "conn-prof-shop-pg".into(),
+                        database: "warehouse".into(),
+                    })
+                );
+                app.cancel_pending_guard(cx);
+
+                assert!(app.request_quit(cx));
+                assert_eq!(app.pending_guard_action(), Some(&PendingGuardAction::Quit));
+                app.cancel_pending_guard(cx);
+            });
+        });
+
+        // Clear PG inline edit so only Redis drafts are tested next
+        vcx.update(|_, cx| {
+            grid.update(cx, |g, cx| g.discard_changes(cx));
+        });
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).total_dirty_count(cx)), 0);
+
+        // Test Redis String draft dirty detection and guards
+        let redis_view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+        vcx.update(|window, cx| {
+            redis_view.update(cx, |v, cx| {
+                v.select_key("rate:api:checkout".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            redis_view
+                .read(cx)
+                .key_detail()
+                .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        vcx.update(|window, cx| {
+            redis_view.update(cx, |v, cx| {
+                v.set_string_editor_text("unsaved-redis-string", window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| redis_view.read(cx).has_unsaved_draft(cx)));
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).total_dirty_count(cx)), 1);
+
+        let redis_tab_id = vcx.update(|_, cx| {
+            wb.read(cx)
+                .open_tab_ids()
+                .into_iter()
+                .find(|id| id.starts_with("redis-"))
+                .unwrap()
+        });
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(app.request_close_tab(&redis_tab_id, cx));
+                assert!(matches!(
+                    app.pending_guard_action(),
+                    Some(PendingGuardAction::CloseTab { .. })
+                ));
+                app.cancel_pending_guard(cx);
+
+                assert!(app.request_disconnect_session("conn-prof-cache-redis", cx));
+                assert!(matches!(
+                    app.pending_guard_action(),
+                    Some(PendingGuardAction::Disconnect { .. })
+                ));
+                app.cancel_pending_guard(cx);
+
+                assert!(app.request_switch_database(
+                    "conn-prof-cache-redis".into(),
+                    "3".into(),
+                    window,
+                    cx,
+                ));
+                assert!(matches!(
+                    app.pending_guard_action(),
+                    Some(PendingGuardAction::SwitchDatabase { .. })
+                ));
+                app.cancel_pending_guard(cx);
+
+                assert!(app.request_quit(cx));
+                assert_eq!(app.pending_guard_action(), Some(&PendingGuardAction::Quit));
+                app.cancel_pending_guard(cx);
+            });
+        });
+
+        // Also test Hash collection draft dirty detection
+        vcx.update(|window, cx| {
+            redis_view.update(cx, |v, cx| {
+                v.select_key("session:user:1042".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            redis_view
+                .read(cx)
+                .key_detail()
+                .is_none_or(|d| d.key != "session:user:1042")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| redis_view.read(cx).has_unsaved_draft(cx)));
+        vcx.update(|window, cx| {
+            redis_view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(Some("draft_field"), Some("draft_val"), window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| redis_view.read(cx).has_unsaved_draft(cx)));
+    }
+
+    #[gpui::test]
+    fn sql_editor_tab_preserved_on_disconnect_and_rebinds_without_auto_run(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::SqlEditor, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).first_pg_sql_editor().is_none())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let sql_ed = vcx.update(|_, cx| wb.read(cx).first_pg_sql_editor().unwrap());
+        let custom_sql = "SELECT '보존되어야 하는 사용자 SQL' AS preserved;";
+        vcx.update(|window, cx| {
+            let state = sql_ed.read(cx).sql_editor_state();
+            state.update(cx, |s, cx| s.set_value(custom_sql, window, cx));
+        });
+
+        // Simulate backend disconnect error
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                app.handle_backend_error(
+                    Some("conn-prof-shop-pg"),
+                    CommandError::connection_closed(None, "connection lost"),
+                    cx,
+                );
+            });
+        });
+
+        // Dead session removed, PG data grid closed, but SQL editor tab & text are preserved and marked disconnected!
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).session_count()), 1);
+        assert!(vcx.update(|_, cx| wb.read(cx).first_pg_grid().is_none()));
+        let preserved = vcx.update(|_, cx| wb.read(cx).first_pg_sql_editor().unwrap());
+        assert!(vcx.update(|_, cx| preserved.read(cx).is_disconnected()));
+        assert_eq!(vcx.update(|_, cx| preserved.read(cx).sql_text(cx)), custom_sql);
+
+        // Executing while disconnected must do nothing
+        let count_before = harness.executed_sql.lock().unwrap().len();
+        vcx.update(|window, cx| {
+            preserved.update(cx, |ed, cx| ed.execute_sql(window, cx));
+        });
+        assert_eq!(harness.executed_sql.lock().unwrap().len(), count_before);
+
+        // Reconnect session -> preserved SQL tab rebinds without auto-running!
+        let reconnected = dbgate_gpui::backend::ConnectSession::Postgres {
+            connection_id: "conn-prof-shop-pg-reconnected".into(),
+            profile_id: Some("prof-shop-pg".into()),
+            profile_name: "Shop".into(),
+            is_production: true,
+            accent_hex: 0x52a8ff,
+            info: ConnectionInfo {
+                host: "shop-db.prod.internal".into(),
+                port: 5432,
+                database: "commerce".into(),
+                user: "commerce_admin".into(),
+                ssl_mode: "verify-full".into(),
+                ssl_active: true,
+                server_version: "16.4".into(),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            },
+            relations: vec![],
+            databases: vec!["commerce".into()],
+        };
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.on_session_connected(reconnected, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| preserved.read(cx).is_disconnected()));
+        assert_eq!(vcx.update(|_, cx| preserved.read(cx).sql_text(cx)), custom_sql);
+        assert_eq!(
+            harness.executed_sql.lock().unwrap().len(),
+            count_before,
+            "reconnecting must never auto-execute preserved SQL"
+        );
+    }
+
+    #[gpui::test]
+    fn redis_ttl_and_persist_preserve_string_draft_and_drop_stale_key_responses(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::{RedisBrowserView, RedisViewMode};
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            RedisBrowserView::new(
+                backend,
+                "conn-prof-cache-redis".into(),
+                0,
+                (0..16).collect(),
+                RedisViewMode::KeyBrowser,
+                Some("rate:api:checkout".into()),
+                window,
+                cx,
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx)
+                .key_detail()
+                .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // User edits String value without clicking Save
+        let unsaved_draft = "9999-unsaved-한글-draft";
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_string_editor_text(unsaved_draft, window, cx));
+        });
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+
+        // Applying TTL updates ttl_seconds without overwriting unsaved String draft
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("rate:api:checkout".into(), 321, window, cx)
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).key_detail().and_then(|d| d.ttl_seconds) != Some(321))
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| view.read(cx).string_editor_text(cx)), unsaved_draft);
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+
+        // Applying PERSIST (-1) clears ttl_seconds without overwriting unsaved String draft
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("rate:api:checkout".into(), -1, window, cx)
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).key_detail().and_then(|d| d.ttl_seconds).is_some())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| view.read(cx).string_editor_text(cx)), unsaved_draft);
+
+        // Stale redis_get guard: select slow key A, then quickly select fast key B, then release A
+        let slow_gate = Arc::new(tokio::sync::Notify::new());
+        *harness.redis_get_slow_key.lock().unwrap() =
+            Some(("session:user:1042".into(), slow_gate.clone()));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_key("session:user:1042".into(), window, cx);
+                v.select_key("rate:api:checkout".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx)
+                .key_detail()
+                .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Release slow key A response -> must be discarded!
+        slow_gate.notify_waiters();
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).selected_key().map(str::to_owned)),
+            Some("rate:api:checkout".into())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).key_detail().map(|d| d.key.clone())),
+            Some("rate:api:checkout".into())
+        );
+    }
+
+    #[gpui::test]
+    fn profile_deletion_requires_explicit_confirmation_modal(cx: &mut gpui::TestAppContext) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::DefaultData, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).profiles().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let initial_count = vcx.update(|_, cx| wb.read(cx).profiles().len());
+        let target = vcx.update(|_, cx| wb.read(cx).profiles()[0].clone());
+        assert!(target.is_production);
+
+        // Requesting deletion opens confirmation modal without deleting yet
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| app.request_delete_profile(target.clone(), cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| wb.read(cx).pending_delete_profile().map(|p| p.id().to_owned())),
+            Some(target.id().to_owned())
+        );
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).profiles().len()), initial_count);
+
+        // Cancelling keeps the profile intact
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| app.cancel_delete_profile(cx));
+        });
+        assert!(vcx.update(|_, cx| wb.read(cx).pending_delete_profile().is_none()));
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).profiles().len()), initial_count);
+
+        // Confirming actually deletes the profile
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.request_delete_profile(target.clone(), cx);
+                app.confirm_delete_profile(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).profiles().len() == initial_count)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| wb.read(cx).profiles().len()),
+            initial_count - 1
+        );
+    }
+
+    #[gpui::test]
+    fn connect_modal_preserves_none_database_on_edit_and_whitespace_secrets(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::PostgresConnectInput;
+        use dbgate_gpui::ui::connect_modal::{
+            ConnectModal, initial_database_input_value, non_empty_secret,
+        };
+
+        // Pure helper checks
+        assert_eq!(initial_database_input_value(None), "postgres");
+        assert_eq!(non_empty_secret(""), None);
+        assert_eq!(non_empty_secret("  "), Some("  ".into()));
+        assert_eq!(non_empty_secret(" lead trail "), Some(" lead trail ".into()));
+
+        // Whitespace-padded secrets preserved verbatim across all secret fields
+        let secret_form = ConnectFormData {
+            editing_profile_id: None,
+            name: "Whitespace Secret PG".into(),
+            engine: EngineKind::Postgres,
+            host: "127.0.0.1".into(),
+            port: "5432".into(),
+            database: String::new(),
+            pg_user: "postgres".into(),
+            redis_db: "0".into(),
+            redis_username: String::new(),
+            password: "  pw with spaces  ".into(),
+            folder_id: None,
+            is_production: false,
+            accent_hex: 0x74baff,
+            save_secrets: false,
+            ssl_mode: "require".into(),
+            redis_tls: false,
+            redis_tls_verify: true,
+            ca_cert_path: "/tmp/ca.pem".into(),
+            client_cert_path: "/tmp/cert.pem".into(),
+            client_key_path: "/tmp/key.pem".into(),
+            client_key_password: "  key-pass\t".into(),
+            ssh_enabled: true,
+            ssh_host: "bastion.local".into(),
+            ssh_port: "22".into(),
+            ssh_user: "ubuntu".into(),
+            ssh_auth_mode: SshAuthMode::Password,
+            ssh_private_key_path: "~/.ssh/id_ed25519".into(),
+            ssh_password: " ssh-pass ".into(),
+            ssh_passphrase: "   ".into(),
+            ssh_strict_host_key: true,
+        };
+
+        match build_connect_input(&secret_form).expect("valid form") {
+            ConnectInput::Postgres(PostgresConnectInput::Params {
+                database,
+                password,
+                ssh_tunnel,
+                ssl_certs,
+                ..
+            }) => {
+                assert_eq!(database, None);
+                assert_eq!(password.as_deref(), Some("  pw with spaces  "));
+                let ssh = ssh_tunnel.expect("ssh tunnel");
+                assert_eq!(ssh.password.as_deref(), Some(" ssh-pass "));
+                assert_eq!(ssh.passphrase.as_deref(), Some("   "));
+                let certs = ssl_certs.expect("ssl certs");
+                assert_eq!(certs.client_key_password.as_deref(), Some("  key-pass\t"));
+            }
+            _ => panic!("expected Postgres Params"),
+        }
+
+        let ov = build_connect_secrets_override(&secret_form).expect("secrets override");
+        assert_eq!(ov.password.as_deref(), Some("  pw with spaces  "));
+        assert_eq!(ov.ssh_password.as_deref(), Some(" ssh-pass "));
+        assert_eq!(ov.ssh_passphrase.as_deref(), Some("   "));
+        assert_eq!(ov.client_key_password.as_deref(), Some("  key-pass\t"));
+
+        // Editing an existing PG profile with database: None must NOT default to "postgres"
+        let profile_none_db = SavedProfile::from_core(
+            SavedConnectionProfile {
+                id: "prof-none-db".into(),
+                name: "Default Server DB".into(),
+                engine: EngineKind::Postgres,
+                host: "db.local".into(),
+                port: 5432,
+                database: None,
+                user: Some("alice".into()),
+                ssl_mode: Some("prefer".into()),
+                ssh_tunnel: None,
+                db: None,
+                username: None,
+                tls: None,
+                tls_verify: None,
+                ssl_certs: None,
+                folder_id: None,
+                sort_order: 0,
+                save_secrets: true,
+                has_saved_password: true,
+                has_saved_ssh_password: false,
+                has_saved_ssh_passphrase: false,
+                has_saved_client_key_password: false,
+                updated_at: 0,
+            },
+            None,
+        );
+        assert_eq!(initial_database_input_value(Some(&profile_none_db)), "");
+
+        cx.update(gpui_component::init);
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (edit_modal, vcx) = cx.add_window_view(|window, cx| {
+            ConnectModal::new(
+                backend.clone(),
+                vec![],
+                Some(profile_none_db),
+                window,
+                cx,
+            )
+        });
+        let edit_form = vcx.update(|_, cx| edit_modal.read(cx).current_form_data(cx));
+        assert_eq!(edit_form.database, "");
+        let save_in = build_save_connection_input(&edit_form).expect("valid edit save");
+        match save_in.connect_input {
+            ConnectInput::Postgres(PostgresConnectInput::Params { database, .. }) => {
+                assert_eq!(database, None, "editing database: None profile must preserve None");
+            }
+            _ => panic!("expected Postgres Params"),
+        }
+
+        let (new_modal, vcx_new) = cx.add_window_view(|window, cx| {
+            ConnectModal::new(backend, vec![], None, window, cx)
+        });
+        let new_form = vcx_new.update(|_, cx| new_modal.read(cx).current_form_data(cx));
+        assert_eq!(new_form.database, "postgres");
+    }
+
+    #[gpui::test]
+    fn pg_data_grid_ddl_refresh_reloads_and_distinguishes_bytes_vs_rows_truncation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::pg_data_grid::PgDataGridView;
+
+        // Unit checks on truncation label formatting
+        let zero_bytes =
+            format_page_range_label(0, 0, None, false, true, Some(TruncationReason::Bytes));
+        assert!(zero_bytes.contains("4 MiB 미리보기 용량 한도"));
+        assert_ne!(zero_bytes, "0행");
+
+        let partial_bytes =
+            format_page_range_label(3, 0, None, false, true, Some(TruncationReason::Bytes));
+        assert!(partial_bytes.contains("4 MiB 미리보기 용량 한도"));
+
+        let row_cap =
+            format_page_range_label(5000, 0, None, false, true, Some(TruncationReason::Rows));
+        assert!(row_cap.contains("5,000행 미리보기 한도"));
+
+        let clean_empty = format_page_range_label(0, 0, None, false, false, None);
+        assert_eq!(clean_empty, "0행");
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        harness
+            .zero_row_bytes_truncated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+
+        let (grid, vcx) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).truncation_reason().is_none())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| grid.read(cx).truncation_reason()),
+            Some(TruncationReason::Bytes)
+        );
+
+        // Switch to DDL view -> loads revision 1
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| g.switch_to_ddl_view(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| !grid.read(cx).ddl_text(cx).contains("revision 1"))
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(harness.ddl_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Refresh in DDL view -> invalidates cache and reloads revision 2!
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| g.refresh_current_view(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| !grid.read(cx).ddl_text(cx).contains("revision 2"))
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(harness.ddl_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    fn redis_console_history_redacts_auth_and_hello_auth_credentials(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::{RedisBrowserView, RedisViewMode};
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            RedisBrowserView::new(
+                backend,
+                "conn-prof-cache-redis".into(),
+                0,
+                (0..16).collect(),
+                RedisViewMode::Console,
+                None,
+                window,
+                cx,
+            )
+        });
+
+        let script = "AUTH default supersecret123\nHELLO 3 AUTH \"admin user\" \"top secret\" SETNAME cli";
+        vcx.update(|window, cx| {
+            let ta = view.read(cx).console_input_state();
+            ta.update(cx, |s, cx| s.set_value(script, window, cx));
+            view.update(cx, |v, cx| v.execute_console(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).console_history().is_empty())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let entry = vcx.update(|_, cx| view.read(cx).console_history()[0].clone());
+        assert!(!entry.command.contains("supersecret123"));
+        assert!(!entry.command.contains("admin user"));
+        assert!(!entry.command.contains("top secret"));
+        assert!(!entry.text.contains("supersecret123"));
+        assert!(!entry.text.contains("top secret"));
+        assert_eq!(
+            entry.command,
+            "AUTH [REDACTED] [REDACTED]\nHELLO 3 AUTH [REDACTED] [REDACTED] SETNAME cli"
+        );
     }
 }

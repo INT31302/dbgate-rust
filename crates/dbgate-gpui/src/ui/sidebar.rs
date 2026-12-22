@@ -1,5 +1,6 @@
 use crate::backend::{
     ConnectSession, EngineKind, PgRelation, SavedFolder, SavedProfile, format_ttl_short,
+    normalized_redis_databases,
 };
 use crate::theme::DbGatePalette;
 use gpui::prelude::FluentBuilder as _;
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub enum SidebarEvent {
     OpenNewConnection,
     EditProfile(Box<SavedProfile>),
-    DeleteProfile(String),
+    DeleteProfile(Box<SavedProfile>),
     CreateFolder(String),
     DeleteFolder(String),
     ConnectProfile(String),
@@ -48,6 +49,7 @@ pub struct ConnectionSidebar {
     collapsed_folders: HashSet<String>,
     collapsed_schemas: HashSet<String>,
     connecting_profiles: HashSet<String>,
+    switching_connections: HashSet<String>,
     profile_errors: HashMap<String, String>,
     pg_kind_filter: &'static str,
     search_input: Entity<InputState>,
@@ -92,6 +94,7 @@ impl ConnectionSidebar {
             collapsed_folders: HashSet::new(),
             collapsed_schemas: HashSet::new(),
             connecting_profiles: HashSet::new(),
+            switching_connections: HashSet::new(),
             profile_errors: HashMap::new(),
             pg_kind_filter: "all",
             search_input,
@@ -115,6 +118,15 @@ impl ConnectionSidebar {
 
     pub fn set_sessions(&mut self, sessions: Vec<ConnectSession>, cx: &mut Context<Self>) {
         self.sessions = sessions;
+        cx.notify();
+    }
+
+    pub fn set_switching_connections(
+        &mut self,
+        switching: HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.switching_connections = switching;
         cx.notify();
     }
 
@@ -366,7 +378,7 @@ impl ConnectionSidebar {
             palette.redis_badge_bg
         };
         let pid_connect = pid.to_string();
-        let pid_delete = pid.to_string();
+        let profile_delete = profile.clone();
         let profile_edit = profile.clone();
         let profile_edit_conn = profile.clone();
 
@@ -524,7 +536,9 @@ impl ConnectionSidebar {
                                     .ghost()
                                     .disabled(is_connecting)
                                     .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SidebarEvent::DeleteProfile(pid_delete.clone()));
+                                        cx.emit(SidebarEvent::DeleteProfile(Box::new(
+                                            profile_delete.clone(),
+                                        )));
                                     })),
                             )
                             .child(
@@ -635,6 +649,7 @@ impl ConnectionSidebar {
 
         let conn_db = connection_id.to_string();
         let conn_rel = connection_id.to_string();
+        let is_switching = self.switching_connections.contains(connection_id);
 
         v_flex()
             .gap_1p5()
@@ -650,7 +665,7 @@ impl ConnectionSidebar {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text_muted)
-                            .child("DB"),
+                            .child(if is_switching { "DB (전환 중...)" } else { "DB" }),
                     )
                     .children(databases.iter().map(|db| {
                         let is_curr = db == database;
@@ -661,7 +676,8 @@ impl ConnectionSidebar {
                             .px(px(6.))
                             .py(px(1.))
                             .rounded(px(4.))
-                            .cursor_pointer()
+                            .when(!is_switching, |d| d.cursor_pointer())
+                            .when(is_switching, |d| d.opacity(0.6))
                             .text_size(px(11.))
                             .bg(if is_curr {
                                 palette.control_hover
@@ -683,7 +699,7 @@ impl ConnectionSidebar {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_, _, _, cx| {
-                                    if !is_curr {
+                                    if !is_curr && !is_switching {
                                         cx.emit(SidebarEvent::SwitchDatabase {
                                             connection_id: cid.clone(),
                                             database: db_target.clone(),
@@ -888,55 +904,64 @@ impl ConnectionSidebar {
         let conn_browse = connection_id.to_string();
         let conn_items = connection_id.to_string();
         let conn_db = connection_id.to_string();
+        let is_switching = self.switching_connections.contains(connection_id);
+        let all_dbs = normalized_redis_databases(databases, db_idx);
 
         v_flex()
             .gap_1()
             .pt_1()
-            // Redis DB switcher chips (show first 8 or active + nearby)
+            // Redis DB switcher chips (renders every database including db8+ and current_db)
             .child(
-                h_flex()
-                    .gap(px(3.))
-                    .flex_wrap()
-                    .items_center()
-                    .children(databases.iter().take(8).map(|&db| {
-                        let is_curr = db == db_idx;
-                        let cid = conn_db.clone();
-                        div()
-                            .id(SharedString::from(format!("rd-db-{cid}-{db}")))
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .text_size(px(10.))
-                            .bg(if is_curr {
-                                palette.redis_badge_bg
-                            } else {
-                                palette.canvas
-                            })
-                            .border_1()
-                            .border_color(if is_curr {
-                                palette.redis_color
-                            } else {
-                                palette.line
-                            })
-                            .text_color(if is_curr {
-                                palette.redis_color
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(format!("db{db}"))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, cx| {
-                                    if !is_curr {
-                                        cx.emit(SidebarEvent::SwitchDatabase {
-                                            connection_id: cid.clone(),
-                                            database: db.to_string(),
-                                        });
-                                    }
-                                }),
-                            )
-                    })),
+                div()
+                    .id(SharedString::from(format!("rd-db-strip-{connection_id}")))
+                    .max_h(px(88.))
+                    .overflow_y_scroll()
+                    .child(
+                        h_flex()
+                            .gap(px(3.))
+                            .flex_wrap()
+                            .items_center()
+                            .children(all_dbs.into_iter().map(|db| {
+                                let is_curr = db == db_idx;
+                                let cid = conn_db.clone();
+                                div()
+                                    .id(SharedString::from(format!("rd-db-{cid}-{db}")))
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .when(!is_switching, |d| d.cursor_pointer())
+                                    .when(is_switching, |d| d.opacity(0.6))
+                                    .text_size(px(10.))
+                                    .bg(if is_curr {
+                                        palette.redis_badge_bg
+                                    } else {
+                                        palette.canvas
+                                    })
+                                    .border_1()
+                                    .border_color(if is_curr {
+                                        palette.redis_color
+                                    } else {
+                                        palette.line
+                                    })
+                                    .text_color(if is_curr {
+                                        palette.redis_color
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .child(format!("db{db}"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            if !is_curr && !is_switching {
+                                                cx.emit(SidebarEvent::SwitchDatabase {
+                                                    connection_id: cid.clone(),
+                                                    database: db.to_string(),
+                                                });
+                                            }
+                                        }),
+                                    )
+                            })),
+                    ),
             )
             .child(
                 h_flex()

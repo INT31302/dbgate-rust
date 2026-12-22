@@ -54,6 +54,16 @@ const COUNT_50K_PRESET: &str = r#"-- 50,000건 주문 테이블 전체 건수 �
 SELECT COUNT(*) AS total_orders
 FROM public.orders;"#;
 
+/// Returns the selected text when it contains non-whitespace characters, or falls back to
+/// the full editor buffer.
+pub fn resolve_execution_text(full_text: &str, selected_text: &str) -> String {
+    if !selected_text.trim().is_empty() {
+        selected_text.to_owned()
+    } else {
+        full_text.to_owned()
+    }
+}
+
 pub struct QueryResultDelegate {
     columns: Vec<Column>,
     rows: Vec<Vec<Option<String>>>,
@@ -65,6 +75,11 @@ impl QueryResultDelegate {
             columns: Vec::new(),
             rows: Vec::new(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.columns.clear();
+        self.rows.clear();
     }
 
     fn set_result(&mut self, qr: &PgQueryResult) {
@@ -248,6 +263,10 @@ pub struct PgSqlEditorView {
     has_result: bool,
     running: bool,
     exporting: bool,
+    db_switching: bool,
+    disconnected: bool,
+    request_seq: u64,
+    session_generation: u64,
     status_notice: Option<String>,
     error_message: Option<String>,
     ime_probe_note: Option<(String, bool)>,
@@ -302,6 +321,10 @@ impl PgSqlEditorView {
             has_result: false,
             running: false,
             exporting: false,
+            db_switching: false,
+            disconnected: false,
+            request_seq: 0,
+            session_generation: 0,
             status_notice: None,
             error_message: None,
             ime_probe_note: None,
@@ -314,14 +337,123 @@ impl PgSqlEditorView {
         view
     }
 
+    pub fn sql_editor_state(&self) -> Entity<EditorState> {
+        self.sql_input.clone()
+    }
+
+    pub fn sql_text(&self, cx: &App) -> String {
+        self.sql_input.read(cx).value().to_string()
+    }
+
+    pub fn active_sql_to_execute(&self, cx: &App) -> String {
+        let state = self.sql_input.read(cx);
+        let full = state.value();
+        let selected = state.selected_value();
+        resolve_execution_text(&full, &selected)
+    }
+
+    pub fn has_result(&self) -> bool {
+        self.has_result && self.last_result.is_some()
+    }
+
+    pub fn last_summary(&self) -> Option<&str> {
+        self.last_summary.as_deref()
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected
+    }
+
+    pub fn is_db_switching(&self) -> bool {
+        self.db_switching
+    }
+
+    fn clear_result(&mut self, cx: &mut Context<Self>) {
+        self.last_result = None;
+        self.last_summary = None;
+        self.last_elapsed_ms = None;
+        self.has_result = false;
+        self.status_notice = None;
+        self.result_table.update(cx, |table, cx| {
+            table.delegate_mut().clear();
+            table.refresh(cx);
+            cx.notify();
+        });
+    }
+
+    pub fn set_db_switching(
+        &mut self,
+        switching: bool,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.db_switching = switching;
+        self.session_generation = generation;
+        if switching {
+            self.request_seq = self.request_seq.wrapping_add(1);
+            self.running = false;
+        }
+        cx.notify();
+    }
+
+    pub fn on_database_switched(
+        &mut self,
+        target_label: String,
+        is_production: bool,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.target_label = target_label;
+        self.is_production = is_production;
+        self.session_generation = generation;
+        self.db_switching = false;
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.running = false;
+        self.error_message = None;
+        self.clear_result(cx);
+        cx.notify();
+    }
+
     pub fn set_target_label(
         &mut self,
         target_label: String,
         is_production: bool,
         cx: &mut Context<Self>,
     ) {
+        let next_gen = self.session_generation.wrapping_add(1);
+        self.on_database_switched(target_label, is_production, next_gen, cx);
+    }
+
+    /// Marks the editor disconnected without destroying the user's SQL buffer.
+    pub fn mark_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.disconnected = true;
+        self.db_switching = false;
+        self.running = false;
+        self.request_seq = self.request_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Rebinds a preserved SQL editor tab to a newly connected session without auto-executing.
+    pub fn reconnect_to_session(
+        &mut self,
+        connection_id: String,
+        target_label: String,
+        is_production: bool,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection_id = connection_id;
         self.target_label = target_label;
         self.is_production = is_production;
+        self.disconnected = false;
+        self.db_switching = false;
+        self.running = false;
+        self.session_generation = generation;
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.error_message = None;
+        self.clear_result(cx);
+        self.status_notice =
+            Some("다시 연결되었습니다. 준비되면 ⌘Enter 또는 실행 버튼으로 수동 실행하세요.".into());
         cx.notify();
     }
 
@@ -340,13 +472,16 @@ impl PgSqlEditorView {
     }
 
     pub fn execute_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || self.db_switching || self.disconnected {
             return;
         }
-        let sql = self.sql_input.read(cx).value().to_string();
+        let sql = self.active_sql_to_execute(cx);
+        self.request_seq = self.request_seq.wrapping_add(1);
+        let req_seq = self.request_seq;
+        let expected_gen = self.session_generation;
         self.running = true;
         self.error_message = None;
-        self.status_notice = None;
+        self.clear_result(cx);
 
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
@@ -355,6 +490,9 @@ impl PgSqlEditorView {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |view, _, cx| {
+                if view.request_seq != req_seq || view.session_generation != expected_gen {
+                    return;
+                }
                 view.running = false;
                 match res {
                     Ok(qr) => {
@@ -375,6 +513,7 @@ impl PgSqlEditorView {
                         view.last_result = Some(qr);
                     }
                     Err(err) => {
+                        view.clear_result(cx);
                         view.error_message = Some(format!("SQL 실행 오류: {}", err.message));
                         cx.emit(PgSqlEditorEvent::BackendError {
                             connection_id: view.connection_id.clone(),
@@ -441,17 +580,20 @@ impl Render for PgSqlEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
         let is_mock = self.backend.is_mock();
-        let (cursor_pos, char_count, byte_count, marked_range) =
+        let (cursor_pos, char_count, byte_count, marked_range, has_selection) =
             self.sql_input.update(cx, |input, cx| {
                 let val = input.value();
+                let sel = input.selected_value();
                 (
                     input.cursor_position(),
                     val.chars().count(),
                     val.len(),
                     input.marked_text_range(window, cx),
+                    !sel.trim().is_empty(),
                 )
             });
         let is_composing = marked_range.is_some();
+        let run_disabled = self.running || self.db_switching || self.disconnected;
 
         v_flex()
             .size_full()
@@ -573,6 +715,32 @@ impl Render for PgSqlEditorView {
                                                                 palette.line
                                                             })
                                                             .text_xs()
+                                                            .when(self.disconnected, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .text_color(palette.prod_fg)
+                                                                        .font_weight(
+                                                                            FontWeight::BOLD,
+                                                                        )
+                                                                        .child("연결 끊김 ·"),
+                                                                )
+                                                            })
+                                                            .when(
+                                                                !self.disconnected
+                                                                    && self.db_switching,
+                                                                |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .text_color(
+                                                                                palette.dirty_fg,
+                                                                            )
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .child("DB 전환 중 ·"),
+                                                                    )
+                                                                },
+                                                            )
                                                             .when(self.is_production, |row| {
                                                                 row.child(
                                                                     div()
@@ -595,12 +763,18 @@ impl Render for PgSqlEditorView {
                                                         Button::new("run-sql-btn")
                                                             .label(if self.running {
                                                                 "실행 중..."
+                                                            } else if self.db_switching {
+                                                                "전환 중..."
+                                                            } else if self.disconnected {
+                                                                "연결 끊김"
+                                                            } else if has_selection {
+                                                                "▶ 선택 실행"
                                                             } else {
                                                                 "▶ 실행"
                                                             })
                                                             .xsmall()
                                                             .primary()
-                                                            .disabled(self.running)
+                                                            .disabled(run_disabled)
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
                                                                     this.execute_sql(window, cx);
@@ -609,6 +783,19 @@ impl Render for PgSqlEditorView {
                                                     ),
                                             ),
                                     )
+                                    .when(self.disconnected, |pane| {
+                                        pane.child(
+                                            div()
+                                                .px_3()
+                                                .py_1p5()
+                                                .bg(palette.prod_bg)
+                                                .border_b_1()
+                                                .border_color(palette.prod_fg.opacity(0.4))
+                                                .text_xs()
+                                                .text_color(palette.prod_fg)
+                                                .child("서버 연결이 끊어졌습니다. 작성한 SQL 내용은 안전하게 보존됩니다. 좌측 탐색기에서 다시 연결한 뒤 수동으로 재실행하세요."),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_1()

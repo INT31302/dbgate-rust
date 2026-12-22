@@ -76,11 +76,32 @@ fn non_empty_opt(raw: &str) -> Option<String> {
     }
 }
 
+/// Preserves leading and trailing whitespace verbatim in secret inputs (passwords, passphrases).
+pub fn non_empty_secret(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+/// Computes the initial value for the PostgreSQL database field.
+///
+/// Editing an existing profile preserves `database: None` as an empty string (`""`) so saving
+/// does not silently overwrite an unset database with `"postgres"`. Brand-new profiles prefill
+/// `"postgres"` as a convenient default.
+pub fn initial_database_input_value(editing: Option<&SavedProfile>) -> String {
+    match editing {
+        Some(profile) => profile.profile.database.clone().unwrap_or_default(),
+        None => "postgres".into(),
+    }
+}
+
 fn build_ssl_certs(form: &ConnectFormData) -> Option<SslCertConfig> {
     let ca_cert_path = non_empty_opt(&form.ca_cert_path);
     let client_cert_path = non_empty_opt(&form.client_cert_path);
     let client_key_path = non_empty_opt(&form.client_key_path);
-    let client_key_password = non_empty_opt(&form.client_key_password);
+    let client_key_password = non_empty_secret(&form.client_key_password);
     if ca_cert_path.is_none()
         && client_cert_path.is_none()
         && client_key_path.is_none()
@@ -127,9 +148,9 @@ fn build_ssh_tunnel(form: &ConnectFormData) -> Result<Option<SshTunnelConfig>, S
         port,
         user: user.to_owned(),
         auth_mode: form.ssh_auth_mode,
-        password: non_empty_opt(&form.ssh_password),
+        password: non_empty_secret(&form.ssh_password),
         private_key_path: non_empty_opt(&form.ssh_private_key_path),
-        passphrase: non_empty_opt(&form.ssh_passphrase),
+        passphrase: non_empty_secret(&form.ssh_passphrase),
         strict_host_key_check: Some(form.ssh_strict_host_key),
     }))
 }
@@ -160,11 +181,7 @@ pub fn build_connect_input(form: &ConnectFormData) -> Result<ConnectInput, Strin
 
     let ssh_tunnel = build_ssh_tunnel(form)?;
     let ssl_certs = build_ssl_certs(form);
-    let password = if form.password.is_empty() {
-        None
-    } else {
-        Some(form.password.clone())
-    };
+    let password = non_empty_secret(&form.password);
 
     match form.engine {
         EngineKind::Postgres => {
@@ -215,22 +232,18 @@ pub fn build_connect_input(form: &ConnectFormData) -> Result<ConnectInput, Strin
 /// Extracts non-empty ephemeral secrets from the form so `connect_saved_connection`
 /// works even when `save_secrets == false` (keychain persistence disabled).
 pub fn build_connect_secrets_override(form: &ConnectFormData) -> Option<ConnectSecretsOverride> {
-    let password = if form.password.is_empty() {
-        None
-    } else {
-        Some(form.password.clone())
-    };
+    let password = non_empty_secret(&form.password);
     let ssh_password = if form.ssh_enabled {
-        non_empty_opt(&form.ssh_password)
+        non_empty_secret(&form.ssh_password)
     } else {
         None
     };
     let ssh_passphrase = if form.ssh_enabled {
-        non_empty_opt(&form.ssh_passphrase)
+        non_empty_secret(&form.ssh_passphrase)
     } else {
         None
     };
-    let client_key_password = non_empty_opt(&form.client_key_password);
+    let client_key_password = non_empty_secret(&form.client_key_password);
     if password.is_none()
         && ssh_password.is_none()
         && ssh_passphrase.is_none()
@@ -341,10 +354,7 @@ impl ConnectModal {
             .as_ref()
             .map(|p| p.profile.port.to_string())
             .unwrap_or(default_port);
-        let init_db = editing
-            .as_ref()
-            .and_then(|p| p.profile.database.clone())
-            .unwrap_or_else(|| "postgres".into());
+        let init_db = initial_database_input_value(editing.as_ref());
         let init_pg_user = editing
             .as_ref()
             .and_then(|p| p.profile.user.clone())
@@ -561,6 +571,10 @@ impl ConnectModal {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    pub fn current_form_data(&self, cx: &App) -> ConnectFormData {
+        self.snapshot_form(cx)
     }
 
     /// Returns `true` if any text input inside the modal currently has an active IME preedit

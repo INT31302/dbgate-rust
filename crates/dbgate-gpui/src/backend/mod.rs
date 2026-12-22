@@ -404,6 +404,7 @@ pub struct RedisCommandOutput {
     pub truncated: bool,
     pub truncation_reason: Option<TruncationReason>,
     pub command_count: usize,
+    pub current_db: Option<i64>,
     pub elapsed_ms: u64,
 }
 
@@ -523,5 +524,256 @@ pub fn format_ttl_full(ttl: Option<i64>) -> String {
         Some(s) if s < 60 => format!("TTL {s}초"),
         Some(s) if s < 3600 => format!("TTL {}분 {}초", s / 60, s % 60),
         Some(s) => format!("TTL {}시간 {}분", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// Normalizes a Redis database list so all reported databases are preserved in sorted order
+/// and `current_db` is always included even if it falls outside the default list.
+pub fn normalized_redis_databases(databases: &[i64], current_db: i64) -> Vec<i64> {
+    let mut out: Vec<i64> = if databases.is_empty() {
+        (0..16).collect()
+    } else {
+        databases.to_vec()
+    };
+    if !out.contains(&current_db) {
+        out.push(current_db);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[derive(Debug, Clone)]
+struct RedisTokenSpan {
+    start: usize,
+    end: usize,
+    unquoted: String,
+}
+
+fn tokenize_redis_line(line: &str) -> Vec<RedisTokenSpan> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let mut unquoted = String::new();
+            while i < len {
+                let b = bytes[i];
+                if b == b'\\' && i + 1 < len {
+                    let next = bytes[i + 1];
+                    match next {
+                        b'n' => unquoted.push('\n'),
+                        b'r' => unquoted.push('\r'),
+                        b't' => unquoted.push('\t'),
+                        _ => unquoted.push(next as char),
+                    }
+                    i += 2;
+                } else if b == quote {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = line[i..].chars().next().unwrap();
+                    unquoted.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            tokens.push(RedisTokenSpan {
+                start,
+                end: i,
+                unquoted,
+            });
+        } else {
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                let ch = line[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            tokens.push(RedisTokenSpan {
+                start,
+                end: i,
+                unquoted: line[start..i].to_owned(),
+            });
+        }
+    }
+    tokens
+}
+
+/// Masks credentials in single-line and multi-line Redis `AUTH` and `HELLO ... AUTH ...`
+/// commands (case-insensitive, supporting quoted arguments) before storing or rendering
+/// commands in console history.
+pub fn sanitize_redis_command_for_history(script: &str) -> String {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut sanitized_lines = Vec::new();
+    for raw_line in trimmed.lines() {
+        let line_trimmed = raw_line.trim_start();
+        if line_trimmed.is_empty()
+            || line_trimmed.starts_with('#')
+            || line_trimmed.starts_with("//")
+        {
+            sanitized_lines.push(raw_line.to_owned());
+            continue;
+        }
+
+        let tokens = tokenize_redis_line(raw_line);
+        if tokens.is_empty() {
+            sanitized_lines.push(raw_line.to_owned());
+            continue;
+        }
+
+        let mut redact_indices: Vec<usize> = Vec::new();
+        let verb = tokens[0].unquoted.to_ascii_uppercase();
+        match verb.as_str() {
+            "AUTH" => {
+                for idx in 1..tokens.len() {
+                    redact_indices.push(idx);
+                }
+            }
+            "HELLO" => {
+                let mut idx = 1;
+                while idx < tokens.len() {
+                    if tokens[idx].unquoted.eq_ignore_ascii_case("AUTH") {
+                        if idx + 1 < tokens.len() {
+                            redact_indices.push(idx + 1);
+                        }
+                        if idx + 2 < tokens.len() {
+                            redact_indices.push(idx + 2);
+                        }
+                        idx += 3;
+                    } else if tokens[idx].unquoted.eq_ignore_ascii_case("SETNAME") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if redact_indices.is_empty() {
+            sanitized_lines.push(raw_line.to_owned());
+        } else {
+            let mut rebuilt = String::with_capacity(raw_line.len());
+            let mut cursor = 0usize;
+            for idx in redact_indices {
+                let span = &tokens[idx];
+                rebuilt.push_str(&raw_line[cursor..span.start]);
+                rebuilt.push_str("[REDACTED]");
+                cursor = span.end;
+            }
+            rebuilt.push_str(&raw_line[cursor..]);
+            sanitized_lines.push(rebuilt);
+        }
+    }
+
+    sanitized_lines.join("\n")
+}
+
+/// Detects the final target DB index if a Redis command script contains one or more
+/// `SELECT <db>` statements (case-insensitive, supporting quoted integers and multi-line scripts).
+pub fn detect_redis_select_db(script: &str) -> Option<i64> {
+    let mut selected_db = None;
+    for raw_line in script.lines() {
+        let line_trimmed = raw_line.trim();
+        if line_trimmed.is_empty()
+            || line_trimmed.starts_with('#')
+            || line_trimmed.starts_with("//")
+        {
+            continue;
+        }
+        let tokens = tokenize_redis_line(line_trimmed);
+        if tokens.len() == 2
+            && tokens[0].unquoted.eq_ignore_ascii_case("SELECT")
+            && let Ok(db) = tokens[1].unquoted.parse::<i64>()
+            && db >= 0
+        {
+            selected_db = Some(db);
+        }
+    }
+    selected_db
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_redis_command_masks_auth_and_hello_auth_variants() {
+        assert_eq!(
+            sanitize_redis_command_for_history("AUTH s3cr3t"),
+            "AUTH [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history("auth default s3cr3t"),
+            "auth [REDACTED] [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history(r#"AUTH "admin user" "my \"quoted\" pass""#),
+            "AUTH [REDACTED] [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history("AUTH 'single quoted secret'"),
+            "AUTH [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history("HELLO 3 AUTH default topsecret SETNAME dbgate"),
+            "HELLO 3 AUTH [REDACTED] [REDACTED] SETNAME dbgate"
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history(
+                r#"hello 3 SETNAME AUTH auth "alice" "p@ss word""#
+            ),
+            "hello 3 SETNAME AUTH auth [REDACTED] [REDACTED]"
+        );
+        assert_eq!(sanitize_redis_command_for_history("HELLO 3"), "HELLO 3");
+        assert_eq!(
+            sanitize_redis_command_for_history("GET auth"),
+            "GET auth"
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history("SET auth_key my_value"),
+            "SET auth_key my_value"
+        );
+
+        let multi = "PING\nAUTH supersecret\nSELECT 2\nHELLO 3 AUTH admin \"p@ss 123\" SETNAME cli\nGET foo";
+        let sanitized = sanitize_redis_command_for_history(multi);
+        assert!(!sanitized.contains("supersecret"));
+        assert!(!sanitized.contains("admin"));
+        assert!(!sanitized.contains("p@ss 123"));
+        assert_eq!(
+            sanitized,
+            "PING\nAUTH [REDACTED]\nSELECT 2\nHELLO 3 AUTH [REDACTED] [REDACTED] SETNAME cli\nGET foo"
+        );
+    }
+
+    #[test]
+    fn detect_redis_select_db_handles_single_multiline_and_quoted_args() {
+        assert_eq!(detect_redis_select_db("PING"), None);
+        assert_eq!(detect_redis_select_db("SELECT 3"), Some(3));
+        assert_eq!(detect_redis_select_db("select \"12\""), Some(12));
+        assert_eq!(detect_redis_select_db("SELECT -1"), None);
+        assert_eq!(detect_redis_select_db("SELECT 1\nSET a b\nSELECT 9"), Some(9));
+    }
+
+    #[test]
+    fn normalized_redis_databases_preserves_all_dbs_and_active_out_of_range_db() {
+        assert_eq!(normalized_redis_databases(&[], 0), (0..16).collect::<Vec<_>>());
+        let with_high = normalized_redis_databases(&(0..16).collect::<Vec<_>>(), 20);
+        assert_eq!(with_high.len(), 17);
+        assert!(with_high.contains(&15));
+        assert!(with_high.contains(&20));
     }
 }

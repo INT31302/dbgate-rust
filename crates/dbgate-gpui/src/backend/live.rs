@@ -4,12 +4,15 @@ use dbgate_core::{
     RedisKeyPreview,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 const MAX_CORE_TABLE_LIMIT: usize = 5000;
 const APPEARANCE_FILE_NAME: &str = "appearance.json";
+static APPEARANCE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub(crate) struct SessionMeta {
@@ -17,6 +20,8 @@ pub(crate) struct SessionMeta {
     pub profile_name: String,
     pub is_production: bool,
     pub accent_hex: u32,
+    pub expected_pg_database: Option<String>,
+    pub expected_redis_db: Option<i64>,
 }
 
 /// Production live backend wrapping [`dbgate_core::DbGateService`].
@@ -27,6 +32,7 @@ pub struct CoreBackend {
     service: DbGateService,
     session_meta: RwLock<HashMap<String, SessionMeta>>,
     appearances: RwLock<HashMap<String, ProfileAppearance>>,
+    appearance_io_lock: Mutex<()>,
 }
 
 impl Default for CoreBackend {
@@ -48,6 +54,7 @@ impl CoreBackend {
             service,
             session_meta: RwLock::new(HashMap::new()),
             appearances: RwLock::new(initial_appearances),
+            appearance_io_lock: Mutex::new(()),
         }
     }
 
@@ -55,14 +62,19 @@ impl CoreBackend {
         &self.service
     }
 
-    fn appearance_file_path(service: &DbGateService) -> Option<PathBuf> {
-        let profiles_path = service.resolve_profiles_path().ok()?;
-        let parent = profiles_path.parent()?;
-        Some(parent.join(APPEARANCE_FILE_NAME))
+    fn appearance_file_path(service: &DbGateService) -> BackendResult<PathBuf> {
+        let profiles_path = service.resolve_profiles_path()?;
+        let parent = profiles_path.parent().ok_or_else(|| {
+            CommandError::validation(
+                "표시 설정(appearance.json) 저장 디렉터리를 확인할 수 없습니다.",
+                false,
+            )
+        })?;
+        Ok(parent.join(APPEARANCE_FILE_NAME))
     }
 
     fn load_appearances_sync(service: &DbGateService) -> HashMap<String, ProfileAppearance> {
-        let Some(path) = Self::appearance_file_path(service) else {
+        let Ok(path) = Self::appearance_file_path(service) else {
             return HashMap::new();
         };
         let Ok(raw) = std::fs::read_to_string(path) else {
@@ -71,21 +83,25 @@ impl CoreBackend {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
-    async fn persist_appearances(&self) {
-        let Some(path) = Self::appearance_file_path(&self.service) else {
-            return;
-        };
-        let snapshot = self.appearances.read().await.clone();
-        let Ok(json) = serde_json::to_string_pretty(&snapshot) else {
-            return;
-        };
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(path, json);
-        })
-        .await;
+    async fn persist_appearances_snapshot(
+        &self,
+        snapshot: &HashMap<String, ProfileAppearance>,
+    ) -> BackendResult<()> {
+        let path = Self::appearance_file_path(&self.service)?;
+        let json = serde_json::to_string_pretty(snapshot).map_err(|err| {
+            CommandError::validation(
+                format!("프로필 표시 설정 직렬화에 실패했습니다: {err}"),
+                false,
+            )
+        })?;
+        tokio::task::spawn_blocking(move || write_atomic_file(&path, json.as_bytes()))
+            .await
+            .map_err(|err| {
+                CommandError::validation(
+                    format!("프로필 표시 설정 저장 작업이 중단되었습니다: {err}"),
+                    false,
+                )
+            })?
     }
 
     async fn prune_if_disconnected<T>(&self, connection_id: &str, result: &BackendResult<T>) {
@@ -95,6 +111,146 @@ impl CoreBackend {
             self.session_meta.write().await.remove(connection_id);
         }
     }
+
+    // Clean service-call boundaries for per-session expected DB enforcement.
+    async fn execute_in_service(
+        &self,
+        connection_id: &str,
+        _expected_database: Option<&str>,
+        sql: &str,
+    ) -> BackendResult<QueryResult> {
+        self.service.execute(connection_id, sql).await
+    }
+
+    async fn pg_get_ddl_in_service(
+        &self,
+        connection_id: &str,
+        _expected_database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> BackendResult<dbgate_core::PgDdlResponse> {
+        self.service.pg_get_ddl(connection_id, schema, table).await
+    }
+
+    async fn pg_load_table_data_in_service(
+        &self,
+        connection_id: &str,
+        _expected_database: Option<&str>,
+        schema: &str,
+        table: &str,
+        opts: &PgTableDataQueryOptions,
+    ) -> BackendResult<PgTableDataResponse> {
+        self.service
+            .pg_load_table_data(connection_id, schema, table, opts)
+            .await
+    }
+
+    async fn pg_apply_table_changes_in_service(
+        &self,
+        connection_id: &str,
+        _expected_database: Option<&str>,
+        changes: &PgTableChangesInput,
+    ) -> BackendResult<PgApplyChangesResult> {
+        self.service
+            .pg_apply_table_changes(connection_id, changes)
+            .await
+    }
+
+    async fn redis_scan_in_service(
+        &self,
+        connection_id: &str,
+        _expected_db: Option<i64>,
+        pattern: Option<&str>,
+        cursor: Option<u64>,
+        count: Option<usize>,
+    ) -> BackendResult<dbgate_core::RedisScanResponse> {
+        self.service
+            .redis_scan(connection_id, pattern, cursor, count)
+            .await
+    }
+
+    async fn redis_get_in_service(
+        &self,
+        connection_id: &str,
+        _expected_db: Option<i64>,
+        key: &str,
+    ) -> BackendResult<RedisKeyPreview> {
+        self.service.redis_get(connection_id, key).await
+    }
+
+    async fn redis_mutate_key_in_service(
+        &self,
+        connection_id: &str,
+        _expected_db: Option<i64>,
+        mutation: &RedisKeyMutationInput,
+    ) -> BackendResult<RedisKeyPreview> {
+        self.service.redis_mutate_key(connection_id, mutation).await
+    }
+
+    async fn redis_execute_in_service(
+        &self,
+        connection_id: &str,
+        _expected_db: Option<i64>,
+        command: &str,
+    ) -> BackendResult<RedisCommandResult> {
+        self.service.redis_execute(connection_id, command).await
+    }
+}
+
+pub(crate) fn write_atomic_file(path: &Path, contents: &[u8]) -> BackendResult<()> {
+    let parent = path.parent().ok_or_else(|| {
+        CommandError::validation(
+            format!("파일 저장 경로의 상위 디렉터리를 확인할 수 없습니다: {}", path.display()),
+            false,
+        )
+    })?;
+    std::fs::create_dir_all(parent).map_err(|err| {
+        CommandError::validation(
+            format!(
+                "설정 디렉터리({})를 생성하지 못했습니다: {err}",
+                parent.display()
+            ),
+            false,
+        )
+    })?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(APPEARANCE_FILE_NAME);
+    let seq = APPEARANCE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CommandError::validation(
+            format!("표시 설정 임시 파일 저장에 실패했습니다: {err}"),
+            false,
+        ));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CommandError::validation(
+            format!(
+                "표시 설정 파일({})을 원자적으로 교체하지 못했습니다: {err}",
+                path.display()
+            ),
+            false,
+        ));
+    }
+
+    Ok(())
 }
 
 pub(crate) fn derive_connect_label(resp: &ConnectResponse, override_label: Option<&str>) -> String {
@@ -310,7 +466,7 @@ pub(crate) fn convert_redis_command_result(
     elapsed_ms: u64,
 ) -> RedisCommandOutput {
     RedisCommandOutput {
-        command: command.trim().to_owned(),
+        command: sanitize_redis_command_for_history(command),
         kind: result.kind,
         text: result.formatted,
         rows: result.rows,
@@ -319,6 +475,7 @@ pub(crate) fn convert_redis_command_result(
         truncated: result.truncated,
         truncation_reason: result.truncation_reason,
         command_count: result.command_count,
+        current_db: detect_redis_select_db(command),
         elapsed_ms,
     }
 }
@@ -350,8 +507,16 @@ impl DbGateBackend for CoreBackend {
 
     async fn delete_saved_connection(&self, profile_id: &str) -> BackendResult<()> {
         self.service.delete_saved_connection(profile_id).await?;
-        self.appearances.write().await.remove(profile_id);
-        self.persist_appearances().await;
+        let _io_guard = self.appearance_io_lock.lock().await;
+        let next_snapshot = {
+            let mut map = self.appearances.read().await.clone();
+            if map.remove(profile_id).is_none() {
+                return Ok(());
+            }
+            map
+        };
+        self.persist_appearances_snapshot(&next_snapshot).await?;
+        *self.appearances.write().await = next_snapshot;
         Ok(())
     }
 
@@ -408,10 +573,14 @@ impl DbGateBackend for CoreBackend {
                 false,
             ));
         }
-        self.appearances
-            .write()
-            .await
-            .insert(trimmed.to_owned(), appearance);
+        let _io_guard = self.appearance_io_lock.lock().await;
+        let next_snapshot = {
+            let mut map = self.appearances.read().await.clone();
+            map.insert(trimmed.to_owned(), appearance);
+            map
+        };
+        self.persist_appearances_snapshot(&next_snapshot).await?;
+        *self.appearances.write().await = next_snapshot;
         // Also update any live session bound to this profile.
         {
             let mut metas = self.session_meta.write().await;
@@ -422,7 +591,6 @@ impl DbGateBackend for CoreBackend {
                 }
             }
         }
-        self.persist_appearances().await;
         Ok(())
     }
 
@@ -438,11 +606,17 @@ impl DbGateBackend for CoreBackend {
         };
         let resp = self.service.connect(&input).await?;
         let app = appearance.unwrap_or_else(|| ProfileAppearance::default_for(engine));
+        let (expected_pg_database, expected_redis_db) = match &resp {
+            ConnectResponse::Postgres { info, .. } => (Some(info.database.clone()), None),
+            ConnectResponse::Redis { info, .. } => (None, Some(info.db)),
+        };
         let meta = SessionMeta {
             profile_id: None,
             profile_name: derive_connect_label(&resp, label.as_deref()),
             is_production: app.is_production,
             accent_hex: app.accent_hex,
+            expected_pg_database,
+            expected_redis_db,
         };
         let session = convert_connect_response(resp, &meta);
         self.session_meta
@@ -489,12 +663,18 @@ impl DbGateBackend for CoreBackend {
             .as_ref()
             .map(|p| p.name.clone())
             .unwrap_or_else(|| derive_connect_label(&resp, None));
+        let (expected_pg_database, expected_redis_db) = match &resp {
+            ConnectResponse::Postgres { info, .. } => (Some(info.database.clone()), None),
+            ConnectResponse::Redis { info, .. } => (None, Some(info.db)),
+        };
 
         let meta = SessionMeta {
             profile_id: Some(profile_id.to_owned()),
             profile_name,
             is_production: app.is_production,
             accent_hex: app.accent_hex,
+            expected_pg_database,
+            expected_redis_db,
         };
         let session = convert_connect_response(resp, &meta);
         self.session_meta
@@ -533,7 +713,11 @@ impl DbGateBackend for CoreBackend {
             ConnectResponse::Postgres { .. } => EngineKind::Postgres,
             ConnectResponse::Redis { .. } => EngineKind::Redis,
         };
-        let meta = self
+        let (expected_pg_database, expected_redis_db) = match &resp {
+            ConnectResponse::Postgres { info, .. } => (Some(info.database.clone()), None),
+            ConnectResponse::Redis { info, .. } => (None, Some(info.db)),
+        };
+        let mut meta = self
             .session_meta
             .read()
             .await
@@ -546,14 +730,30 @@ impl DbGateBackend for CoreBackend {
                     profile_name: derive_connect_label(&resp, None),
                     is_production: app.is_production,
                     accent_hex: app.accent_hex,
+                    expected_pg_database: None,
+                    expected_redis_db: None,
                 }
             });
+        meta.expected_pg_database = expected_pg_database;
+        meta.expected_redis_db = expected_redis_db;
+        self.session_meta
+            .write()
+            .await
+            .insert(connection_id.to_owned(), meta.clone());
         Ok(convert_connect_response(resp, &meta))
     }
 
     async fn execute(&self, connection_id: &str, sql: &str) -> BackendResult<PgQueryResult> {
         let started = Instant::now();
-        let res = self.service.execute(connection_id, sql).await;
+        let expected_db = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .and_then(|m| m.expected_pg_database.clone());
+        let res = self
+            .execute_in_service(connection_id, expected_db.as_deref(), sql)
+            .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let qr = res?;
         Ok(convert_pg_query_result(qr, started.elapsed().as_millis() as u64))
@@ -566,7 +766,15 @@ impl DbGateBackend for CoreBackend {
         table: &str,
     ) -> BackendResult<PgDdl> {
         let started = Instant::now();
-        let res = self.service.pg_get_ddl(connection_id, schema, table).await;
+        let expected_db = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .and_then(|m| m.expected_pg_database.clone());
+        let res = self
+            .pg_get_ddl_in_service(connection_id, expected_db.as_deref(), schema, table)
+            .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let ddl = res?;
         Ok(PgDdl {
@@ -597,9 +805,20 @@ impl DbGateBackend for CoreBackend {
             filters: options.filters,
             sort: options.sort,
         };
+        let expected_db = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .and_then(|m| m.expected_pg_database.clone());
         let res = self
-            .service
-            .pg_load_table_data(connection_id, schema, table, &core_opts)
+            .pg_load_table_data_in_service(
+                connection_id,
+                expected_db.as_deref(),
+                schema,
+                table,
+                &core_opts,
+            )
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let resp = res?;
@@ -617,9 +836,14 @@ impl DbGateBackend for CoreBackend {
         changes: PgTableChangesInput,
     ) -> BackendResult<PgApplyResult> {
         let started = Instant::now();
+        let expected_db = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .and_then(|m| m.expected_pg_database.clone());
         let res = self
-            .service
-            .pg_apply_table_changes(connection_id, &changes)
+            .pg_apply_table_changes_in_service(connection_id, expected_db.as_deref(), &changes)
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let applied = res?;
@@ -639,9 +863,14 @@ impl DbGateBackend for CoreBackend {
         count: Option<usize>,
     ) -> BackendResult<RedisScanPage> {
         let started = Instant::now();
+        let expected_db = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .and_then(|m| m.expected_redis_db);
         let res = self
-            .service
-            .redis_scan(connection_id, pattern, cursor, count)
+            .redis_scan_in_service(connection_id, expected_db, pattern, cursor, count)
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let scan = res?;
@@ -664,7 +893,15 @@ impl DbGateBackend for CoreBackend {
 
     async fn redis_get(&self, connection_id: &str, key: &str) -> BackendResult<RedisKeyDetail> {
         let started = Instant::now();
-        let res = self.service.redis_get(connection_id, key).await;
+        let expected_db = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .and_then(|m| m.expected_redis_db);
+        let res = self
+            .redis_get_in_service(connection_id, expected_db, key)
+            .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let preview = res?;
         Ok(convert_redis_preview(
@@ -679,7 +916,15 @@ impl DbGateBackend for CoreBackend {
         mutation: RedisKeyMutationInput,
     ) -> BackendResult<RedisKeyDetail> {
         let started = Instant::now();
-        let res = self.service.redis_mutate_key(connection_id, &mutation).await;
+        let expected_db = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .and_then(|m| m.expected_redis_db);
+        let res = self
+            .redis_mutate_key_in_service(connection_id, expected_db, &mutation)
+            .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let preview = res?;
         Ok(convert_redis_preview(
@@ -694,14 +939,25 @@ impl DbGateBackend for CoreBackend {
         command: &str,
     ) -> BackendResult<RedisCommandOutput> {
         let started = Instant::now();
-        let res = self.service.redis_execute(connection_id, command).await;
+        let expected_db = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .and_then(|m| m.expected_redis_db);
+        let res = self
+            .redis_execute_in_service(connection_id, expected_db, command)
+            .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let output = res?;
-        Ok(convert_redis_command_result(
-            command,
-            output,
-            started.elapsed().as_millis() as u64,
-        ))
+        let converted =
+            convert_redis_command_result(command, output, started.elapsed().as_millis() as u64);
+        if let Some(next_db) = converted.current_db
+            && let Some(meta) = self.session_meta.write().await.get_mut(connection_id)
+        {
+            meta.expected_redis_db = Some(next_db);
+        }
+        Ok(converted)
     }
 }
 
@@ -892,5 +1148,80 @@ mod tests {
         assert_eq!(cmd.command, "PING");
         assert_eq!(cmd.kind, RedisValueKind::Simple);
         assert_eq!(cmd.text, "PONG");
+
+        let auth_cmd = convert_redis_command_result(
+            "AUTH default s3cr3t\nSELECT 4",
+            RedisCommandResult {
+                kind: RedisValueKind::Simple,
+                formatted: "OK".into(),
+                columns: vec![],
+                rows: vec![],
+                count: 0,
+                truncated: false,
+                truncation_reason: None,
+                command_count: 2,
+            },
+            3,
+        );
+        assert_eq!(auth_cmd.command, "AUTH [REDACTED] [REDACTED]\nSELECT 4");
+        assert!(!auth_cmd.command.contains("s3cr3t"));
+        assert_eq!(auth_cmd.current_db, Some(4));
+    }
+
+    #[tokio::test]
+    async fn appearance_persistence_writes_atomically_and_propagates_io_errors() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dbgate_gpui_appearance_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let backend = CoreBackend::from_service(DbGateService::new(Some(tmp_dir.clone())));
+        let app = ProfileAppearance {
+            is_production: true,
+            accent_hex: 0xff8585,
+        };
+        backend
+            .set_profile_appearance("prof-1", app)
+            .await
+            .expect("atomic appearance save should succeed");
+
+        let appearance_path = tmp_dir.join(APPEARANCE_FILE_NAME);
+        let raw = std::fs::read_to_string(&appearance_path).unwrap();
+        let loaded: HashMap<String, ProfileAppearance> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.get("prof-1"), Some(&app));
+
+        // Verify no leftover temp files remain in the directory.
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp file must not remain after atomic rename");
+
+        // Replace appearance.json with a directory so atomic rename fails reliably on macOS/Unix.
+        std::fs::remove_file(&appearance_path).unwrap();
+        std::fs::create_dir_all(&appearance_path).unwrap();
+
+        let err = backend
+            .set_profile_appearance(
+                "prof-2",
+                ProfileAppearance {
+                    is_production: false,
+                    accent_hex: 0x74baff,
+                },
+            )
+            .await
+            .expect_err("write failure must propagate as CommandError");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert!(!err.disconnected);
+        // Failed persistence must not corrupt in-memory appearances.
+        assert!(!backend.appearances.read().await.contains_key("prof-2"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
