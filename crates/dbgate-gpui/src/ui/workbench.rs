@@ -3331,32 +3331,56 @@ impl WorkbenchApp {
                 RedisBrowserEvent::FilteredScanSucceeded {
                     connection_id,
                     db,
+                    total_db_keys,
                     generation,
+                    shared_scan_seq,
                 } => {
-                    if this.current_session_generation(&connection_id) == generation
-                        && !this
+                    if this.current_session_generation(&connection_id) == generation {
+                        let applied_seq = this
+                            .redis_shared_keys_applied_seq
+                            .get(&connection_id)
+                            .copied()
+                            .unwrap_or(0);
+                        if shared_scan_seq >= applied_seq
+                            && let Some(ConnectSession::Redis { info, .. }) = this
+                                .sessions
+                                .iter_mut()
+                                .find(|s| s.connection_id() == connection_id)
+                            && info.db == db
+                            && info.db_size != total_db_keys
+                        {
+                            info.db_size = total_db_keys;
+                            this.sync_sidebar_sessions(cx);
+                            cx.notify();
+                        }
+                        if !this
                             .redis_shared_keys_in_flight_seq
                             .contains_key(&connection_id)
-                    {
-                        let needs_sync = this
-                            .redis_shared_keys_needs_sync
-                            .contains(&connection_id);
-                        let needs_recovery = this.sessions.iter().any(|s| match s {
-                            ConnectSession::Redis {
-                                connection_id: cid,
-                                info,
-                                keys_stale,
-                                ..
-                            } => cid == &connection_id && info.db == db && (*keys_stale || needs_sync),
-                            _ => false,
-                        });
-                        if needs_recovery {
-                            this.spawn_sidebar_redis_key_refresh(
-                                connection_id,
-                                db,
-                                generation,
-                                cx,
-                            );
+                        {
+                            let needs_sync = this
+                                .redis_shared_keys_needs_sync
+                                .contains(&connection_id);
+                            let needs_recovery = this.sessions.iter().any(|s| match s {
+                                ConnectSession::Redis {
+                                    connection_id: cid,
+                                    info,
+                                    keys_stale,
+                                    ..
+                                } => {
+                                    cid == &connection_id
+                                        && info.db == db
+                                        && (*keys_stale || needs_sync)
+                                }
+                                _ => false,
+                            });
+                            if needs_recovery {
+                                this.spawn_sidebar_redis_key_refresh(
+                                    connection_id,
+                                    db,
+                                    generation,
+                                    cx,
+                                );
+                            }
                         }
                     }
                 }
@@ -3368,39 +3392,58 @@ impl WorkbenchApp {
                     key_type,
                     ttl_seconds,
                     generation,
+                    shared_scan_seq,
                 } => {
                     if this.current_session_generation(&connection_id) == generation {
-                        let mut updated = false;
-                        if let Some(ConnectSession::Redis {
-                            info,
-                            keys: sess_keys,
-                            ..
-                        }) = this
-                            .sessions
-                            .iter_mut()
-                            .find(|s| s.connection_id() == connection_id)
-                            && info.db == db
-                        {
-                            if !exists {
-                                let prev_len = sess_keys.len();
-                                sess_keys.retain(|entry| entry.key != key);
-                                let removed = prev_len.saturating_sub(sess_keys.len()) as u64;
-                                if removed > 0 {
-                                    info.db_size = info.db_size.saturating_sub(removed);
+                        this.clear_redis_shared_keys_in_flight_if_settled(
+                            &connection_id,
+                            shared_scan_seq,
+                        );
+                        let applied_seq = this
+                            .redis_shared_keys_applied_seq
+                            .get(&connection_id)
+                            .copied()
+                            .unwrap_or(0);
+                        if shared_scan_seq > applied_seq {
+                            let mut matched_session = false;
+                            let mut updated = false;
+                            if let Some(ConnectSession::Redis {
+                                info,
+                                keys: sess_keys,
+                                ..
+                            }) = this
+                                .sessions
+                                .iter_mut()
+                                .find(|s| s.connection_id() == connection_id)
+                                && info.db == db
+                            {
+                                matched_session = true;
+                                if !exists {
+                                    let prev_len = sess_keys.len();
+                                    sess_keys.retain(|entry| entry.key != key);
+                                    let removed = prev_len.saturating_sub(sess_keys.len()) as u64;
+                                    if removed > 0 {
+                                        info.db_size = info.db_size.saturating_sub(removed);
+                                        updated = true;
+                                    }
+                                } else if let Some(entry) =
+                                    sess_keys.iter_mut().find(|entry| entry.key == key)
+                                    && (entry.key_type != key_type
+                                        || entry.ttl_seconds != ttl_seconds)
+                                {
+                                    entry.key_type = key_type;
+                                    entry.ttl_seconds = ttl_seconds;
                                     updated = true;
                                 }
-                            } else if let Some(entry) =
-                                sess_keys.iter_mut().find(|entry| entry.key == key)
-                                && (entry.key_type != key_type || entry.ttl_seconds != ttl_seconds)
-                            {
-                                entry.key_type = key_type;
-                                entry.ttl_seconds = ttl_seconds;
-                                updated = true;
                             }
-                        }
-                        if updated {
-                            this.sync_sidebar_sessions(cx);
-                            cx.notify();
+                            if matched_session {
+                                this.redis_shared_keys_applied_seq
+                                    .insert(connection_id.clone(), shared_scan_seq);
+                                if updated {
+                                    this.sync_sidebar_sessions(cx);
+                                    cx.notify();
+                                }
+                            }
                         }
                     }
                 }

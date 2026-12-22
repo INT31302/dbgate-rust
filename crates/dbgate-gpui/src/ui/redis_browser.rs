@@ -76,7 +76,9 @@ pub enum RedisBrowserEvent {
     FilteredScanSucceeded {
         connection_id: String,
         db: i64,
+        total_db_keys: u64,
         generation: u64,
+        shared_scan_seq: u64,
     },
     KeyMutated {
         connection_id: String,
@@ -86,7 +88,35 @@ pub enum RedisBrowserEvent {
         key_type: RedisKeyType,
         ttl_seconds: Option<i64>,
         generation: u64,
+        shared_scan_seq: u64,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetachedRedisCollectionEdit {
+    List { value: String },
+    Hash { field: String, value: String },
+}
+
+fn format_detached_collection_edit(edit: &DetachedRedisCollectionEdit) -> String {
+    match edit {
+        DetachedRedisCollectionEdit::List { value } => {
+            let display = if value.is_empty() {
+                "(빈 문자열)"
+            } else {
+                value.as_str()
+            };
+            format!("List 편집 초안: {display}")
+        }
+        DetachedRedisCollectionEdit::Hash { field, value } => {
+            let display = if value.is_empty() {
+                "(빈 문자열)"
+            } else {
+                value.as_str()
+            };
+            format!("Hash 편집 초안 ({field}): {display}")
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +210,8 @@ pub struct RedisBrowserView {
     add_value_input: Entity<InputState>,
     editing_hash_field: Option<String>,
     editing_list_index: Option<usize>,
+    editing_list_original_value: Option<String>,
+    detached_collection_edits: Vec<DetachedRedisCollectionEdit>,
 
     // Inputs & state for Redis console mode
     console_input: Entity<TextareaState>,
@@ -323,6 +355,8 @@ impl RedisBrowserView {
             add_value_input,
             editing_hash_field: None,
             editing_list_index: None,
+            editing_list_original_value: None,
+            detached_collection_edits: Vec::new(),
             console_input,
             console_history: Vec::new(),
             _subscriptions: subscriptions,
@@ -593,6 +627,37 @@ impl RedisBrowserView {
         self.editing_list_index
     }
 
+    pub fn detached_collection_edits(&self) -> &[DetachedRedisCollectionEdit] {
+        &self.detached_collection_edits
+    }
+
+    fn detach_active_list_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_list_index.take().is_some() {
+            self.editing_list_original_value = None;
+            let value = self.add_value_input.read(cx).value().to_string();
+            self.detached_collection_edits
+                .push(DetachedRedisCollectionEdit::List { value });
+            self.add_value_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn detach_active_hash_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(orig_field) = self.editing_hash_field.take() {
+            let field = self.add_field_input.read(cx).value().to_string();
+            let value = self.add_value_input.read(cx).value().to_string();
+            self.detached_collection_edits
+                .push(DetachedRedisCollectionEdit::Hash {
+                    field: if field.is_empty() { orig_field } else { field },
+                    value,
+                });
+            self.add_field_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.add_value_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
     pub fn set_collection_draft_inputs(
         &mut self,
         field: Option<&str>,
@@ -646,7 +711,17 @@ impl RedisBrowserView {
         if self.mutations_disabled() {
             return;
         }
+        let original_from_detail = self.key_detail.as_ref().and_then(|detail| {
+            if !detail.exists {
+                return None;
+            }
+            match &detail.payload {
+                RedisValuePayload::List(items) => items.get(index).cloned(),
+                _ => None,
+            }
+        });
         self.editing_list_index = Some(index);
+        self.editing_list_original_value = original_from_detail.or_else(|| Some(value.clone()));
         self.add_value_input.update(cx, |i, cx| {
             i.set_value(value, window, cx);
             i.focus(window, cx);
@@ -933,6 +1008,7 @@ impl RedisBrowserView {
         let value_val = self.add_value_input.read(cx).value();
         self.editing_hash_field.is_some()
             || self.editing_list_index.is_some()
+            || !self.detached_collection_edits.is_empty()
             || !field_val.is_empty()
             || !value_val.is_empty()
     }
@@ -1025,6 +1101,8 @@ impl RedisBrowserView {
         }
         self.editing_hash_field = None;
         self.editing_list_index = None;
+        self.editing_list_original_value = None;
+        self.detached_collection_edits.clear();
         self.pending_local_action = None;
         self.add_field_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1126,6 +1204,8 @@ impl RedisBrowserView {
         self.status_notice = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
+        self.editing_list_original_value = None;
+        self.detached_collection_edits.clear();
         self.loading_keys = false;
         self.loading_detail = false;
         self.mutating = false;
@@ -1203,6 +1283,8 @@ impl RedisBrowserView {
         self.pending_local_action = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
+        self.editing_list_original_value = None;
+        self.detached_collection_edits.clear();
         self.loaded_string_value = None;
         self.loaded_ttl_value = None;
         self.string_draft_recovery_notice = None;
@@ -1315,8 +1397,8 @@ impl RedisBrowserView {
             self.loaded_ttl_value = None;
             self.ttl_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            self.editing_hash_field = None;
-            self.editing_list_index = None;
+            self.detach_active_hash_edit(window, cx);
+            self.detach_active_list_edit(window, cx);
             self.status_notice = None;
             self.string_draft_recovery_notice = Some(recovery_notice.clone());
             self.error_message = Some(recovery_notice);
@@ -1326,8 +1408,8 @@ impl RedisBrowserView {
             let recovery_notice = "변경 후 재조회한 키가 만료되었거나 존재하지 않습니다. 입력 중이던 미저장 TTL 초안은 안전하게 보존되었으며, 새로고침하거나 초안을 폐기하기 전까지 서버 저장(SET/TTL)이 차단됩니다.".to_string();
             self.key_detail = None;
             self.loaded_string_value = None;
-            self.editing_hash_field = None;
-            self.editing_list_index = None;
+            self.detach_active_hash_edit(window, cx);
+            self.detach_active_list_edit(window, cx);
             self.status_notice = None;
             self.string_draft_recovery_notice = Some(recovery_notice.clone());
             self.error_message = Some(recovery_notice);
@@ -1390,6 +1472,34 @@ impl RedisBrowserView {
         if clear_collection_targets {
             self.editing_hash_field = None;
             self.editing_list_index = None;
+            self.editing_list_original_value = None;
+        } else {
+            if let Some(ix) = self.editing_list_index {
+                let list_target_still_valid = detail.exists
+                    && match &detail.payload {
+                        RedisValuePayload::List(items) => items.get(ix).is_some_and(|current| {
+                            self.editing_list_original_value
+                                .as_deref()
+                                .is_none_or(|orig| orig == current.as_str())
+                        }),
+                        _ => false,
+                    };
+                if !list_target_still_valid {
+                    self.detach_active_list_edit(window, cx);
+                }
+            }
+            if let Some(ref field) = self.editing_hash_field {
+                let hash_target_still_valid = detail.exists
+                    && match &detail.payload {
+                        RedisValuePayload::Hash(entries) => {
+                            entries.iter().any(|(entry_field, _)| entry_field == field)
+                        }
+                        _ => false,
+                    };
+                if !hash_target_still_valid {
+                    self.detach_active_hash_edit(window, cx);
+                }
+            }
         }
         self.key_detail = Some(detail);
     }
@@ -1436,6 +1546,7 @@ impl RedisBrowserView {
         };
         let is_unfiltered_reset = reset && pattern.is_none();
         let is_filtered_reset = reset && pattern.is_some();
+        let filtered_observed_seq = self.shared_keys_issued_seq.load(Ordering::SeqCst);
         let shared_scan_seq = is_unfiltered_reset
             .then(|| self.shared_keys_issued_seq.fetch_add(1, Ordering::SeqCst) + 1);
         self.in_flight_unfiltered_scan_seq = shared_scan_seq;
@@ -1513,7 +1624,9 @@ impl RedisBrowserView {
                             cx.emit(RedisBrowserEvent::FilteredScanSucceeded {
                                 connection_id: view.connection_id.clone(),
                                 db: view.current_db,
+                                total_db_keys: view.total_db_keys,
                                 generation: view.session_generation,
+                                shared_scan_seq: filtered_observed_seq,
                             });
                         }
                         if reset
@@ -1626,6 +1739,8 @@ impl RedisBrowserView {
                             view.string_draft_recovery_notice = None;
                             view.editing_hash_field = None;
                             view.editing_list_index = None;
+                            view.editing_list_original_value = None;
+                            view.detached_collection_edits.clear();
                             view.ttl_input
                                 .update(cx, |i, cx| i.set_value("", window, cx));
                             view.add_field_input
@@ -1778,6 +1893,7 @@ impl RedisBrowserView {
                 }
                 match res {
                     Ok(outcome) => {
+                        let mut cleared_submitted_value = false;
                         if let Some(submitted) = submitted_draft {
                             if let Some(expected_field) = submitted.field_text
                                 && view.add_field_input.read(cx).value().as_str()
@@ -1792,6 +1908,7 @@ impl RedisBrowserView {
                             {
                                 view.add_value_input
                                     .update(cx, |i, cx| i.set_value("", window, cx));
+                                cleared_submitted_value = true;
                             }
                             if submitted.editing_hash_field.is_some()
                                 && view.editing_hash_field == submitted.editing_hash_field
@@ -1802,18 +1919,28 @@ impl RedisBrowserView {
                                 && view.editing_list_index == submitted.editing_list_index
                             {
                                 view.editing_list_index = None;
+                                view.editing_list_original_value = None;
                             }
                         }
                         if is_list_push {
-                            view.editing_list_index = None;
+                            if cleared_submitted_value {
+                                view.editing_list_index = None;
+                                view.editing_list_original_value = None;
+                            } else {
+                                view.detach_active_list_edit(window, cx);
+                            }
                         }
                         if let Some(deleted_field) = deleted_hash_field
                             && view.editing_hash_field.as_deref() == Some(deleted_field.as_str())
                         {
-                            view.editing_hash_field = None;
+                            view.detach_active_hash_edit(window, cx);
                         }
                         match (outcome.preview, outcome.reload_error) {
                             (Some(detail), None) => {
+                                let mutation_seq = view
+                                    .shared_keys_issued_seq
+                                    .fetch_add(1, Ordering::SeqCst)
+                                    + 1;
                                 cx.emit(RedisBrowserEvent::KeyMutated {
                                     connection_id: view.connection_id.clone(),
                                     db: view.current_db,
@@ -1822,6 +1949,7 @@ impl RedisBrowserView {
                                     key_type: detail.key_type.clone(),
                                     ttl_seconds: detail.ttl_seconds,
                                     generation: view.session_generation,
+                                    shared_scan_seq: mutation_seq,
                                 });
                                 view.status_notice = Some(notice.to_string());
                                 view.error_message = None;
@@ -1837,13 +1965,14 @@ impl RedisBrowserView {
                             }
                             (_, Some(reload_err)) => {
                                 // Write committed on Redis but detail reload failed: clear stale
-                                // key_detail and positional targets to prevent shifted LSET/double
-                                // writes until the user refreshes, while keeping string draft
-                                // tracking intact for TTL-only writes, keeping unsubmitted TTL
-                                // drafts intact for non-TTL writes, and updating baselines for
-                                // committed StringSet / SetTtl writes.
-                                view.editing_list_index = None;
-                                view.editing_hash_field = None;
+                                // key_detail and detach active positional/field targets to prevent
+                                // shifted LSET/double writes until the user refreshes, while
+                                // preserving unsubmitted inline edits (including empty strings),
+                                // keeping string draft tracking intact for TTL-only writes,
+                                // keeping unsubmitted TTL drafts intact for non-TTL writes, and
+                                // updating baselines for committed StringSet / SetTtl writes.
+                                view.detach_active_list_edit(window, cx);
+                                view.detach_active_hash_edit(window, cx);
                                 view.key_detail = None;
                                 if let Some(submitted) = submitted_string_value {
                                     view.loaded_string_value = Some(submitted);
@@ -1878,8 +2007,8 @@ impl RedisBrowserView {
                                 });
                             }
                             (None, None) => {
-                                view.editing_list_index = None;
-                                view.editing_hash_field = None;
+                                view.detach_active_list_edit(window, cx);
+                                view.detach_active_hash_edit(window, cx);
                                 view.key_detail = None;
                                 if let Some(submitted) = submitted_string_value {
                                     view.loaded_string_value = Some(submitted);
@@ -1943,6 +2072,8 @@ impl RedisBrowserView {
         self.status_notice = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
+        self.editing_list_original_value = None;
+        self.detached_collection_edits.clear();
         self.pending_local_action = None;
         self.loading_detail = false;
         self.mutating = false;
@@ -2311,7 +2442,9 @@ impl RedisBrowserView {
                     .unwrap_or_else(|| "Redis String".to_string());
                 let (badge_fg, badge_bg) = palette.redis_type_colors("string");
                 let string_readonly = self.is_string_editor_readonly();
-                let has_any_recovery_draft = has_string_draft || has_ttl_draft;
+                let has_any_recovery_draft =
+                    has_string_draft || has_ttl_draft || has_collection_draft;
+                let detached_edits = self.detached_collection_edits.clone();
                 let ttl_draft_display = {
                     let trimmed = self.ttl_input.read(cx).value().trim().to_string();
                     if trimmed.is_empty() {
@@ -2442,6 +2575,25 @@ impl RedisBrowserView {
                                 .child(format!("미저장 TTL 초안: {ttl_draft_display}")),
                         )
                     })
+                    .when(!detached_edits.is_empty(), |wrap| {
+                        let mono_font = cx.theme().mono_font_family.clone();
+                        wrap.child(
+                            v_flex()
+                                .px_3()
+                                .py_1p5()
+                                .gap_1()
+                                .bg(palette.panel)
+                                .border_b_1()
+                                .border_color(palette.line)
+                                .children(detached_edits.iter().map(|edit| {
+                                    div()
+                                        .font_family(mono_font.clone())
+                                        .text_xs()
+                                        .text_color(palette.dirty_fg)
+                                        .child(format_detached_collection_edit(edit))
+                                })),
+                        )
+                    })
                     .child(
                         div().flex_1().min_h_0().p_3().child(
                             Editor::new(&self.string_editor)
@@ -2496,6 +2648,7 @@ impl RedisBrowserView {
                 let (draft_field, draft_value) = self.collection_draft_inputs(cx);
                 let editing_hash = self.editing_hash_field.clone();
                 let editing_list = self.editing_list_index;
+                let detached_edits = self.detached_collection_edits.clone();
 
                 return v_flex()
                     .size_full()
@@ -2670,7 +2823,14 @@ impl RedisBrowserView {
                                                     .text_color(palette.text)
                                                     .child(format!("값/멤버: {draft_value}")),
                                             )
-                                        }),
+                                        })
+                                        .children(detached_edits.iter().map(|edit| {
+                                            div()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(palette.text)
+                                                .child(format_detached_collection_edit(edit))
+                                        })),
                                 )
                             }),
                     )
@@ -2696,6 +2856,7 @@ impl RedisBrowserView {
             let (draft_field, draft_value) = self.collection_draft_inputs(cx);
             let editing_hash = self.editing_hash_field.clone();
             let editing_list = self.editing_list_index;
+            let detached_edits = self.detached_collection_edits.clone();
             return v_flex()
                 .size_full()
                 .items_center()
@@ -2775,7 +2936,14 @@ impl RedisBrowserView {
                                         .text_color(palette.text)
                                         .child(format!("값/멤버: {draft_value}")),
                                 )
-                            }),
+                            })
+                            .children(detached_edits.iter().map(|edit| {
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(palette.text)
+                                    .child(format_detached_collection_edit(edit))
+                            })),
                     )
                 })
                 .into_any_element();
@@ -2801,6 +2969,7 @@ impl RedisBrowserView {
         let key_for_persist = detail.key.clone();
         let mutations_disabled = self.mutations_disabled();
         let has_ttl_draft = self.has_unsaved_ttl_draft(cx);
+        let detached_edits = self.detached_collection_edits.clone();
 
         v_flex()
             .size_full()
@@ -2935,6 +3104,48 @@ impl RedisBrowserView {
                         .text_color(palette.success_fg)
                         .text_xs()
                         .child(notice),
+                )
+            })
+            .when(!detached_edits.is_empty(), |this| {
+                let mono_font = cx.theme().mono_font_family.clone();
+                this.child(
+                    v_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_1()
+                        .bg(palette.dirty_bg)
+                        .border_b_1()
+                        .border_color(palette.dirty_border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.dirty_fg)
+                                        .child("대상이 변경되어 분리된 미저장 편집 초안"),
+                                )
+                                .child(
+                                    Button::new("redis-live-detached-discard-draft")
+                                        .label("초안 폐기")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(self.mutating)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.discard_draft(window, cx);
+                                        })),
+                                ),
+                        )
+                        .children(detached_edits.iter().map(|edit| {
+                            div()
+                                .font_family(mono_font.clone())
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(format_detached_collection_edit(edit))
+                        })),
                 )
             })
             .child(
