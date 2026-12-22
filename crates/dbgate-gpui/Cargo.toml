@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "dbgate-gpui"
+version = "0.1.0"
+edition = "2024"
+description = "Pure Rust native macOS GUI PoC for DbGate.rs built with GPUI and gpui-component"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+gpui-component = { version = "0.5.1", features = ["tree-sitter-languages"] }
+gpui-component-assets = "0.5.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

@@ -1,0 +1,284 @@
+use gpui::{App, Hsla, Window, px, rgb};
+use gpui_component::{ActiveTheme, Theme, ThemeMode};
+
+/// DbGate.rs semantic accent and domain palette synchronized with Dark / Light themes.
+///
+/// Colors are tuned directly against the DbGate.rs screenshots (`assets/screenshot-*.png`)
+/// for crisp macOS native density while preserving clear engine, environment, dirty-edit,
+/// and Redis data-type affordances.
+#[derive(Clone, Copy, Debug)]
+pub struct DbGatePalette {
+    pub is_dark: bool,
+    pub canvas: Hsla,
+    pub panel: Hsla,
+    pub control: Hsla,
+    pub control_hover: Hsla,
+    pub line: Hsla,
+    pub line_subtle: Hsla,
+    pub text: Hsla,
+    pub text_secondary: Hsla,
+    pub text_muted: Hsla,
+    pub accent_blue: Hsla,
+    pub accent_blue_bg: Hsla,
+    pub pg_color: Hsla,
+    pub pg_badge_bg: Hsla,
+    pub pg_view_color: Hsla,
+    pub pg_view_bg: Hsla,
+    pub redis_color: Hsla,
+    pub redis_badge_bg: Hsla,
+    pub prod_fg: Hsla,
+    pub prod_bg: Hsla,
+    pub ssh_fg: Hsla,
+    pub ssh_bg: Hsla,
+    pub dirty_fg: Hsla,
+    pub dirty_bg: Hsla,
+    pub dirty_border: Hsla,
+    pub deleted_bg: Hsla,
+    pub inserted_bg: Hsla,
+    pub selected_cell_bg: Hsla,
+    pub selected_cell_border: Hsla,
+    pub null_fg: Hsla,
+    pub pk_fg: Hsla,
+    pub fk_fg: Hsla,
+    pub success_fg: Hsla,
+    pub success_bg: Hsla,
+    pub str_fg: Hsla,
+    pub str_bg: Hsla,
+    pub hash_fg: Hsla,
+    pub hash_bg: Hsla,
+    pub list_fg: Hsla,
+    pub list_bg: Hsla,
+    pub set_fg: Hsla,
+    pub set_bg: Hsla,
+    pub zset_fg: Hsla,
+    pub zset_bg: Hsla,
+}
+
+impl DbGatePalette {
+    pub fn for_cx(cx: &App) -> Self {
+        if cx.theme().is_dark() {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            is_dark: true,
+            canvas: rgb(0x13171d).into(),
+            panel: rgb(0x181e26).into(),
+            control: rgb(0x202833).into(),
+            control_hover: rgb(0x283341).into(),
+            line: rgb(0x2a3340).into(),
+            line_subtle: rgb(0x202731).into(),
+            text: rgb(0xe7eef6).into(),
+            text_secondary: rgb(0xb8c5d3).into(),
+            text_muted: rgb(0x8090a2).into(),
+            accent_blue: rgb(0x52a8ff).into(),
+            accent_blue_bg: rgb(0x1c3148).into(),
+            pg_color: rgb(0x63b3ff).into(),
+            pg_badge_bg: rgb(0x1d3147).into(),
+            pg_view_color: rgb(0xc8a2ff).into(),
+            pg_view_bg: rgb(0x312545).into(),
+            redis_color: rgb(0xff846e).into(),
+            redis_badge_bg: rgb(0x3d221d).into(),
+            prod_fg: rgb(0xff9999).into(),
+            prod_bg: rgb(0x3a1f24).into(),
+            ssh_fg: rgb(0xa9c7ff).into(),
+            ssh_bg: rgb(0x1f2d4c).into(),
+            dirty_fg: rgb(0xffcc73).into(),
+            dirty_bg: rgb(0x332a17).into(),
+            dirty_border: rgb(0xd99b38).into(),
+            deleted_bg: rgb(0x381d22).into(),
+            inserted_bg: rgb(0x1a3026).into(),
+            selected_cell_bg: rgb(0x1d324a).into(),
+            selected_cell_border: rgb(0x59afff).into(),
+            null_fg: rgb(0x6c7c8f).into(),
+            pk_fg: rgb(0xf5c35b).into(),
+            fk_fg: rgb(0x6ec5ff).into(),
+            success_fg: rgb(0x7be6b4).into(),
+            success_bg: rgb(0x193429).into(),
+            str_fg: rgb(0x7ee0a8).into(),
+            str_bg: rgb(0x1c3629).into(),
+            hash_fg: rgb(0x7cbcff).into(),
+            hash_bg: rgb(0x1b3048).into(),
+            list_fg: rgb(0xd1a3ff).into(),
+            list_bg: rgb(0x302342).into(),
+            set_fg: rgb(0xffc978).into(),
+            set_bg: rgb(0x3b2d18).into(),
+            zset_fg: rgb(0xff988c).into(),
+            zset_bg: rgb(0x3f2222).into(),
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            is_dark: false,
+            canvas: rgb(0xf5f7fa).into(),
+            panel: rgb(0xffffff).into(),
+            control: rgb(0xedf1f6).into(),
+            control_hover: rgb(0xe1e8f0).into(),
+            line: rgb(0xd4dde7).into(),
+            line_subtle: rgb(0xe5ebf2).into(),
+            text: rgb(0x16202c).into(),
+            text_secondary: rgb(0x3d4d5e).into(),
+            text_muted: rgb(0x687788).into(),
+            accent_blue: rgb(0x1672d6).into(),
+            accent_blue_bg: rgb(0xdbeeff).into(),
+            pg_color: rgb(0x1b6ec2).into(),
+            pg_badge_bg: rgb(0xdcebff).into(),
+            pg_view_color: rgb(0x7242c4).into(),
+            pg_view_bg: rgb(0xeee5ff).into(),
+            redis_color: rgb(0xc9422c).into(),
+            redis_badge_bg: rgb(0xfde6e2).into(),
+            prod_fg: rgb(0xb82433).into(),
+            prod_bg: rgb(0xfde4e7).into(),
+            ssh_fg: rgb(0x2750a8).into(),
+            ssh_bg: rgb(0xe2ecff).into(),
+            dirty_fg: rgb(0x9a5b00).into(),
+            dirty_bg: rgb(0xfff4d6).into(),
+            dirty_border: rgb(0xd68a19).into(),
+            deleted_bg: rgb(0xfde4e7).into(),
+            inserted_bg: rgb(0xe2f7ec).into(),
+            selected_cell_bg: rgb(0xdbedff).into(),
+            selected_cell_border: rgb(0x1c7be0).into(),
+            null_fg: rgb(0x8a97a6).into(),
+            pk_fg: rgb(0xa86c00).into(),
+            fk_fg: rgb(0x1672d6).into(),
+            success_fg: rgb(0x137a4c).into(),
+            success_bg: rgb(0xdef7eb).into(),
+            str_fg: rgb(0x157347).into(),
+            str_bg: rgb(0xdff5e9).into(),
+            hash_fg: rgb(0x1a63b8).into(),
+            hash_bg: rgb(0xdfedff).into(),
+            list_fg: rgb(0x6f39ba).into(),
+            list_bg: rgb(0xefe6ff).into(),
+            set_fg: rgb(0x9a5d00).into(),
+            set_bg: rgb(0xfff1d6).into(),
+            zset_fg: rgb(0xb83529).into(),
+            zset_bg: rgb(0xfde5e3).into(),
+        }
+    }
+
+    pub fn redis_type_colors(&self, key_type: &str) -> (Hsla, Hsla) {
+        match key_type.to_ascii_lowercase().as_str() {
+            "string" => (self.str_fg, self.str_bg),
+            "hash" => (self.hash_fg, self.hash_bg),
+            "list" => (self.list_fg, self.list_bg),
+            "set" => (self.set_fg, self.set_bg),
+            "zset" => (self.zset_fg, self.zset_bg),
+            _ => (self.text_secondary, self.control),
+        }
+    }
+}
+
+/// Applies DbGate.rs colors onto `gpui_component::Theme` so built-in components
+/// (`Table`, `Input`, `Button`, `Resizable`, `Scrollbars`) match the DbGate.rs aesthetic.
+pub fn apply_dbgate_theme(mode: ThemeMode, mut window: Option<&mut Window>, cx: &mut App) {
+    Theme::change(mode, window.as_deref_mut(), cx);
+    let palette = if mode.is_dark() {
+        DbGatePalette::dark()
+    } else {
+        DbGatePalette::light()
+    };
+
+    let theme = Theme::global_mut(cx);
+    theme.font_size = px(13.);
+    theme.mono_font_size = px(13.);
+    theme.radius = px(6.);
+    theme.radius_lg = px(8.);
+
+    let c = &mut theme.colors;
+    c.background = palette.canvas;
+    c.foreground = palette.text;
+    c.border = palette.line;
+    c.input = palette.line;
+    c.muted = palette.control;
+    c.muted_foreground = palette.text_muted;
+    c.accent = palette.control_hover;
+    c.accent_foreground = palette.text;
+    c.popover = palette.panel;
+    c.popover_foreground = palette.text;
+    c.primary = palette.accent_blue;
+    c.primary_hover = if palette.is_dark {
+        rgb(0x6eb8ff).into()
+    } else {
+        rgb(0x1f7fe8).into()
+    };
+    c.primary_active = if palette.is_dark {
+        rgb(0x3a93eb).into()
+    } else {
+        rgb(0x125fb5).into()
+    };
+    c.primary_foreground = if palette.is_dark {
+        rgb(0x0b1420).into()
+    } else {
+        rgb(0xffffff).into()
+    };
+    c.secondary = palette.control;
+    c.secondary_hover = palette.control_hover;
+    c.secondary_active = palette.line;
+    c.secondary_foreground = palette.text;
+    c.sidebar = palette.panel;
+    c.sidebar_foreground = palette.text;
+    c.sidebar_border = palette.line;
+    c.sidebar_accent = palette.control;
+    c.sidebar_accent_foreground = palette.text;
+    c.title_bar = palette.panel;
+    c.title_bar_border = palette.line;
+    c.tab_bar = palette.canvas;
+    c.tab = palette.canvas;
+    c.tab_active = palette.control;
+    c.tab_foreground = palette.text_secondary;
+    c.tab_active_foreground = palette.text;
+    c.table = palette.canvas;
+    c.table_even = if palette.is_dark {
+        rgb(0x161b22).into()
+    } else {
+        rgb(0xf9fafc).into()
+    };
+    c.table_head = palette.panel;
+    c.table_head_foreground = palette.text;
+    c.table_hover = if palette.is_dark {
+        rgb(0x1c2530).into()
+    } else {
+        rgb(0xedf4fc).into()
+    };
+    c.table_active = palette.selected_cell_bg;
+    c.table_active_border = palette.selected_cell_border;
+    c.table_row_border = palette.line_subtle;
+    c.list = palette.panel;
+    c.list_even = palette.panel;
+    c.list_hover = palette.control;
+    c.list_active = palette.accent_blue_bg;
+    c.list_active_border = palette.accent_blue;
+    c.ring = palette.accent_blue;
+    c.caret = palette.accent_blue;
+    c.selection = if palette.is_dark {
+        rgb(0x26466d).into()
+    } else {
+        rgb(0xb8daff).into()
+    };
+    c.scrollbar = palette.canvas;
+    c.scrollbar_thumb = if palette.is_dark {
+        rgb(0x394656).into()
+    } else {
+        rgb(0xb8c4d2).into()
+    };
+    c.scrollbar_thumb_hover = if palette.is_dark {
+        rgb(0x4d5f75).into()
+    } else {
+        rgb(0x95a5b8).into()
+    };
+
+    let hl = std::sync::Arc::make_mut(&mut theme.highlight_theme);
+    hl.style.editor_background = Some(palette.canvas);
+    hl.style.editor_active_line = Some(palette.panel);
+    hl.style.editor_line_number = Some(palette.text_muted);
+    hl.style.editor_active_line_number = Some(palette.text);
+
+    if let Some(window) = window {
+        window.refresh();
+    }
+}
