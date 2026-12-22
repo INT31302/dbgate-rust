@@ -421,6 +421,10 @@ pub trait DbGateBackend: Send + Sync + 'static {
         Some(100)
     }
 
+    fn appearance_load_warning(&self) -> Option<String> {
+        None
+    }
+
     // --- Profiles & folders ---
     async fn list_workspace_layout(&self) -> BackendResult<WorkspaceLayout>;
     async fn save_connection(&self, input: SaveConnectionInput) -> BackendResult<SavedProfile>;
@@ -574,6 +578,7 @@ pub trait DbGateBackend: Send + Sync + 'static {
     ) -> BackendResult<RedisCommandOutput> {
         self.redis_execute(connection_id, command).await
     }
+    async fn redis_current_db(&self, connection_id: &str) -> BackendResult<i64>;
 }
 
 pub fn format_ttl_short(ttl: Option<i64>) -> String {
@@ -620,67 +625,92 @@ struct RedisTokenSpan {
     unquoted: String,
 }
 
-fn tokenize_redis_line(line: &str) -> Vec<RedisTokenSpan> {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
+fn tokenize_redis_line(line: &str) -> Result<Vec<RedisTokenSpan>, ()> {
     let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut token_start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
 
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let start = i;
-        let quote = bytes[i];
-        if quote == b'"' || quote == b'\'' {
-            i += 1;
-            let mut unquoted = String::new();
-            while i < len {
-                let b = bytes[i];
-                if b == b'\\' && i + 1 < len {
-                    let next_ch = line[i + 1..].chars().next().unwrap();
-                    match next_ch {
-                        'n' => unquoted.push('\n'),
-                        'r' => unquoted.push('\r'),
-                        't' => unquoted.push('\t'),
-                        other => unquoted.push(other),
+    while let Some((idx, ch)) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if q == '"' && ch == '\\' {
+                    if let Some((_, escaped)) = chars.next() {
+                        match escaped {
+                            'n' => current.push('\n'),
+                            'r' => current.push('\r'),
+                            't' => current.push('\t'),
+                            '"' => current.push('"'),
+                            '\\' => current.push('\\'),
+                            other => {
+                                current.push('\\');
+                                current.push(other);
+                            }
+                        }
+                    } else {
+                        return Err(());
                     }
-                    i += 1 + next_ch.len_utf8();
-                } else if b == quote {
-                    i += 1;
-                    break;
                 } else {
-                    let ch = line[i..].chars().next().unwrap();
-                    unquoted.push(ch);
-                    i += ch.len_utf8();
+                    current.push(ch);
                 }
             }
-            tokens.push(RedisTokenSpan {
-                start,
-                end: i,
-                unquoted,
-            });
-        } else {
-            while i < len && !bytes[i].is_ascii_whitespace() {
-                let ch = line[i..].chars().next().unwrap();
-                i += ch.len_utf8();
+            None => {
+                if ch == '"' || ch == '\'' {
+                    if !in_token {
+                        token_start = idx;
+                        in_token = true;
+                    }
+                    quote = Some(ch);
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(RedisTokenSpan {
+                            start: token_start,
+                            end: idx,
+                            unquoted: std::mem::take(&mut current),
+                        });
+                        in_token = false;
+                    }
+                } else if ch == '\\' {
+                    if !in_token {
+                        token_start = idx;
+                        in_token = true;
+                    }
+                    if let Some((_, escaped)) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else {
+                    if !in_token {
+                        token_start = idx;
+                        in_token = true;
+                    }
+                    current.push(ch);
+                }
             }
-            tokens.push(RedisTokenSpan {
-                start,
-                end: i,
-                unquoted: line[start..i].to_owned(),
-            });
         }
     }
-    tokens
+
+    if quote.is_some() {
+        return Err(());
+    }
+
+    if in_token {
+        tokens.push(RedisTokenSpan {
+            start: token_start,
+            end: line.len(),
+            unquoted: current,
+        });
+    }
+
+    Ok(tokens)
 }
 
 /// Masks credentials in single-line and multi-line Redis `AUTH` and `HELLO ... AUTH ...`
-/// commands (case-insensitive, supporting quoted arguments) before storing or rendering
-/// commands in console history.
+/// commands (matching `dbgate-core`'s execution tokenizer rules and failing closed on
+/// unclosed quotes) before storing or rendering commands in console history.
 pub fn sanitize_redis_command_for_history(script: &str) -> String {
     let trimmed = script.trim();
     if trimmed.is_empty() {
@@ -690,15 +720,22 @@ pub fn sanitize_redis_command_for_history(script: &str) -> String {
     let mut sanitized_lines = Vec::new();
     for raw_line in trimmed.lines() {
         let line_trimmed = raw_line.trim_start();
-        if line_trimmed.is_empty()
-            || line_trimmed.starts_with('#')
-            || line_trimmed.starts_with("//")
-        {
+        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
             sanitized_lines.push(raw_line.to_owned());
             continue;
         }
 
-        let tokens = tokenize_redis_line(raw_line);
+        let tokens = match tokenize_redis_line(raw_line) {
+            Ok(tokens) => tokens,
+            Err(()) => {
+                let leading_len = raw_line.len() - line_trimmed.len();
+                let mut redacted = String::with_capacity(leading_len + 10);
+                redacted.push_str(&raw_line[..leading_len]);
+                redacted.push_str("[REDACTED]");
+                sanitized_lines.push(redacted);
+                continue;
+            }
+        };
         if tokens.is_empty() {
             sanitized_lines.push(raw_line.to_owned());
             continue;
@@ -753,27 +790,58 @@ pub fn sanitize_redis_command_for_history(script: &str) -> String {
 }
 
 /// Detects the final target DB index if a Redis command script contains one or more
-/// `SELECT <db>` statements (case-insensitive, supporting quoted integers and multi-line scripts).
-pub fn detect_redis_select_db(script: &str) -> Option<i64> {
+/// `SELECT <db>` or `RESET` statements (case-insensitive, matching `dbgate-core` tokenization).
+pub fn detect_redis_db_change_in_script(script: &str) -> Option<i64> {
     let mut selected_db = None;
     for raw_line in script.lines() {
         let line_trimmed = raw_line.trim();
-        if line_trimmed.is_empty()
-            || line_trimmed.starts_with('#')
-            || line_trimmed.starts_with("//")
-        {
+        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
             continue;
         }
-        let tokens = tokenize_redis_line(line_trimmed);
+        let Ok(tokens) = tokenize_redis_line(line_trimmed) else {
+            return None;
+        };
+        if tokens.is_empty() {
+            continue;
+        }
         if tokens.len() == 2
             && tokens[0].unquoted.eq_ignore_ascii_case("SELECT")
             && let Ok(db) = tokens[1].unquoted.parse::<i64>()
             && db >= 0
         {
             selected_db = Some(db);
+        } else if tokens.len() == 1 && tokens[0].unquoted.eq_ignore_ascii_case("RESET") {
+            selected_db = Some(0);
         }
     }
     selected_db
+}
+
+/// Returns `true` when any command in the Redis console script may change the active database
+/// (`SELECT` or `RESET`, including inside multi-line scripts or transactions).
+pub fn script_may_change_redis_db(script: &str) -> bool {
+    let mut saw_db_change = false;
+    for raw_line in script.lines() {
+        let line_trimmed = raw_line.trim();
+        if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
+            continue;
+        }
+        let Ok(tokens) = tokenize_redis_line(line_trimmed) else {
+            return false;
+        };
+        if let Some(first) = tokens.first()
+            && (first.unquoted.eq_ignore_ascii_case("SELECT")
+                || first.unquoted.eq_ignore_ascii_case("RESET"))
+        {
+            saw_db_change = true;
+        }
+    }
+    saw_db_change
+}
+
+/// Alias kept for callers inspecting explicit DB selection targets.
+pub fn detect_redis_select_db(script: &str) -> Option<i64> {
+    detect_redis_db_change_in_script(script)
 }
 
 #[cfg(test)]
@@ -841,15 +909,86 @@ mod tests {
             sanitize_redis_command_for_history(single_quoted_emoji),
             "AUTH [REDACTED]"
         );
+
+        // Concatenated quotes in command verb or arguments must be tokenized identically to execution.
+        assert_eq!(
+            sanitize_redis_command_for_history(r#"AU"TH" topsecret"#),
+            r#"AU"TH" [REDACTED]"#
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history(r#"HEL'LO' 3 AU"TH" alice my"sec"ret SETNAME app"#),
+            r#"HEL'LO' 3 AU"TH" [REDACTED] [REDACTED] SETNAME app"#
+        );
+
+        // Unquoted backslash escapes keep escaped spaces inside a single token and decode verb escapes.
+        assert_eq!(
+            sanitize_redis_command_for_history(r#"AUTH pass\ word"#),
+            "AUTH [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history(r#"AU\TH default s3cr3t\!"#),
+            r#"AU\TH [REDACTED] [REDACTED]"#
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history(r#"HELLO 3 AUTH user\ name my\ pass SETNAME cli"#),
+            "HELLO 3 AUTH [REDACTED] [REDACTED] SETNAME cli"
+        );
+
+        // Unicode whitespace separates tokens cleanly.
+        assert_eq!(
+            sanitize_redis_command_for_history("AUTH\u{3000}s3cr3t"),
+            "AUTH\u{3000}[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_redis_command_for_history("HELLO\u{00A0}3\u{2003}AUTH\u{3000}admin\u{00A0}secret"),
+            "HELLO\u{00A0}3\u{2003}AUTH\u{3000}[REDACTED]\u{00A0}[REDACTED]"
+        );
+
+        // Unclosed quotes or trailing double-quoted escape must fail closed without leaking secrets.
+        let unclosed = sanitize_redis_command_for_history("AUTH \"unclosed supersecret");
+        assert_eq!(unclosed, "[REDACTED]");
+        assert!(!unclosed.contains("supersecret"));
+
+        let unclosed_hello =
+            sanitize_redis_command_for_history("PING\nHELLO 3 AUTH admin \"unclosed_pw\nGET k");
+        assert_eq!(unclosed_hello, "PING\n[REDACTED]\nGET k");
+        assert!(!unclosed_hello.contains("admin"));
+        assert!(!unclosed_hello.contains("unclosed_pw"));
+
+        let trailing_escape = sanitize_redis_command_for_history("AUTH \"secret\\");
+        assert_eq!(trailing_escape, "[REDACTED]");
+        assert!(!trailing_escape.contains("secret"));
     }
 
     #[test]
-    fn detect_redis_select_db_handles_single_multiline_and_quoted_args() {
-        assert_eq!(detect_redis_select_db("PING"), None);
-        assert_eq!(detect_redis_select_db("SELECT 3"), Some(3));
-        assert_eq!(detect_redis_select_db("select \"12\""), Some(12));
-        assert_eq!(detect_redis_select_db("SELECT -1"), None);
-        assert_eq!(detect_redis_select_db("SELECT 1\nSET a b\nSELECT 9"), Some(9));
+    fn detect_redis_db_change_and_may_change_handle_select_reset_quotes_and_multiline() {
+        assert_eq!(detect_redis_db_change_in_script("PING"), None);
+        assert!(!script_may_change_redis_db("PING\nGET foo"));
+
+        assert_eq!(detect_redis_db_change_in_script("SELECT 3"), Some(3));
+        assert!(script_may_change_redis_db("SELECT 3"));
+
+        assert_eq!(detect_redis_db_change_in_script("select \"12\""), Some(12));
+        assert_eq!(detect_redis_db_change_in_script(r#"SEL"ECT" 5"#), Some(5));
+        assert!(script_may_change_redis_db(r#"SEL"ECT" 5"#));
+
+        assert_eq!(detect_redis_db_change_in_script("SELECT -1"), None);
+        assert!(script_may_change_redis_db("SELECT -1"));
+
+        assert_eq!(detect_redis_db_change_in_script("RESET"), Some(0));
+        assert!(script_may_change_redis_db("RESET"));
+        assert!(script_may_change_redis_db(r#"RE\SET"#));
+
+        assert_eq!(
+            detect_redis_db_change_in_script("SELECT 1\nSET a b\nSELECT 9"),
+            Some(9)
+        );
+        assert_eq!(
+            detect_redis_db_change_in_script("SELECT 4\nRESET"),
+            Some(0)
+        );
+        assert!(script_may_change_redis_db("PING\nSELECT 2\nBADCMD"));
+        assert!(script_may_change_redis_db("MULTI\nSELECT 1\nEXEC"));
     }
 
     #[test]

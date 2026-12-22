@@ -6,7 +6,7 @@ use crate::theme::{DbGatePalette, apply_dbgate_theme};
 use crate::tokio_bridge::TokioBridge;
 use crate::ui::connect_modal::{ConnectModal, ConnectModalEvent};
 use crate::ui::pg_data_grid::{PgDataGridEvent, PgDataGridView};
-use crate::ui::pg_sql_editor::{PgSqlEditorEvent, PgSqlEditorView};
+use crate::ui::pg_sql_editor::{PgRebindTarget, PgSqlEditorEvent, PgSqlEditorView};
 use crate::ui::redis_browser::{RedisBrowserEvent, RedisBrowserView, RedisViewMode};
 use crate::ui::sidebar::{ConnectionSidebar, SidebarEvent};
 use gpui::prelude::FluentBuilder as _;
@@ -53,12 +53,15 @@ impl DemoScene {
     }
 }
 
+const APPLY_IN_FLIGHT_MESSAGE: &str = "변경 사항 적용이 완료된 뒤 다시 시도해 주세요.";
+
 #[derive(Clone, Debug)]
 enum WorkbenchBanner {
     Error {
         title: String,
         detail: String,
     },
+    Warning(String),
     Info(String),
 }
 
@@ -73,6 +76,11 @@ pub enum PendingGuardAction {
     SwitchDatabase {
         connection_id: String,
         database: String,
+    },
+    ExecuteRedisConsole {
+        tab_id: String,
+        connection_id: String,
+        script: String,
     },
     Quit,
 }
@@ -113,6 +121,7 @@ struct FinderItem {
 }
 
 pub struct WorkbenchApp {
+    focus_handle: FocusHandle,
     backend: Arc<dyn DbGateBackend>,
     sidebar: Entity<ConnectionSidebar>,
     sidebar_open: bool,
@@ -177,6 +186,7 @@ impl WorkbenchApp {
             apply_dbgate_theme(ThemeMode::Dark, Some(window), cx);
         }
 
+        let focus_handle = cx.focus_handle();
         let sidebar = cx.new(|cx| ConnectionSidebar::new(window, cx));
         let finder_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -206,6 +216,7 @@ impl WorkbenchApp {
         ));
 
         let mut app = Self {
+            focus_handle: focus_handle.clone(),
             backend,
             sidebar,
             sidebar_open: true,
@@ -228,6 +239,7 @@ impl WorkbenchApp {
             demo_scene,
             _subscriptions: subscriptions,
         };
+        window.focus(&focus_handle, cx);
         app.bootstrap_workspace(window, cx);
         app
     }
@@ -298,24 +310,73 @@ impl WorkbenchApp {
         self.cancel_pending_guard(cx);
     }
 
+    fn has_applying_tabs_for_connection(&self, connection_id: &str, cx: &App) -> bool {
+        self.tabs.iter().any(|t| {
+            t.connection_id == connection_id
+                && matches!(&t.content, WorkTabContent::PgData(grid) if grid.read(cx).is_applying())
+        })
+    }
+
+    fn has_any_applying_tabs(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|t| {
+            matches!(&t.content, WorkTabContent::PgData(grid) if grid.read(cx).is_applying())
+        })
+    }
+
+    fn reject_due_to_applying(&mut self, cx: &mut Context<Self>) {
+        self.banner = Some(WorkbenchBanner::Warning(APPLY_IN_FLIGHT_MESSAGE.into()));
+        cx.notify();
+    }
+
     pub fn confirm_pending_guard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.pending_guard.take() else {
             return;
         };
         match prompt.action {
             PendingGuardAction::CloseTab { tab_id } => {
+                if self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .is_some_and(|t| self.has_applying_tabs_for_connection(&t.connection_id, cx))
+                {
+                    self.reject_due_to_applying(cx);
+                    return;
+                }
                 self.close_tab_immediately(&tab_id, cx);
             }
             PendingGuardAction::Disconnect { connection_id } => {
+                if self.has_applying_tabs_for_connection(&connection_id, cx) {
+                    self.reject_due_to_applying(cx);
+                    return;
+                }
                 self.disconnect_session_immediately(&connection_id, cx);
             }
             PendingGuardAction::SwitchDatabase {
                 connection_id,
                 database,
             } => {
+                if self.has_applying_tabs_for_connection(&connection_id, cx) {
+                    self.reject_due_to_applying(cx);
+                    return;
+                }
                 self.execute_switch_database(connection_id, database, window, cx);
             }
+            PendingGuardAction::ExecuteRedisConsole {
+                tab_id,
+                connection_id,
+                script,
+            } => {
+                if self.switching_connections.contains(&connection_id) {
+                    return;
+                }
+                self.execute_redis_console_on_tab(&tab_id, script, window, cx);
+            }
             PendingGuardAction::Quit => {
+                if self.has_any_applying_tabs(cx) {
+                    self.reject_due_to_applying(cx);
+                    return;
+                }
                 self.perform_clean_quit(cx);
             }
         }
@@ -325,6 +386,15 @@ impl WorkbenchApp {
     /// Evaluates the unsaved-changes guard before closing a tab (`Cmd+W` or close button).
     /// Returns `true` when deferred to confirmation modal.
     pub fn request_close_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
+        if self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| self.has_applying_tabs_for_connection(&t.connection_id, cx))
+        {
+            self.reject_due_to_applying(cx);
+            return false;
+        }
         let affected = self.tabs.iter().filter(|t| t.id == tab_id);
         let (dirty, summaries) = Self::collect_dirty_for_tabs(affected, cx);
         if should_confirm_quit(dirty) {
@@ -349,6 +419,10 @@ impl WorkbenchApp {
         connection_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.has_applying_tabs_for_connection(connection_id, cx) {
+            self.reject_due_to_applying(cx);
+            return false;
+        }
         let affected = self
             .tabs
             .iter()
@@ -381,6 +455,10 @@ impl WorkbenchApp {
         if self.switching_connections.contains(&connection_id) {
             return false;
         }
+        if self.has_applying_tabs_for_connection(&connection_id, cx) {
+            self.reject_due_to_applying(cx);
+            return false;
+        }
         let engine = self
             .sessions
             .iter()
@@ -411,11 +489,63 @@ impl WorkbenchApp {
         false
     }
 
+    /// Evaluates unsaved drafts across all Redis tabs on a connection before executing a
+    /// DB-changing Redis console script (`SELECT` / `RESET`).
+    fn request_redis_console_execution(
+        &mut self,
+        tab_id: String,
+        connection_id: String,
+        script: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.switching_connections.contains(&connection_id) {
+            return false;
+        }
+        let affected = self.tabs.iter().filter(|t| {
+            t.connection_id == connection_id && matches!(t.content, WorkTabContent::Redis(_))
+        });
+        let (dirty, summaries) = Self::collect_dirty_for_tabs(affected, cx);
+        if should_confirm_quit(dirty) {
+            self.pending_guard = Some(PendingGuardPrompt {
+                action: PendingGuardAction::ExecuteRedisConsole {
+                    tab_id,
+                    connection_id,
+                    script,
+                },
+                dirty_count: dirty,
+                summary_items: summaries,
+            });
+            cx.notify();
+            return true;
+        }
+        self.execute_redis_console_on_tab(&tab_id, script, window, cx);
+        false
+    }
+
+    fn execute_redis_console_on_tab(
+        &mut self,
+        tab_id: &str,
+        script: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id)
+            && let WorkTabContent::Redis(ref view) = tab.content
+        {
+            view.update(cx, |v, cx| v.execute_console_confirmed(script, window, cx));
+        }
+    }
+
     /// Evaluates the `Cmd+Q` unsaved-changes guard.
     ///
     /// Returns `true` if pending edits exist and the confirmation modal was opened (quit deferred),
     /// or `false` if clean exit (`disconnect_all` + `cx.quit()`) was initiated.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.has_any_applying_tabs(cx) {
+            self.reject_due_to_applying(cx);
+            return false;
+        }
         let (dirty, summaries) = Self::collect_dirty_for_tabs(self.tabs.iter(), cx);
         if should_confirm_quit(dirty) {
             self.pending_guard = Some(PendingGuardPrompt {
@@ -484,6 +614,7 @@ impl WorkbenchApp {
                 }
                 Err(err) => {
                     app.handle_backend_error(None, err, cx);
+                    app.reload_workspace_layout(window, cx);
                 }
             });
         })
@@ -586,9 +717,69 @@ impl WorkbenchApp {
         self.sessions.len()
     }
 
+    pub fn sessions(&self) -> &[ConnectSession] {
+        &self.sessions
+    }
+
     /// Helper for headless tests to inspect whether an error banner is currently displayed.
     pub fn has_error_banner(&self) -> bool {
         matches!(self.banner, Some(WorkbenchBanner::Error { .. }))
+    }
+
+    pub fn banner_message(&self) -> Option<&str> {
+        match self.banner.as_ref()? {
+            WorkbenchBanner::Error { detail, .. } => Some(detail.as_str()),
+            WorkbenchBanner::Warning(msg) | WorkbenchBanner::Info(msg) => Some(msg.as_str()),
+        }
+    }
+
+    pub fn open_pg_sql_tab_for_connection(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let id = self.open_pg_sql_tab(connection_id, window, cx);
+        self.select_tab(&id, cx);
+        id
+    }
+
+    pub fn refresh_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connect_modal.is_some()
+            || self.pending_guard.is_some()
+            || self.pending_delete_profile.is_some()
+            || self.finder_open
+        {
+            return;
+        }
+        let Some(active_id) = self.active_tab_id.clone() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.id == active_id) else {
+            return;
+        };
+        let connection_id = tab.connection_id.clone();
+        match &tab.content {
+            WorkTabContent::PgData(grid) => {
+                let grid = grid.clone();
+                grid.update(cx, |g, cx| g.refresh_current_view(window, cx));
+            }
+            WorkTabContent::Redis(view) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.request_refresh(window, cx));
+            }
+            WorkTabContent::PgSql(editor) => {
+                let disconnected = editor.read(cx).is_disconnected();
+                if !disconnected
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|s| s.connection_id() == connection_id)
+                {
+                    self.refresh_pg_session(connection_id, window, cx);
+                }
+            }
+        }
     }
 
     fn bump_session_generation(&mut self, connection_id: &str) -> u64 {
@@ -657,7 +848,7 @@ impl WorkbenchApp {
         {
             self.handle_disconnected_session(cid, cx);
             detail = format!(
-                "{detail} (연결이 종료되어 세션을 정리했습니다. 열린 SQL 편집기 내용은 보존됩니다.)"
+                "{detail} (연결이 종료되어 세션을 정리했습니다. 열린 SQL 편집기와 미저장 편집 탭은 보존됩니다.)"
             );
         }
         let code_part = error
@@ -676,19 +867,50 @@ impl WorkbenchApp {
         self.sessions.retain(|s| s.connection_id() != connection_id);
         self.switching_connections.remove(connection_id);
         self.bump_session_generation(connection_id);
-
-        for tab in &self.tabs {
-            if tab.connection_id == connection_id
-                && let WorkTabContent::PgSql(ref editor) = tab.content
-            {
-                editor.update(cx, |ed, cx| ed.mark_disconnected(cx));
+        if let Some(ref prompt) = self.pending_guard {
+            let stale_for_conn = match &prompt.action {
+                PendingGuardAction::Disconnect { connection_id: cid }
+                | PendingGuardAction::SwitchDatabase {
+                    connection_id: cid, ..
+                }
+                | PendingGuardAction::ExecuteRedisConsole {
+                    connection_id: cid, ..
+                } => cid == connection_id,
+                _ => false,
+            };
+            if stale_for_conn {
+                self.pending_guard = None;
             }
         }
 
-        // Preserve SQL editor tabs so user queries are never lost on disconnect/timeout.
-        self.tabs.retain(|t| {
-            t.connection_id != connection_id || matches!(t.content, WorkTabContent::PgSql(_))
-        });
+        // Preserve SQL editor tabs AND any PG grid / Redis tabs with unsaved edits or drafts,
+        // marking them disconnected so server actions are disabled while edits stay visible.
+        let mut retained_ids = HashSet::new();
+        for tab in &self.tabs {
+            if tab.connection_id != connection_id {
+                retained_ids.insert(tab.id.clone());
+                continue;
+            }
+            match &tab.content {
+                WorkTabContent::PgSql(editor) => {
+                    editor.update(cx, |ed, cx| ed.mark_disconnected(cx));
+                    retained_ids.insert(tab.id.clone());
+                }
+                WorkTabContent::PgData(grid) => {
+                    if grid.read(cx).has_dirty_changes(cx) {
+                        grid.update(cx, |g, cx| g.mark_disconnected(cx));
+                        retained_ids.insert(tab.id.clone());
+                    }
+                }
+                WorkTabContent::Redis(view) => {
+                    if view.read(cx).has_unsaved_draft(cx) {
+                        view.update(cx, |v, cx| v.mark_disconnected(cx));
+                        retained_ids.insert(tab.id.clone());
+                    }
+                }
+            }
+        }
+        self.tabs.retain(|t| retained_ids.contains(&t.id));
 
         if self
             .active_tab_id
@@ -778,11 +1000,24 @@ impl WorkbenchApp {
                 Ok((layout, sessions)) => {
                     app.folders = layout.folders.clone();
                     app.profiles = layout.profiles.clone();
-                    app.sessions = sessions.clone();
+                    for session in sessions {
+                        if !app
+                            .sessions
+                            .iter()
+                            .any(|existing| existing.connection_id() == session.connection_id())
+                        {
+                            app.sessions.push(session);
+                        }
+                    }
                     app.sidebar.update(cx, |sb, cx| {
                         sb.set_layout(layout.folders, layout.profiles, cx);
-                        sb.set_sessions(sessions, cx);
                     });
+                    app.sync_sidebar_sessions(cx);
+                    if app.banner.is_none()
+                        && let Some(warning) = app.backend.appearance_load_warning()
+                    {
+                        app.banner = Some(WorkbenchBanner::Warning(warning));
+                    }
 
                     if is_mock {
                         let sql_tab_id = app.open_pg_sql_tab("conn-prof-shop-pg", window, cx);
@@ -955,8 +1190,33 @@ impl WorkbenchApp {
         if self.switching_connections.contains(&connection_id) {
             return;
         }
+        if self.has_applying_tabs_for_connection(&connection_id, cx) {
+            self.reject_due_to_applying(cx);
+            return;
+        }
         let switch_gen = self.bump_session_generation(&connection_id);
         self.set_connection_switching(&connection_id, true, switch_gen, cx);
+
+        // Immediately clear cached sidebar Redis keys when starting a Redis DB switch so stale
+        // keys from the previous database cannot be clicked while the switch is in flight.
+        let prev_redis_keys = self.sessions.iter_mut().find_map(|s| match s {
+            ConnectSession::Redis {
+                connection_id: cid,
+                keys,
+                cursor,
+                has_more,
+                ..
+            } if cid == &connection_id => {
+                let saved = (std::mem::take(keys), *cursor, *has_more);
+                *cursor = 0;
+                *has_more = false;
+                Some(saved)
+            }
+            _ => None,
+        });
+        if prev_redis_keys.is_some() {
+            self.sync_sidebar_sessions(cx);
+        }
 
         let backend = self.backend.clone();
         let cid_bg = connection_id.clone();
@@ -1037,6 +1297,24 @@ impl WorkbenchApp {
                         )));
                     }
                     Err(err) => {
+                        if !err.disconnected
+                            && let Some((saved_keys, saved_cursor, saved_has_more)) =
+                                prev_redis_keys
+                            && let Some(ConnectSession::Redis {
+                                keys,
+                                cursor,
+                                has_more,
+                                ..
+                            }) = app
+                                .sessions
+                                .iter_mut()
+                                .find(|s| s.connection_id() == connection_id)
+                        {
+                            *keys = saved_keys;
+                            *cursor = saved_cursor;
+                            *has_more = saved_has_more;
+                            app.sync_sidebar_sessions(cx);
+                        }
                         app.set_connection_switching(&connection_id, false, settled_gen, cx);
                         app.handle_backend_error(Some(&connection_id), err, cx);
                     }
@@ -1049,7 +1327,7 @@ impl WorkbenchApp {
     fn propagate_redis_db_change_to_siblings(
         &mut self,
         connection_id: &str,
-        source_entity: EntityId,
+        source_entity: Option<EntityId>,
         db: i64,
         databases: Vec<i64>,
         window: &mut Window,
@@ -1060,11 +1338,127 @@ impl WorkbenchApp {
         for tab in &self.tabs {
             if tab.connection_id == connection_id
                 && let WorkTabContent::Redis(ref view) = tab.content
-                && view.entity_id() != source_entity
+                && source_entity.is_none_or(|src| view.entity_id() != src)
             {
                 view.update(cx, |v, cx| {
                     v.sync_db_state(db, normalized_dbs.clone(), settled_gen, window, cx);
                 });
+            }
+        }
+    }
+
+    fn refresh_pg_session(
+        &mut self,
+        connection_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.switching_connections.contains(&connection_id) {
+            return;
+        }
+        let expected_gen = self.current_session_generation(&connection_id);
+        let backend = self.backend.clone();
+        let cid_bg = connection_id.clone();
+        let task = TokioBridge::spawn(cx, async move { backend.refresh(&cid_bg).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.current_session_generation(&connection_id) != expected_gen {
+                    return;
+                }
+                match res {
+                    Ok(refreshed) => {
+                        if let Some(ConnectSession::Postgres {
+                            relations,
+                            databases,
+                            ..
+                        }) = app
+                            .sessions
+                            .iter_mut()
+                            .find(|s| s.connection_id() == connection_id)
+                        {
+                            *relations = refreshed
+                                .relations
+                                .into_iter()
+                                .map(PgRelation::from)
+                                .collect();
+                            *databases = refreshed.databases;
+                        }
+                        app.sync_sidebar_sessions(cx);
+                        app.banner = Some(WorkbenchBanner::Info(
+                            "데이터베이스 스키마 목록을 새로고침했습니다.".into(),
+                        ));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.handle_backend_error(Some(&connection_id), err, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn rebind_pg_sql_tab(
+        &mut self,
+        editor_entity_id: EntityId,
+        target_connection_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target_profile_id, target_database, target_label, is_production)) =
+            self.sessions.iter().find_map(|s| match s {
+                ConnectSession::Postgres {
+                    connection_id,
+                    profile_id,
+                    profile_name,
+                    is_production,
+                    info,
+                    ..
+                } if connection_id == target_connection_id => Some((
+                    profile_id.clone(),
+                    Some(info.database.clone()),
+                    format!("{profile_name} / {}", info.database),
+                    *is_production,
+                )),
+                _ => None,
+            })
+        else {
+            self.banner = Some(WorkbenchBanner::Warning(
+                "선택한 PostgreSQL 연결이 더 이상 활성 상태가 아닙니다.".into(),
+            ));
+            cx.notify();
+            return;
+        };
+
+        let session_gen = self.current_session_generation(target_connection_id);
+        let switching = self.switching_connections.contains(target_connection_id);
+        for tab in &mut self.tabs {
+            if let WorkTabContent::PgSql(ref editor) = tab.content
+                && editor.entity_id() == editor_entity_id
+            {
+                tab.connection_id = target_connection_id.to_owned();
+                tab.profile_id = target_profile_id.clone();
+                let next_cid = target_connection_id.to_owned();
+                let next_db = target_database.clone();
+                let next_label = target_label.clone();
+                editor.update(cx, |ed, cx| {
+                    ed.reconnect_to_session(
+                        next_cid,
+                        next_db,
+                        next_label,
+                        is_production,
+                        session_gen,
+                        cx,
+                    );
+                    if switching {
+                        ed.set_db_switching(true, session_gen, cx);
+                    }
+                });
+                self.banner = Some(WorkbenchBanner::Info(format!(
+                    "SQL 탭을 '{target_label}' 연결에 다시 연결했습니다. 준비되면 ⌘Enter로 실행하세요."
+                )));
+                cx.notify();
+                return;
             }
         }
     }
@@ -1175,50 +1569,7 @@ impl WorkbenchApp {
                 self.request_disconnect_session(&connection_id, cx);
             }
             SidebarEvent::RefreshSession(connection_id) => {
-                if self.switching_connections.contains(&connection_id) {
-                    return;
-                }
-                let expected_gen = self.current_session_generation(&connection_id);
-                let backend = self.backend.clone();
-                let cid_bg = connection_id.clone();
-                let task = TokioBridge::spawn(cx, async move { backend.refresh(&cid_bg).await });
-                cx.spawn_in(window, async move |this, cx| {
-                    let res = task.await;
-                    let _ = this.update_in(cx, |app, _, cx| {
-                        if app.current_session_generation(&connection_id) != expected_gen {
-                            return;
-                        }
-                        match res {
-                            Ok(refreshed) => {
-                                if let Some(ConnectSession::Postgres {
-                                    relations,
-                                    databases,
-                                    ..
-                                }) = app
-                                    .sessions
-                                    .iter_mut()
-                                    .find(|s| s.connection_id() == connection_id)
-                                {
-                                    *relations = refreshed
-                                        .relations
-                                        .into_iter()
-                                        .map(PgRelation::from)
-                                        .collect();
-                                    *databases = refreshed.databases;
-                                }
-                                app.sync_sidebar_sessions(cx);
-                                app.banner = Some(WorkbenchBanner::Info(
-                                    "데이터베이스 스키마 목록을 새로고침했습니다.".into(),
-                                ));
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                app.handle_backend_error(Some(&connection_id), err, cx);
-                            }
-                        }
-                    });
-                })
-                .detach();
+                self.refresh_pg_session(connection_id, window, cx);
             }
             SidebarEvent::SwitchDatabase {
                 connection_id,
@@ -1276,11 +1627,43 @@ impl WorkbenchApp {
         cx.notify();
     }
 
+    fn pg_rebind_targets(&self) -> Vec<PgRebindTarget> {
+        self.sessions
+            .iter()
+            .filter_map(|s| match s {
+                ConnectSession::Postgres {
+                    connection_id,
+                    profile_name,
+                    is_production,
+                    info,
+                    ..
+                } => Some(PgRebindTarget {
+                    connection_id: connection_id.clone(),
+                    label: format!("{profile_name} / {}", info.database),
+                    is_production: *is_production,
+                }),
+                ConnectSession::Redis { .. } => None,
+            })
+            .collect()
+    }
+
+    fn sync_pg_sql_rebind_targets(&self, cx: &mut Context<Self>) {
+        let targets = self.pg_rebind_targets();
+        for tab in &self.tabs {
+            if let WorkTabContent::PgSql(ref editor) = tab.content {
+                editor.update(cx, |ed, cx| {
+                    ed.set_available_pg_targets(targets.clone(), cx);
+                });
+            }
+        }
+    }
+
     fn sync_sidebar_sessions(&mut self, cx: &mut Context<Self>) {
         let sessions = self.sessions.clone();
         self.sidebar.update(cx, |sb, cx| {
             sb.set_sessions(sessions, cx);
         });
+        self.sync_pg_sql_rebind_targets(cx);
     }
 
     fn next_id(&mut self, prefix: &str) -> String {
@@ -1410,8 +1793,9 @@ impl WorkbenchApp {
         let backend = self.backend.clone();
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
+        let rebind_targets = self.pg_rebind_targets();
         let view = cx.new(|cx| {
-            PgSqlEditorView::new_with_session_state(
+            let mut ed = PgSqlEditorView::new_with_session_state(
                 backend,
                 connection_id.to_string(),
                 expected_database,
@@ -1421,16 +1805,23 @@ impl WorkbenchApp {
                 session_gen,
                 window,
                 cx,
-            )
+            );
+            ed.set_available_pg_targets(rebind_targets, cx);
+            ed
         });
         self._subscriptions.push(cx.subscribe(
             &view,
-            |this, _, event: &PgSqlEditorEvent, cx| match event.clone() {
+            |this, emitter, event: &PgSqlEditorEvent, cx| match event.clone() {
                 PgSqlEditorEvent::BackendError {
                     connection_id,
                     error,
                 } => {
                     this.handle_backend_error(Some(&connection_id), error, cx);
+                }
+                PgSqlEditorEvent::RequestRebindSession {
+                    target_connection_id,
+                } => {
+                    this.rebind_pg_sql_tab(emitter.entity_id(), &target_connection_id, cx);
                 }
             },
         ));
@@ -1463,11 +1854,15 @@ impl WorkbenchApp {
             })
         {
             if let Some(k) = key.clone() {
+                let mut switched_immediately = true;
                 if let WorkTabContent::Redis(ref view) = existing.content {
+                    switched_immediately = !view.read(cx).has_unsaved_draft(cx);
                     view.update(cx, |v, cx| v.select_key(k.clone(), window, cx));
                 }
-                existing.title = format!("키 {k}");
-                existing.sidebar_target = Some(format!("redis:{connection_id}:{k}"));
+                if switched_immediately {
+                    existing.title = format!("키 {k}");
+                    existing.sidebar_target = Some(format!("redis:{connection_id}:{k}"));
+                }
             }
             return existing.id.clone();
         }
@@ -1535,7 +1930,7 @@ impl WorkbenchApp {
                     {
                         this.propagate_redis_db_change_to_siblings(
                             connection_id,
-                            source_id,
+                            Some(source_id),
                             info.db,
                             databases.clone(),
                             window,
@@ -1545,10 +1940,14 @@ impl WorkbenchApp {
                     this.upsert_session(*session, cx);
                 }
                 RedisBrowserEvent::ConsoleDbChanged { connection_id, db } => {
-                    let source_id = emitter.entity_id();
                     let mut dbs = (0..16).collect::<Vec<_>>();
                     if let Some(ConnectSession::Redis {
-                        info, databases, ..
+                        info,
+                        databases,
+                        keys,
+                        cursor,
+                        has_more,
+                        ..
                     }) = this
                         .sessions
                         .iter_mut()
@@ -1556,11 +1955,14 @@ impl WorkbenchApp {
                     {
                         info.db = db;
                         *databases = normalized_redis_databases(databases, db);
+                        keys.clear();
+                        *cursor = 0;
+                        *has_more = false;
                         dbs = databases.clone();
                     }
                     this.propagate_redis_db_change_to_siblings(
                         &connection_id,
-                        source_id,
+                        None,
                         db,
                         dbs,
                         window,
@@ -1607,6 +2009,26 @@ impl WorkbenchApp {
                 }
                 RedisBrowserEvent::RequestSwitchDatabase { connection_id, db } => {
                     this.request_switch_database(connection_id, db.to_string(), window, cx);
+                }
+                RedisBrowserEvent::RequestConsoleExecution {
+                    connection_id,
+                    script,
+                } => {
+                    let source_id = emitter.entity_id();
+                    if let Some(tab_id) = this.tabs.iter().find_map(|t| match &t.content {
+                        WorkTabContent::Redis(v) if v.entity_id() == source_id => {
+                            Some(t.id.clone())
+                        }
+                        _ => None,
+                    }) {
+                        this.request_redis_console_execution(
+                            tab_id,
+                            connection_id,
+                            script,
+                            window,
+                            cx,
+                        );
+                    }
                 }
             },
         ));
@@ -1919,6 +2341,13 @@ impl WorkbenchApp {
                 Some(title),
                 detail,
             ),
+            WorkbenchBanner::Warning(text) => (
+                palette.dirty_bg,
+                palette.dirty_fg,
+                palette.dirty_border,
+                Some("주의".to_string()),
+                text,
+            ),
             WorkbenchBanner::Info(text) => (
                 palette.success_bg,
                 palette.success_fg,
@@ -2123,9 +2552,10 @@ impl WorkbenchApp {
                                     WorkTabContent::Redis(view) => view.read(cx).dirty_count(cx),
                                     WorkTabContent::PgSql(_) => 0,
                                 };
-                                let is_sql_disconnected = match &tab.content {
+                                let is_tab_disconnected = match &tab.content {
                                     WorkTabContent::PgSql(ed) => ed.read(cx).is_disconnected(),
-                                    _ => false,
+                                    WorkTabContent::PgData(grid) => grid.read(cx).is_disconnected(),
+                                    WorkTabContent::Redis(view) => view.read(cx).is_disconnected(),
                                 };
                                 let accent = match tab.engine {
                                     EngineKind::Postgres => palette.pg_color,
@@ -2196,7 +2626,7 @@ impl WorkbenchApp {
                                             })
                                             .child(tab.title.clone()),
                                     )
-                                    .when(is_sql_disconnected, |row| {
+                                    .when(is_tab_disconnected, |row| {
                                         row.child(
                                             div()
                                                 .px(px(4.))
@@ -2451,6 +2881,14 @@ impl WorkbenchApp {
                 ),
                 "저장하지 않고 DB 전환",
             ),
+            PendingGuardAction::ExecuteRedisConsole { .. } => (
+                "저장하지 않은 변경 사항이 있습니다",
+                format!(
+                    "이 Redis 콘솔 명령은 DB를 변경할 수 있으며, 실행 시 저장되지 않은 {}건의 초안이 사라질 수 있습니다. 계속 실행하시겠습니까?",
+                    prompt.dirty_count
+                ),
+                "초안 무시하고 콘솔 실행",
+            ),
             PendingGuardAction::Quit => (
                 "저장하지 않은 변경 사항이 있습니다",
                 format!(
@@ -2667,6 +3105,12 @@ impl WorkbenchApp {
     }
 }
 
+impl Focusable for WorkbenchApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for WorkbenchApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
@@ -2724,6 +3168,7 @@ impl Render for WorkbenchApp {
             });
 
         v_flex()
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .bg(palette.canvas)
@@ -2781,6 +3226,17 @@ impl Render for WorkbenchApp {
                     window.prevent_default();
                     this.request_quit(cx);
                 } else if cmd
+                    && !event.keystroke.modifiers.shift
+                    && event.keystroke.key == "r"
+                    && this.connect_modal.is_none()
+                    && this.pending_guard.is_none()
+                    && this.pending_delete_profile.is_none()
+                    && !this.finder_open
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.refresh_active_tab(window, cx);
+                } else if cmd
                     && event.keystroke.key == "w"
                     && let Some(id) = this.active_tab_id.clone()
                 {
@@ -2825,7 +3281,7 @@ impl Render for WorkbenchApp {
                     .border_color(palette.line)
                     .text_size(px(11.))
                     .text_color(palette.text_muted)
-                    .child("⌘N 새 연결 · 더블클릭/Enter 셀 편집 · ⌘Enter SQL 실행 · ⌘P 빠른 찾기 · ⌘B 사이드바 · ⌘W 탭 닫기 · ⌘Q 종료")
+                    .child("⌘N 새 연결 · 더블클릭/Enter 셀 편집 · ⌘Enter SQL 실행 · ⌘R 새로고침 · ⌘P 빠른 찾기 · ⌘B 사이드바 · ⌘W 탭 닫기 · ⌘Q 종료")
                     .child(if is_mock {
                         "GPUI 0.3.0 · Mock Demo Mode"
                     } else {

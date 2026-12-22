@@ -573,6 +573,22 @@ impl ConnectModal {
         self.busy
     }
 
+    pub fn editing_profile_id(&self) -> Option<&str> {
+        self.editing_profile_id.as_deref()
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    pub fn submit_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_save(window, cx);
+    }
+
+    pub fn submit_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_connect(window, cx);
+    }
+
     pub fn current_form_data(&self, cx: &App) -> ConnectFormData {
         self.snapshot_form(cx)
     }
@@ -753,18 +769,35 @@ impl ConnectModal {
             is_production: form.is_production,
             accent_hex: form.accent_hex,
         };
+        let saved_pw_flag = form.save_secrets && !form.password.is_empty();
         self.busy = true;
         self.error_message = None;
+
+        enum SaveOutcome {
+            Saved(Box<SavedProfile>),
+            SavedButAppearanceFailed {
+                profile: Box<SavedProfile>,
+                error: CommandError,
+            },
+        }
 
         let backend = self.backend.clone();
         let task = TokioBridge::spawn(cx, async move {
             let mut saved = backend.save_connection(save_input).await?;
-            backend
+            match backend
                 .set_profile_appearance(&saved.profile.id, appearance)
-                .await?;
-            saved.is_production = appearance.is_production;
-            saved.accent_hex = appearance.accent_hex;
-            Ok(saved)
+                .await
+            {
+                Ok(()) => {
+                    saved.is_production = appearance.is_production;
+                    saved.accent_hex = appearance.accent_hex;
+                    Ok(SaveOutcome::Saved(Box::new(saved)))
+                }
+                Err(error) => Ok(SaveOutcome::SavedButAppearanceFailed {
+                    profile: Box::new(saved),
+                    error,
+                }),
+            }
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -772,8 +805,21 @@ impl ConnectModal {
             let _ = this.update_in(cx, |modal, _, cx| {
                 modal.busy = false;
                 match res {
-                    Ok(profile) => {
-                        cx.emit(ConnectModalEvent::Saved { profile });
+                    Ok(SaveOutcome::Saved(profile)) => {
+                        cx.emit(ConnectModalEvent::Saved { profile: *profile });
+                    }
+                    Ok(SaveOutcome::SavedButAppearanceFailed { profile, error }) => {
+                        let profile_id = profile.profile.id.clone();
+                        modal.editing_profile_id = Some(profile_id.clone());
+                        if saved_pw_flag {
+                            modal.has_saved_password = true;
+                        }
+                        modal.error_message = Some(format!(
+                            "연결 프로필 '{}'은(는) 저장되었지만 표시 설정 저장에 실패했습니다: {}",
+                            profile.name(),
+                            error.message
+                        ));
+                        cx.emit(ConnectModalEvent::ProfilePersisted { profile_id });
                     }
                     Err(err) => {
                         modal.error_message = Some(err.message);
@@ -816,6 +862,10 @@ impl ConnectModal {
 
             enum SaveConnectOutcome {
                 Connected(Box<ConnectSession>),
+                SavedButAppearanceFailed {
+                    profile: Box<SavedProfile>,
+                    error: CommandError,
+                },
                 SavedButConnectFailed {
                     profile_id: String,
                     error: CommandError,
@@ -824,9 +874,15 @@ impl ConnectModal {
 
             let task = TokioBridge::spawn(cx, async move {
                 let saved = backend.save_connection(save_input).await?;
-                backend
+                if let Err(error) = backend
                     .set_profile_appearance(&saved.profile.id, appearance)
-                    .await?;
+                    .await
+                {
+                    return Ok(SaveConnectOutcome::SavedButAppearanceFailed {
+                        profile: Box::new(saved),
+                        error,
+                    });
+                }
                 let saved_id = saved.profile.id.clone();
                 match backend
                     .connect_saved_connection(&saved_id, secrets_override, None)
@@ -850,6 +906,19 @@ impl ConnectModal {
                                 session: *session,
                                 reload_layout: true,
                             });
+                        }
+                        Ok(SaveConnectOutcome::SavedButAppearanceFailed { profile, error }) => {
+                            let profile_id = profile.profile.id.clone();
+                            modal.editing_profile_id = Some(profile_id.clone());
+                            if saved_pw_flag {
+                                modal.has_saved_password = true;
+                            }
+                            modal.error_message = Some(format!(
+                                "연결 프로필 '{}'은(는) 저장되었지만 표시 설정 저장에 실패했습니다: {}",
+                                profile.name(),
+                                error.message
+                            ));
+                            cx.emit(ConnectModalEvent::ProfilePersisted { profile_id });
                         }
                         Ok(SaveConnectOutcome::SavedButConnectFailed { profile_id, error }) => {
                             // Record the persisted profile ID so retrying "연결" updates it

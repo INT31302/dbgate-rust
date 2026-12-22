@@ -13,11 +13,21 @@ use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use std::ops::Range;
 use std::sync::Arc;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgRebindTarget {
+    pub connection_id: String,
+    pub label: String,
+    pub is_production: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum PgSqlEditorEvent {
     BackendError {
         connection_id: String,
         error: CommandError,
+    },
+    RequestRebindSession {
+        target_connection_id: String,
     },
 }
 
@@ -266,6 +276,7 @@ pub struct PgSqlEditorView {
     exporting: bool,
     db_switching: bool,
     disconnected: bool,
+    available_pg_targets: Vec<PgRebindTarget>,
     request_seq: u64,
     session_generation: u64,
     status_notice: Option<String>,
@@ -350,6 +361,7 @@ impl PgSqlEditorView {
             exporting: false,
             db_switching: initial_db_switching,
             disconnected: false,
+            available_pg_targets: Vec::new(),
             request_seq: 0,
             session_generation: initial_session_generation,
             status_notice: None,
@@ -393,6 +405,36 @@ impl PgSqlEditorView {
 
     pub fn is_db_switching(&self) -> bool {
         self.db_switching
+    }
+
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
+    }
+
+    pub fn available_pg_targets(&self) -> &[PgRebindTarget] {
+        &self.available_pg_targets
+    }
+
+    pub fn set_available_pg_targets(
+        &mut self,
+        targets: Vec<PgRebindTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        self.available_pg_targets = targets;
+        cx.notify();
+    }
+
+    pub fn request_rebind_session(
+        &mut self,
+        target_connection_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.disconnected {
+            return;
+        }
+        cx.emit(PgSqlEditorEvent::RequestRebindSession {
+            target_connection_id,
+        });
     }
 
     fn clear_result(&mut self, cx: &mut Context<Self>) {
@@ -454,12 +496,13 @@ impl PgSqlEditorView {
         self.on_database_switched(current_expected, target_label, is_production, next_gen, cx);
     }
 
-    /// Marks the editor disconnected without destroying the user's SQL buffer.
+    /// Marks the editor disconnected, clears stale query results, and preserves the SQL buffer.
     pub fn mark_disconnected(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
         self.db_switching = false;
         self.running = false;
         self.request_seq = self.request_seq.wrapping_add(1);
+        self.clear_result(cx);
         cx.notify();
     }
 
@@ -821,16 +864,62 @@ impl Render for PgSqlEditorView {
                                             ),
                                     )
                                     .when(self.disconnected, |pane| {
+                                        let targets = self.available_pg_targets.clone();
                                         pane.child(
-                                            div()
+                                            v_flex()
                                                 .px_3()
                                                 .py_1p5()
+                                                .gap_1p5()
                                                 .bg(palette.prod_bg)
                                                 .border_b_1()
                                                 .border_color(palette.prod_fg.opacity(0.4))
-                                                .text_xs()
-                                                .text_color(palette.prod_fg)
-                                                .child("서버 연결이 끊어졌습니다. 작성한 SQL 내용은 안전하게 보존됩니다. 좌측 탐색기에서 다시 연결한 뒤 수동으로 재실행하세요."),
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.prod_fg)
+                                                        .child("서버 연결이 끊어졌습니다. 작성한 SQL 내용은 안전하게 보존되며 이전 결과는 초기화되었습니다. 다시 연결한 뒤 수동으로 실행하세요."),
+                                                )
+                                                .when(!targets.is_empty(), |banner| {
+                                                    banner.child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(palette.text)
+                                                                    .child("연결 대상 선택:"),
+                                                            )
+                                                            .children(targets.into_iter().enumerate().map(
+                                                                |(ix, target)| {
+                                                                    let target_cid = target.connection_id;
+                                                                    let btn_label = if target.is_production {
+                                                                        format!("▲ {}", target.label)
+                                                                    } else {
+                                                                        target.label
+                                                                    };
+                                                                    Button::new((
+                                                                        "rebind-pg-target",
+                                                                        ix,
+                                                                    ))
+                                                                    .label(btn_label)
+                                                                    .xsmall()
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.request_rebind_session(
+                                                                                target_cid.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
                                         )
                                     })
                                     .child(

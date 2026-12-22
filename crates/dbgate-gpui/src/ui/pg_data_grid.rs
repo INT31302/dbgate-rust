@@ -956,6 +956,7 @@ pub struct PgDataGridView {
     loading: bool,
     applying: bool,
     db_switching: bool,
+    disconnected: bool,
     session_generation: u64,
     load_seq: u64,
     ddl_seq: u64,
@@ -1044,7 +1045,7 @@ impl PgDataGridView {
 
         let weak = cx.entity().downgrade();
         let mut delegate = PgGridDelegate::new(weak, inline_input.clone());
-        delegate.locked = initial_db_switching;
+        delegate.locked = true;
         let table_state = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .col_resizable(true)
@@ -1134,6 +1135,7 @@ impl PgDataGridView {
             loading: !initial_db_switching,
             applying: false,
             db_switching: initial_db_switching,
+            disconnected: false,
             session_generation: initial_session_generation,
             load_seq: 0,
             ddl_seq: 0,
@@ -1163,6 +1165,14 @@ impl PgDataGridView {
         self.table_state.clone()
     }
 
+    fn sync_delegate_lock(&mut self, cx: &mut Context<Self>) {
+        let locked = self.applying || self.loading || self.db_switching || self.disconnected;
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().locked = locked;
+            cx.notify();
+        });
+    }
+
     pub fn set_db_switching(
         &mut self,
         switching: bool,
@@ -1178,7 +1188,7 @@ impl PgDataGridView {
             self.loading = false;
             self.ddl_loading = false;
         }
-        let locked = self.applying || self.db_switching;
+        let locked = self.applying || self.loading || self.db_switching || self.disconnected;
         self.table_state.update(cx, |table, cx| {
             table.delegate_mut().locked = locked;
             if switching {
@@ -1187,6 +1197,25 @@ impl PgDataGridView {
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// Marks the grid disconnected while keeping staged unsaved edits and loaded rows visible
+    /// for review, export, discard, or tab close.
+    pub fn mark_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.disconnected = true;
+        self.db_switching = false;
+        self.loading = false;
+        self.applying = false;
+        self.ddl_loading = false;
+        self.load_seq = self.load_seq.wrapping_add(1);
+        self.ddl_seq = self.ddl_seq.wrapping_add(1);
+        self._load_task = None;
+        self.sync_delegate_lock(cx);
+        cx.notify();
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected
     }
 
     pub fn is_applying(&self) -> bool {
@@ -1283,15 +1312,18 @@ impl PgDataGridView {
     }
 
     pub fn refresh_current_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.applying || self.db_switching {
+        if self.applying || self.db_switching || self.disconnected {
             return;
         }
         match self.view_mode {
             GridViewMode::Ddl => {
+                if self.ddl_loading {
+                    return;
+                }
                 self.reload_ddl(window, cx);
             }
             GridViewMode::Data => {
-                if !self.guard_reload_for_dirty_state(window, cx) {
+                if self.loading || !self.guard_reload_for_dirty_state(window, cx) {
                     return;
                 }
                 self.ddl_loaded = false;
@@ -1305,7 +1337,7 @@ impl PgDataGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.applying || self.db_switching {
+        if self.applying || self.db_switching || self.disconnected {
             return false;
         }
         let identity_mode = self.table_state.read(cx).delegate().identity_mode;
@@ -1398,7 +1430,7 @@ impl PgDataGridView {
     }
 
     pub fn reload_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.db_switching {
+        if self.db_switching || self.disconnected {
             return;
         }
         self.load_seq = self.load_seq.wrapping_add(1);
@@ -1406,6 +1438,7 @@ impl PgDataGridView {
         let expected_gen = self.session_generation;
         self.loading = true;
         self.error_message = None;
+        self.sync_delegate_lock(cx);
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
         let expected_db = self.expected_database.clone();
@@ -1443,6 +1476,7 @@ impl PgDataGridView {
                     return;
                 }
                 view.loading = false;
+                view.sync_delegate_lock(cx);
                 match result {
                     Ok(data) => {
                         view.total_rows = data.total_rows;
@@ -1488,14 +1522,14 @@ impl PgDataGridView {
     }
 
     fn load_ddl_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ddl_loaded || self.ddl_loading || self.db_switching {
+        if self.ddl_loaded || self.ddl_loading || self.db_switching || self.disconnected {
             return;
         }
         self.reload_ddl(window, cx);
     }
 
     fn reload_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.db_switching {
+        if self.db_switching || self.disconnected {
             return;
         }
         self.ddl_loaded = false;
@@ -1726,7 +1760,7 @@ impl PgDataGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.applying || self.db_switching {
+        if self.applying || self.loading || self.db_switching || self.disconnected {
             return;
         }
         let already_editing_other = self
@@ -1757,7 +1791,7 @@ impl PgDataGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.applying || self.db_switching {
+        if self.applying || self.loading || self.db_switching || self.disconnected {
             return;
         }
         let edit_info = {
@@ -1813,7 +1847,7 @@ impl PgDataGridView {
     }
 
     pub fn commit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.applying || self.db_switching {
+        if self.applying || self.loading || self.db_switching || self.disconnected {
             return false;
         }
         let new_val = self.inline_input.read(cx).value().to_string();
@@ -1833,7 +1867,7 @@ impl PgDataGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.applying || self.db_switching {
+        if self.applying || self.loading || self.db_switching || self.disconnected {
             return;
         }
         let _ = self.commit_inline_edit_value(val, window, cx);
@@ -1942,8 +1976,8 @@ impl PgDataGridView {
         cx.notify();
     }
 
-    fn add_staged_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.applying || self.db_switching {
+    pub fn add_staged_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying || self.loading || self.db_switching || self.disconnected {
             return;
         }
         let mut first_editable_col = 0usize;
@@ -1993,7 +2027,7 @@ impl PgDataGridView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.applying || self.db_switching {
+        if self.applying || self.loading || self.db_switching || self.disconnected {
             return;
         }
         self.table_state.update(cx, |table, cx| {
@@ -2038,7 +2072,7 @@ impl PgDataGridView {
     }
 
     pub fn discard_changes(&mut self, cx: &mut Context<Self>) {
-        if self.applying || self.db_switching {
+        if self.applying || self.db_switching || self.loading {
             return;
         }
         self.table_state.update(cx, |table, cx| {
@@ -2056,7 +2090,7 @@ impl PgDataGridView {
     }
 
     pub fn apply_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.applying || self.db_switching {
+        if self.applying || self.loading || self.db_switching || self.disconnected {
             return;
         }
         if !self.commit_inline_edit(window, cx) {
@@ -2134,11 +2168,7 @@ impl PgDataGridView {
             let result = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.applying = false;
-                let still_locked = view.db_switching;
-                view.table_state.update(cx, |table, cx| {
-                    table.delegate_mut().locked = still_locked;
-                    cx.notify();
-                });
+                view.sync_delegate_lock(cx);
 
                 if view.session_generation != expected_gen {
                     cx.notify();
@@ -2229,7 +2259,9 @@ impl Render for PgDataGridView {
             self.truncated,
             self.truncation_reason,
         );
-        let controls_locked = self.applying || self.db_switching;
+        let controls_locked = self.applying || self.db_switching || self.disconnected;
+        let edit_locked = controls_locked || self.loading;
+        let discard_disabled = self.applying || self.db_switching || self.loading;
         let refresh_disabled = controls_locked
             || (self.view_mode == GridViewMode::Data && self.loading)
             || (self.view_mode == GridViewMode::Ddl && self.ddl_loading);
@@ -2253,7 +2285,9 @@ impl Render for PgDataGridView {
                     && !event.keystroke.modifiers.modified()
                     && !is_editing
                     && !this.applying
+                    && !this.loading
                     && !this.db_switching
+                    && !this.disconnected
                     && this.view_mode == GridViewMode::Data
                     && let Some((row_ix, col_ix)) = selected_cell
                 {
@@ -2373,7 +2407,9 @@ impl Render for PgDataGridView {
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_muted)
-                                    .child(if self.db_switching {
+                                    .child(if self.disconnected {
+                                        "연결 끊김".to_string()
+                                    } else if self.db_switching {
                                         "DB 전환 중...".to_string()
                                     } else if self.view_mode == GridViewMode::Ddl {
                                         if self.ddl_loading {
@@ -2439,7 +2475,7 @@ impl Render for PgDataGridView {
                                     Button::new("add-row")
                                         .label("+ 행 추가")
                                         .xsmall()
-                                        .disabled(controls_locked)
+                                        .disabled(edit_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_staged_insert(window, cx);
                                         })),
@@ -2456,6 +2492,19 @@ impl Render for PgDataGridView {
                             ),
                     ),
             )
+            .when(self.disconnected, |this| {
+                this.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .bg(palette.prod_bg)
+                        .border_b_1()
+                        .border_color(palette.prod_fg.opacity(0.4))
+                        .text_xs()
+                        .text_color(palette.prod_fg)
+                        .child("서버 연결이 끊어졌습니다. 저장되지 않은 편집 내용은 검토·내보내기·취소(Discard)를 위해 안전하게 유지됩니다."),
+                )
+            })
             // Read-only reason banner (when applicable)
             .when_some(
                 if !editable && self.view_mode == GridViewMode::Data {
@@ -2520,7 +2569,7 @@ impl Render for PgDataGridView {
                                         .label("변경 취소 (Discard)")
                                         .xsmall()
                                         .ghost()
-                                        .disabled(controls_locked)
+                                        .disabled(discard_disabled)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.discard_changes(cx);
                                         })),
@@ -2534,7 +2583,7 @@ impl Render for PgDataGridView {
                                         })
                                         .xsmall()
                                         .primary()
-                                        .disabled(controls_locked)
+                                        .disabled(edit_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.apply_changes(window, cx);
                                         })),

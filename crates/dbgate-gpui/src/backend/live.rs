@@ -30,6 +30,7 @@ pub struct CoreBackend {
     service: DbGateService,
     session_meta: RwLock<HashMap<String, SessionMeta>>,
     appearances: RwLock<HashMap<String, ProfileAppearance>>,
+    appearance_load_error: Option<String>,
     appearance_io_lock: Mutex<()>,
 }
 
@@ -47,17 +48,22 @@ impl CoreBackend {
 
     /// Creates a `CoreBackend` wrapping an explicit [`DbGateService`] (for isolated testing).
     pub fn from_service(service: DbGateService) -> Self {
-        let initial_appearances = Self::load_appearances_sync(&service);
+        let (initial_appearances, appearance_load_error) = Self::load_appearances_sync(&service);
         Self {
             service,
             session_meta: RwLock::new(HashMap::new()),
             appearances: RwLock::new(initial_appearances),
+            appearance_load_error,
             appearance_io_lock: Mutex::new(()),
         }
     }
 
     pub fn service(&self) -> &DbGateService {
         &self.service
+    }
+
+    pub fn appearance_load_error(&self) -> Option<&str> {
+        self.appearance_load_error.as_deref()
     }
 
     fn appearance_file_path(service: &DbGateService) -> BackendResult<PathBuf> {
@@ -71,14 +77,33 @@ impl CoreBackend {
         Ok(parent.join(APPEARANCE_FILE_NAME))
     }
 
-    fn load_appearances_sync(service: &DbGateService) -> HashMap<String, ProfileAppearance> {
-        let Ok(path) = Self::appearance_file_path(service) else {
-            return HashMap::new();
+    fn load_appearances_sync(
+        service: &DbGateService,
+    ) -> (HashMap<String, ProfileAppearance>, Option<String>) {
+        let path = match Self::appearance_file_path(service) {
+            Ok(p) => p,
+            Err(err) => return (HashMap::new(), Some(err.message)),
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return HashMap::new();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<HashMap<String, ProfileAppearance>>(&raw) {
+                Ok(map) => (map, None),
+                Err(err) => (
+                    HashMap::new(),
+                    Some(format!(
+                        "표시 설정 파일({})이 손상되어 파싱하지 못했습니다({err}). 기존 파일 보호를 위해 덮어쓰기를 중단했습니다.",
+                        path.display()
+                    )),
+                ),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), None),
+            Err(err) => (
+                HashMap::new(),
+                Some(format!(
+                    "표시 설정 파일({})을 읽지 못했습니다({err}). 기존 파일 보호를 위해 덮어쓰기를 중단했습니다.",
+                    path.display()
+                )),
+            ),
+        }
     }
 
     async fn persist_appearances_snapshot(
@@ -209,6 +234,15 @@ impl CoreBackend {
         self.service
             .redis_execute_in_db(connection_id, expected_db, command.to_owned())
             .await
+    }
+
+    async fn redis_current_db_in_service(&self, connection_id: &str) -> BackendResult<i64> {
+        // Delegates to a lightweight session query; swap directly to
+        // `self.service.redis_current_db(connection_id).await` once exposed in dbgate-core.
+        self.service
+            .redis_execute(connection_id, "PING")
+            .await
+            .map(|r| r.current_db)
     }
 }
 
@@ -497,6 +531,10 @@ pub(crate) fn convert_redis_command_result(
 
 #[async_trait]
 impl DbGateBackend for CoreBackend {
+    fn appearance_load_warning(&self) -> Option<String> {
+        self.appearance_load_error.clone()
+    }
+
     async fn list_workspace_layout(&self) -> BackendResult<WorkspaceLayout> {
         let layout = self.service.list_workspace_layout().await?;
         let appearances = self.appearances.read().await;
@@ -523,6 +561,14 @@ impl DbGateBackend for CoreBackend {
     async fn delete_saved_connection(&self, profile_id: &str) -> BackendResult<()> {
         self.service.delete_saved_connection(profile_id).await?;
         let _io_guard = self.appearance_io_lock.lock().await;
+        if let Some(load_err) = self.appearance_load_error.as_deref() {
+            return Err(CommandError::validation(
+                format!(
+                    "연결 프로필과 자격 증명은 삭제되었지만 표시 설정(appearance.json) 정리를 건너뛰었습니다: {load_err}"
+                ),
+                false,
+            ));
+        }
         let next_snapshot = {
             let mut map = self.appearances.read().await.clone();
             if map.remove(profile_id).is_none() {
@@ -530,7 +576,15 @@ impl DbGateBackend for CoreBackend {
             }
             map
         };
-        self.persist_appearances_snapshot(&next_snapshot).await?;
+        if let Err(err) = self.persist_appearances_snapshot(&next_snapshot).await {
+            return Err(CommandError::validation(
+                format!(
+                    "연결 프로필과 자격 증명은 삭제되었지만 표시 설정(appearance.json) 정리에 실패했습니다: {}",
+                    err.message
+                ),
+                false,
+            ));
+        }
         *self.appearances.write().await = next_snapshot;
         Ok(())
     }
@@ -589,6 +643,12 @@ impl DbGateBackend for CoreBackend {
             ));
         }
         let _io_guard = self.appearance_io_lock.lock().await;
+        if let Some(load_err) = self.appearance_load_error.as_deref() {
+            return Err(CommandError::validation(
+                format!("표시 설정을 저장할 수 없습니다: {load_err}"),
+                false,
+            ));
+        }
         let next_snapshot = {
             let mut map = self.appearances.read().await.clone();
             map.insert(trimmed.to_owned(), appearance);
@@ -981,6 +1041,12 @@ impl DbGateBackend for CoreBackend {
             started.elapsed().as_millis() as u64,
         ))
     }
+
+    async fn redis_current_db(&self, connection_id: &str) -> BackendResult<i64> {
+        let res = self.redis_current_db_in_service(connection_id).await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        res
+    }
 }
 
 #[cfg(test)]
@@ -1246,6 +1312,184 @@ mod tests {
         assert!(!err.disconnected);
         // Failed persistence must not corrupt in-memory appearances.
         assert!(!backend.appearances.read().await.contains_key("prof-2"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_appearance_file_surfaces_load_error_and_refuses_overwrite() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dbgate_gpui_corrupt_appearance_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let appearance_path = tmp_dir.join(APPEARANCE_FILE_NAME);
+        let corrupt_payload = "{ not valid json ::: ";
+        std::fs::write(&appearance_path, corrupt_payload).unwrap();
+
+        #[derive(Default)]
+        struct NoopSecrets;
+        impl dbgate_core::SecretStore for NoopSecrets {
+            fn get(&self, _: &str) -> Result<Option<dbgate_core::SecretBundle>, CommandError> {
+                Ok(None)
+            }
+            fn set(&self, _: &str, _: &dbgate_core::SecretBundle) -> Result<(), CommandError> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> Result<(), CommandError> {
+                Ok(())
+            }
+        }
+
+        let store = dbgate_core::ProfileStore::with_secret_store(std::sync::Arc::new(NoopSecrets));
+        let service = DbGateService::with_profile_store(Some(tmp_dir.clone()), store);
+        let backend = CoreBackend::from_service(service);
+
+        let warning = backend
+            .appearance_load_warning()
+            .expect("corrupt appearance.json must expose a startup load warning");
+        assert!(warning.contains("appearance.json"));
+
+        // Saving appearance must refuse to overwrite the corrupt file on disk.
+        let err = backend
+            .set_profile_appearance(
+                "prof-1",
+                ProfileAppearance {
+                    is_production: true,
+                    accent_hex: 0xff8585,
+                },
+            )
+            .await
+            .expect_err("corrupt appearance.json must block overwriting");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert!(!err.disconnected);
+        assert_eq!(
+            std::fs::read_to_string(&appearance_path).unwrap(),
+            corrupt_payload,
+            "corrupt appearance.json contents must remain untouched on disk"
+        );
+
+        // Save a profile, then delete it: profile is removed while returning partial-failure notice
+        // and keeping the corrupt appearance.json intact.
+        let saved = backend
+            .save_connection(SaveConnectionInput {
+                id: None,
+                name: Some("Partial Delete Test".into()),
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "127.0.0.1".into(),
+                    port: Some(5432),
+                    database: Some("postgres".into()),
+                    user: "postgres".into(),
+                    password: None,
+                    ssl_mode: Some("prefer".into()),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                folder_id: None,
+                save_secrets: false,
+                keep_existing_secrets: false,
+            })
+            .await
+            .expect("saving profile itself must succeed");
+        let del_err = backend
+            .delete_saved_connection(saved.id())
+            .await
+            .expect_err("delete must report skipped appearance cleanup when file is corrupt");
+        assert!(del_err.message.contains("삭제되었지만"));
+        assert_eq!(
+            std::fs::read_to_string(&appearance_path).unwrap(),
+            corrupt_payload
+        );
+        let layout_after = backend.list_workspace_layout().await.unwrap();
+        assert!(
+            layout_after.profiles.is_empty(),
+            "profile must already be removed even when appearance cleanup fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn delete_saved_connection_reports_partial_failure_when_appearance_write_fails() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dbgate_gpui_delete_partial_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        #[derive(Default)]
+        struct NoopSecrets;
+        impl dbgate_core::SecretStore for NoopSecrets {
+            fn get(&self, _: &str) -> Result<Option<dbgate_core::SecretBundle>, CommandError> {
+                Ok(None)
+            }
+            fn set(&self, _: &str, _: &dbgate_core::SecretBundle) -> Result<(), CommandError> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> Result<(), CommandError> {
+                Ok(())
+            }
+        }
+
+        let store = dbgate_core::ProfileStore::with_secret_store(std::sync::Arc::new(NoopSecrets));
+        let service = DbGateService::with_profile_store(Some(tmp_dir.clone()), store);
+        let backend = CoreBackend::from_service(service);
+
+        let saved = backend
+            .save_connection(SaveConnectionInput {
+                id: None,
+                name: Some("IO Fail Delete".into()),
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "127.0.0.1".into(),
+                    port: Some(5432),
+                    database: Some("postgres".into()),
+                    user: "postgres".into(),
+                    password: None,
+                    ssl_mode: Some("prefer".into()),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                folder_id: None,
+                save_secrets: false,
+                keep_existing_secrets: false,
+            })
+            .await
+            .unwrap();
+        backend
+            .set_profile_appearance(
+                saved.id(),
+                ProfileAppearance {
+                    is_production: true,
+                    accent_hex: 0xff8585,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Replace appearance.json with a directory to force an atomic rename failure on cleanup.
+        let appearance_path = tmp_dir.join(APPEARANCE_FILE_NAME);
+        std::fs::remove_file(&appearance_path).unwrap();
+        std::fs::create_dir_all(&appearance_path).unwrap();
+
+        let err = backend
+            .delete_saved_connection(saved.id())
+            .await
+            .expect_err("appearance cleanup failure must surface partial-failure error");
+        assert!(err.message.contains("삭제되었지만"));
+        let layout_after = backend.list_workspace_layout().await.unwrap();
+        assert!(
+            layout_after.profiles.is_empty(),
+            "saved profile must already be deleted from connections.json"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

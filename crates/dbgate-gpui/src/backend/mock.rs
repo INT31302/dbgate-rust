@@ -2597,7 +2597,7 @@ impl DbGateBackend for MockBackend {
             ));
         }
         let sanitized_command = sanitize_redis_command_for_history(trimmed);
-        let detected_db = detect_redis_select_db(trimmed);
+        let detected_db = detect_redis_db_change_in_script(trimmed);
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         let verb = parts[0].to_ascii_uppercase();
 
@@ -2610,9 +2610,15 @@ impl DbGateBackend for MockBackend {
         }
 
         let state = self.state.read().await;
+        let current_db = state
+            .active_dbs
+            .get(connection_id)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
 
         let (kind, text, columns, rows) = match verb.as_str() {
             "PING" => (RedisValueKind::Simple, "PONG".to_string(), vec![], vec![]),
+            "RESET" => (RedisValueKind::Simple, "RESET".to_string(), vec![], vec![]),
             "SELECT" => {
                 if detected_db.is_some() {
                     (RedisValueKind::Simple, "OK".to_string(), vec![], vec![])
@@ -2699,8 +2705,18 @@ impl DbGateBackend for MockBackend {
             truncated: false,
             truncation_reason: None,
             command_count: trimmed.lines().filter(|l| !l.trim().is_empty()).count().max(1),
-            current_db: detected_db,
+            current_db: Some(current_db),
             elapsed_ms: started.elapsed().as_millis().max(1) as u64,
         })
+    }
+
+    async fn redis_current_db(&self, connection_id: &str) -> BackendResult<i64> {
+        let state = self.state.read().await;
+        let db = state
+            .active_dbs
+            .get(connection_id)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        Ok(db)
     }
 }
