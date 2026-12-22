@@ -807,8 +807,10 @@ name = "dbgate-tauri"
 version = "0.1.1"
 dependencies = [
  "block2",
+ "core-foundation 0.10.1",
  "futures-util",
  "keyring",
+ "libc",
  "objc2-app-kit",
  "objc2-core-graphics",
  "openssl",
@@ -818,6 +820,8 @@ dependencies = [
  "rfd",
  "russh",
  "rustls",
+ "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "tauri",
@@ -826,6 +830,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "url",
+ "zeroize",
 ]
 
 [[package]]

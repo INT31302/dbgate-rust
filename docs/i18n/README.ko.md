@@ -104,8 +104,8 @@ PostgreSQL과 Redis 연결을 같은 탐색기 트리에서 동시에 관리하�
 ## 데이터 저장 위치 및 보안
 
 - **연결 프로필**: `~/Library/Application Support/org.dbgate.postgres/connections.json` (`0600` 권한, 비밀번호 미저장)
-- **자격 증명(비밀번호·SSH 암호·인증서 키 암호)**: **macOS Keychain** (`org.dbgate.tauri`)
-- 앱 내 연결 삭제 시 키체인에 저장된 관련 자격 증명도 함께 제거할 수 있습니다.
+- **자격 증명(비밀번호·SSH 암호·인증서 키 암호)**: **macOS Keychain**(`org.dbgate.tauri.vault`)에 보관된 단일 256비트 마스터 키로 보호되는 로컬 AES-256-GCM 암호화 볼트(`secrets.enc`, `0600` 권한)에 저장됩니다. 기존 버전의 프로필별 키체인 항목(`org.dbgate.tauri`)은 최초 사용 시 자동으로 안전하게 이관됩니다.
+- 앱 내 연결 삭제 시 암호화 볼트에 저장된 관련 자격 증명도 함께 제거됩니다.
 
 ---
 

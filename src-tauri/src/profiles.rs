@@ -3,32 +3,35 @@ use crate::postgres::{self, PostgresConnectInput};
 use crate::redis_db::{self, RedisConnectInput};
 use crate::ssh::{SshAuthMode, SshTunnelConfig};
 use crate::ssl::{SslCertConfig, SslCertSummary};
+#[cfg(test)]
+use crate::vault;
+use crate::vault::{
+    commit_two_files, encrypt_vault_bytes, generate_random_id_16, has_pending_commit,
+    recover_pending_commit, write_atomic_0600, DecryptedVault, KeychainError, ProcessFileLock,
+    SecretStorageState, SecretTargetBinding, VaultEntry, VaultError, VaultManager, VaultPayload,
+    VAULT_FILE_NAME,
+};
 use crate::ConnectInput;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
-const DEFAULT_KEYCHAIN_SERVICE: &str = "org.dbgate.tauri";
 const PROFILES_FILE_VERSION: u32 = 1;
+const MAX_PROFILES_FILE_BYTES: u64 = 16 * 1024 * 1024;
 static NEXT_PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
-static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn zeroize_string(secret: &mut String) {
-    let mut bytes = std::mem::take(secret).into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
-}
 
 fn zeroize_opt_string(secret: &mut Option<String>) {
-    if let Some(mut s) = secret.take() {
-        zeroize_string(&mut s);
+    if let Some(ref mut s) = secret {
+        s.zeroize();
     }
+    *secret = None;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,8 +212,8 @@ impl fmt::Debug for ConnectSecretsOverride {
     }
 }
 
-/// Stored ONLY inside the OS Keychain (1 single JSON entry per profile), NEVER in `connections.json`
-/// and NEVER returned over IPC.
+/// Stored ONLY inside the encrypted secrets vault (`secrets.enc`, protected by a single
+/// macOS Keychain master key), NEVER in `connections.json` and NEVER returned over IPC.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretBundle {
@@ -231,14 +234,18 @@ impl SecretBundle {
             && self.ssh_passphrase.is_none()
             && self.client_key_password.is_none()
     }
-}
 
-impl Drop for SecretBundle {
-    fn drop(&mut self) {
+    pub fn zeroize_in_place(&mut self) {
         zeroize_opt_string(&mut self.password);
         zeroize_opt_string(&mut self.ssh_password);
         zeroize_opt_string(&mut self.ssh_passphrase);
         zeroize_opt_string(&mut self.client_key_password);
+    }
+}
+
+impl Drop for SecretBundle {
+    fn drop(&mut self) {
+        self.zeroize_in_place();
     }
 }
 
@@ -270,130 +277,59 @@ struct ProfilesFile {
     folders: Vec<SavedConnectionFolder>,
     #[serde(default)]
     profiles: Vec<SavedConnectionProfile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    secret_states: BTreeMap<String, SecretStorageState>,
 }
 
+#[cfg(test)]
 pub trait SecretStore: Send + Sync {
     fn get(&self, profile_id: &str) -> Result<Option<SecretBundle>, CommandError>;
     fn set(&self, profile_id: &str, bundle: &SecretBundle) -> Result<(), CommandError>;
     fn delete(&self, profile_id: &str) -> Result<(), CommandError>;
 }
 
-pub struct KeyringSecretStore {
-    service_override: Option<String>,
-}
-
-impl KeyringSecretStore {
-    pub fn new() -> Self {
-        Self {
-            service_override: None,
-        }
-    }
-
+#[derive(Clone)]
+enum SecretBackendMode {
+    Vault(VaultManager),
     #[cfg(test)]
-    pub fn with_service(service: impl Into<String>) -> Self {
-        Self {
-            service_override: Some(service.into()),
-        }
-    }
-
-    fn service_name(&self) -> String {
-        if let Some(ref svc) = self.service_override {
-            return svc.clone();
-        }
-        std::env::var("DBGATE_TAURI_KEYCHAIN_SERVICE")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_KEYCHAIN_SERVICE.to_owned())
-    }
-}
-
-impl SecretStore for KeyringSecretStore {
-    fn get(&self, profile_id: &str) -> Result<Option<SecretBundle>, CommandError> {
-        let service = self.service_name();
-        let entry = keyring::Entry::new(&service, profile_id).map_err(|_| {
-            CommandError::auth(
-                None,
-                "macOS 키체인 항목에 접근할 수 없습니다. 키체인 상태를 확인하세요.",
-                true,
-            )
-        })?;
-        match entry.get_password() {
-            Ok(mut raw_json) => {
-                let parsed = serde_json::from_str::<SecretBundle>(&raw_json).map_err(|_| {
-                    CommandError::auth(
-                        None,
-                        "macOS 키체인에 저장된 자격 증명 형식이 손상되었습니다. 연결 편집에서 비밀번호를 다시 저장해 주세요.",
-                        true,
-                    )
-                });
-                zeroize_string(&mut raw_json);
-                parsed.map(Some)
-            }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(CommandError::auth(
-                None,
-                "macOS 키체인에서 저장된 자격 증명을 읽지 못했습니다. 키체인 잠금 해제 상태와 앱 접근 권한을 확인하세요.",
-                true,
-            )),
-        }
-    }
-
-    fn set(&self, profile_id: &str, bundle: &SecretBundle) -> Result<(), CommandError> {
-        let service = self.service_name();
-        let entry = keyring::Entry::new(&service, profile_id).map_err(|_| {
-            CommandError::validation(
-                "macOS 키체인 항목을 초기화하지 못했습니다. 키체인 상태를 확인하세요.",
-                false,
-            )
-        })?;
-        let mut payload = serde_json::to_string(bundle).map_err(|_| {
-            CommandError::validation("자격 증명 번들을 직렬화하지 못했습니다.", false)
-        })?;
-        let res = entry.set_password(&payload).map_err(|_| {
-            CommandError::validation(
-                "macOS 키체인에 비밀번호를 저장하지 못했습니다. 키체인 잠금 해제 상태와 접근 권한을 확인하세요.",
-                false,
-            )
-        });
-        zeroize_string(&mut payload);
-        res
-    }
-
-    fn delete(&self, profile_id: &str) -> Result<(), CommandError> {
-        let service = self.service_name();
-        let entry = keyring::Entry::new(&service, profile_id).map_err(|_| {
-            CommandError::validation("macOS 키체인 항목에 접근하지 못했습니다.", false)
-        })?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(CommandError::validation(
-                "macOS 키체인에서 저장된 비밀번호를 삭제하지 못했습니다. 키체인 상태를 확인하세요.",
-                false,
-            )),
-        }
-    }
+    Direct(Arc<dyn SecretStore>),
 }
 
 #[derive(Clone)]
 pub struct ProfileStore {
     lock: Arc<StdMutex<()>>,
-    secrets: Arc<dyn SecretStore>,
+    backend: SecretBackendMode,
 }
 
 impl ProfileStore {
     pub fn new_system() -> Self {
         Self {
             lock: Arc::new(StdMutex::new(())),
-            secrets: Arc::new(KeyringSecretStore::new()),
+            backend: SecretBackendMode::Vault(VaultManager::new_system()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_vault_manager(vault: VaultManager) -> Self {
+        Self {
+            lock: Arc::new(StdMutex::new(())),
+            backend: SecretBackendMode::Vault(vault),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_keychain_backend(
+        backend: Arc<dyn vault::KeychainBackend>,
+        legacy_service: impl Into<String>,
+    ) -> Self {
+        Self::with_vault_manager(VaultManager::with_backend(backend, legacy_service))
     }
 
     #[cfg(test)]
     pub fn with_secret_store(secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             lock: Arc::new(StdMutex::new(())),
-            secrets,
+            backend: SecretBackendMode::Direct(secrets),
         }
     }
 
@@ -407,6 +343,17 @@ impl ProfileStore {
         file_path: &Path,
     ) -> Result<SavedWorkspaceLayout, CommandError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, file_name) = profiles_dir_and_name(file_path)?;
+        if !dir.exists() {
+            return Ok(SavedWorkspaceLayout {
+                folders: Vec::new(),
+                profiles: Vec::new(),
+            });
+        }
+        if has_pending_commit(dir) {
+            let _flock = ProcessFileLock::acquire(dir)?;
+            recover_pending_commit(dir, &file_name)?;
+        }
         let mut data = read_profiles_file(file_path)?;
         sort_folders(&mut data.folders);
         sort_profiles(&mut data.profiles);
@@ -426,6 +373,10 @@ impl ProfileStore {
         if name.is_empty() {
             return Err(CommandError::validation("폴더 이름을 입력하세요.", false));
         }
+
+        let (dir, file_name) = profiles_dir_and_name(file_path)?;
+        let _flock = ProcessFileLock::acquire(dir)?;
+        recover_pending_commit(dir, &file_name)?;
 
         let mut data = read_profiles_file(file_path)?;
         let updated_at = now_epoch_millis();
@@ -473,7 +424,7 @@ impl ProfileStore {
 
         sort_folders(&mut data.folders);
         sort_profiles(&mut data.profiles);
-        write_profiles_file_atomic(file_path, &data.folders, &data.profiles)?;
+        write_profiles_file_atomic(file_path, &data)?;
         Ok(saved)
     }
 
@@ -491,6 +442,10 @@ impl ProfileStore {
             ));
         }
 
+        let (dir, file_name) = profiles_dir_and_name(file_path)?;
+        let _flock = ProcessFileLock::acquire(dir)?;
+        recover_pending_commit(dir, &file_name)?;
+
         let mut data = read_profiles_file(file_path)?;
         let had_folder = data.folders.iter().any(|f| f.id == trimmed);
         data.folders.retain(|f| f.id != trimmed);
@@ -503,7 +458,7 @@ impl ProfileStore {
         }
 
         // Safely move all profiles in the deleted folder back to root (folderId = None)
-        // appended after existing root profiles, NEVER deleting any profile or Keychain secret.
+        // appended after existing root profiles, NEVER deleting any profile or vault secret.
         sort_profiles(&mut data.profiles);
         let mut root_next_order = data
             .profiles
@@ -527,7 +482,7 @@ impl ProfileStore {
         sort_folders(&mut data.folders);
         sort_profiles(&mut data.profiles);
         if had_folder || moved_any {
-            write_profiles_file_atomic(file_path, &data.folders, &data.profiles)?;
+            write_profiles_file_atomic(file_path, &data)?;
         }
 
         Ok(SavedWorkspaceLayout {
@@ -542,6 +497,10 @@ impl ProfileStore {
         input: &ReorderConnectionsInput,
     ) -> Result<SavedWorkspaceLayout, CommandError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, file_name) = profiles_dir_and_name(file_path)?;
+        let _flock = ProcessFileLock::acquire(dir)?;
+        recover_pending_commit(dir, &file_name)?;
+
         let mut data = read_profiles_file(file_path)?;
         sort_folders(&mut data.folders);
         sort_profiles(&mut data.profiles);
@@ -634,7 +593,7 @@ impl ProfileStore {
 
         sort_folders(&mut data.folders);
         sort_profiles(&mut data.profiles);
-        write_profiles_file_atomic(file_path, &data.folders, &data.profiles)?;
+        write_profiles_file_atomic(file_path, &data)?;
 
         Ok(SavedWorkspaceLayout {
             folders: data.folders,
@@ -648,6 +607,10 @@ impl ProfileStore {
         input: &SaveConnectionInput,
     ) -> Result<SavedConnectionProfile, CommandError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, file_name) = profiles_dir_and_name(file_path)?;
+        let _flock = ProcessFileLock::acquire(dir)?;
+        recover_pending_commit(dir, &file_name)?;
+
         let mut data = read_profiles_file(file_path)?;
 
         let existing_idx = match input
@@ -691,6 +654,7 @@ impl ProfileStore {
             },
         };
 
+        #[cfg(test)]
         let is_new = existing_idx.is_none();
         let extracted = extract_profile_and_secrets(&input.connect_input)?;
         let name = resolve_profile_name(input.name.as_deref(), &extracted.draft);
@@ -709,36 +673,12 @@ impl ProfileStore {
                 .map_or(0, |m| m.saturating_add(1)),
         };
 
-        let same_engine = existing_idx
-            .is_some_and(|idx| data.profiles[idx].engine == extracted.draft.engine);
+        let existing_profile = existing_idx.map(|idx| data.profiles[idx].clone());
+        let same_engine = existing_profile
+            .as_ref()
+            .is_some_and(|p| p.engine == extracted.draft.engine);
 
-        let final_bundle = if input.save_secrets {
-            let existing_bundle = if input.keep_existing_secrets && same_engine {
-                self.secrets.get(&profile_id)?.unwrap_or_default()
-            } else {
-                SecretBundle::default()
-            };
-            merge_secret_bundles(
-                extracted.incoming_secrets,
-                existing_bundle,
-                extracted.secret_applicability,
-            )
-        } else {
-            SecretBundle::default()
-        };
-
-        let mut wrote_keychain_for_new = false;
-        if input.save_secrets && !final_bundle.is_empty() {
-            self.secrets.set(&profile_id, &final_bundle)?;
-            if is_new {
-                wrote_keychain_for_new = true;
-            }
-        } else {
-            // Remove any prior Keychain entry when save_secrets=false or no secrets apply.
-            self.secrets.delete(&profile_id)?;
-        }
-
-        let saved = SavedConnectionProfile {
+        let mut saved = SavedConnectionProfile {
             id: profile_id.clone(),
             name,
             engine: extracted.draft.engine,
@@ -756,30 +696,329 @@ impl ProfileStore {
             folder_id: target_folder_id,
             sort_order,
             save_secrets: input.save_secrets,
-            has_saved_password: input.save_secrets && final_bundle.password.is_some(),
-            has_saved_ssh_password: input.save_secrets && final_bundle.ssh_password.is_some(),
-            has_saved_ssh_passphrase: input.save_secrets && final_bundle.ssh_passphrase.is_some(),
-            has_saved_client_key_password: input.save_secrets
-                && final_bundle.client_key_password.is_some(),
+            has_saved_password: false,
+            has_saved_ssh_password: false,
+            has_saved_ssh_passphrase: false,
+            has_saved_client_key_password: false,
             updated_at,
         };
+        let new_binding = SecretTargetBinding::from_profile(&saved);
+        let old_binding = existing_profile
+            .as_ref()
+            .map(SecretTargetBinding::from_profile);
 
-        if let Some(idx) = existing_idx {
-            data.profiles[idx] = saved.clone();
-        } else {
-            data.profiles.push(saved.clone());
-        }
-        sort_folders(&mut data.folders);
-        sort_profiles(&mut data.profiles);
+        match &self.backend {
+            SecretBackendMode::Vault(vault) => {
+                let prev_state = existing_profile
+                    .as_ref()
+                    .map(|p| effective_secret_state(p, &data.secret_states));
+                let had_legacy_entry = matches!(
+                    prev_state,
+                    Some(SecretStorageState::LegacyOnly | SecretStorageState::MigratedPendingCleanup)
+                );
+                let has_other_migrated =
+                    any_migrated_profile_except(&data, Some(&profile_id));
+                let vault_exists_on_disk =
+                    fs::symlink_metadata(dir.join(VAULT_FILE_NAME)).is_ok();
 
-        if let Err(err) = write_profiles_file_atomic(file_path, &data.folders, &data.profiles) {
-            if wrote_keychain_for_new {
-                let _ = self.secrets.delete(&profile_id);
+                let mut loaded_key: Option<zeroize::Zeroizing<[u8; 32]>> = None;
+                let mut loaded_vault: Option<DecryptedVault> = None;
+
+                let existing_bundle = if input.save_secrets
+                    && input.keep_existing_secrets
+                    && same_engine
+                {
+                    match prev_state {
+                        Some(
+                            SecretStorageState::Migrated
+                            | SecretStorageState::MigratedPendingCleanup,
+                        ) => {
+                            let key = vault
+                                .load_master_key(dir)
+                                .map_err(|e| e.into_command_error(false))?;
+                            let dec = vault
+                                .read_vault_file(dir, &key)
+                                .map_err(|e| e.into_command_error(false))?
+                                .ok_or_else(|| {
+                                    VaultError::MissingVaultFileForMigratedProfiles
+                                        .into_command_error(false)
+                                })?;
+                            let found = dec
+                                .payload
+                                .entries
+                                .get(&profile_id)
+                                .map(|e| e.secrets.clone())
+                                .unwrap_or_default();
+                            loaded_key = Some(key);
+                            loaded_vault = Some(dec);
+                            found
+                        }
+                        Some(SecretStorageState::LegacyOnly) => {
+                            if vault_exists_on_disk {
+                                let key = vault
+                                    .load_master_key(dir)
+                                    .map_err(|e| e.into_command_error(false))?;
+                                let dec = vault
+                                    .read_vault_file(dir, &key)
+                                    .map_err(|e| e.into_command_error(false))?
+                                    .ok_or_else(|| {
+                                        VaultError::MissingVaultFileForMigratedProfiles
+                                            .into_command_error(false)
+                                    })?;
+                                let from_vault = dec
+                                    .payload
+                                    .entries
+                                    .get(&profile_id)
+                                    .map(|e| e.secrets.clone());
+                                loaded_key = Some(key);
+                                loaded_vault = Some(dec);
+                                match from_vault {
+                                    Some(b) => b,
+                                    None => vault
+                                        .read_legacy_secret(&profile_id)
+                                        .map_err(|e| e.into_command_error(false))?
+                                        .unwrap_or_default(),
+                                }
+                            } else {
+                                // Fail closed before reading legacy if master key is denied/corrupted.
+                                match vault.load_master_key(dir) {
+                                    Ok(key) => {
+                                        loaded_key = Some(key);
+                                    }
+                                    Err(VaultError::Keychain(KeychainError::NoEntry)) => {}
+                                    Err(err) => return Err(err.into_command_error(false)),
+                                }
+                                vault
+                                    .read_legacy_secret(&profile_id)
+                                    .map_err(|e| e.into_command_error(false))?
+                                    .unwrap_or_default()
+                            }
+                        }
+                        Some(SecretStorageState::Deleted) | None => SecretBundle::default(),
+                    }
+                } else {
+                    SecretBundle::default()
+                };
+
+                let compatible_existing = match old_binding.as_ref() {
+                    Some(ob) => filter_secrets_by_target_compatibility(
+                        existing_bundle,
+                        ob,
+                        &new_binding,
+                    ),
+                    None => SecretBundle::default(),
+                };
+
+                let final_bundle = if input.save_secrets {
+                    merge_secret_bundles(
+                        extracted.incoming_secrets,
+                        compatible_existing,
+                        extracted.secret_applicability,
+                    )
+                } else {
+                    SecretBundle::default()
+                };
+
+                saved.has_saved_password = input.save_secrets && final_bundle.password.is_some();
+                saved.has_saved_ssh_password =
+                    input.save_secrets && final_bundle.ssh_password.is_some();
+                saved.has_saved_ssh_passphrase =
+                    input.save_secrets && final_bundle.ssh_passphrase.is_some();
+                saved.has_saved_client_key_password =
+                    input.save_secrets && final_bundle.client_key_password.is_some();
+
+                if let Some(idx) = existing_idx {
+                    data.profiles[idx] = saved.clone();
+                } else {
+                    data.profiles.push(saved.clone());
+                }
+                sort_folders(&mut data.folders);
+                sort_profiles(&mut data.profiles);
+
+                if input.save_secrets && !final_bundle.is_empty() {
+                    let key = match loaded_key {
+                        Some(k) => k,
+                        None => vault
+                            .ensure_master_key_for_write(dir, has_other_migrated)
+                            .map_err(|e| e.into_command_error(false))?,
+                    };
+                    let mut dec = match loaded_vault {
+                        Some(v) => v,
+                        None => match vault
+                            .read_vault_file(dir, &key)
+                            .map_err(|e| e.into_command_error(false))?
+                        {
+                            Some(v) => v,
+                            None if has_other_migrated => {
+                                return Err(VaultError::MissingVaultFileForMigratedProfiles
+                                    .into_command_error(false));
+                            }
+                            None => DecryptedVault {
+                                vault_id: generate_random_id_16()
+                                    .map_err(|e| e.into_command_error(false))?,
+                                generation: 0,
+                                payload: VaultPayload::default(),
+                            },
+                        },
+                    };
+
+                    dec.payload.entries.insert(
+                        profile_id.clone(),
+                        VaultEntry {
+                            secrets: final_bundle,
+                            target: Some(new_binding),
+                        },
+                    );
+                    let next_gen = dec
+                        .generation
+                        .checked_add(1)
+                        .ok_or_else(|| VaultError::GenerationLimitReached.into_command_error(false))?;
+                    let secrets_bytes =
+                        encrypt_vault_bytes(&key, dec.vault_id, next_gen, &dec.payload)
+                            .map_err(|e| e.into_command_error(false))?;
+
+                    let target_state = if had_legacy_entry {
+                        SecretStorageState::MigratedPendingCleanup
+                    } else {
+                        SecretStorageState::Migrated
+                    };
+                    data.secret_states.insert(profile_id.clone(), target_state);
+                    let profiles_bytes = serialize_profiles_file(&data)?;
+
+                    commit_two_files(
+                        dir,
+                        &file_name,
+                        Some(&profiles_bytes),
+                        Some(&secrets_bytes),
+                        Some((&key, &dec.vault_id, next_gen, &dec.payload)),
+                    )?;
+
+                    if had_legacy_entry && vault.delete_legacy_secret(&profile_id).is_ok() {
+                        data.secret_states
+                            .insert(profile_id.clone(), SecretStorageState::Migrated);
+                        let _ = write_profiles_file_atomic(file_path, &data);
+                    }
+                } else {
+                    data.secret_states
+                        .insert(profile_id.clone(), SecretStorageState::Deleted);
+                    let profiles_bytes = serialize_profiles_file(&data)?;
+
+                    let need_vault_removal = vault_exists_on_disk
+                        && matches!(
+                            prev_state,
+                            Some(
+                                SecretStorageState::Migrated
+                                    | SecretStorageState::MigratedPendingCleanup
+                            )
+                        );
+                    if need_vault_removal {
+                        let key = match loaded_key {
+                            Some(k) => k,
+                            None => vault
+                                .load_master_key(dir)
+                                .map_err(|e| e.into_command_error(false))?,
+                        };
+                        let mut dec = match loaded_vault {
+                            Some(v) => v,
+                            None => vault
+                                .read_vault_file(dir, &key)
+                                .map_err(|e| e.into_command_error(false))?
+                                .ok_or_else(|| {
+                                    VaultError::MissingVaultFileForMigratedProfiles
+                                        .into_command_error(false)
+                                })?,
+                        };
+                        if dec.payload.entries.remove(&profile_id).is_some() {
+                            let next_gen = dec.generation.checked_add(1).ok_or_else(|| {
+                                VaultError::GenerationLimitReached.into_command_error(false)
+                            })?;
+                            let secrets_bytes =
+                                encrypt_vault_bytes(&key, dec.vault_id, next_gen, &dec.payload)
+                                    .map_err(|e| e.into_command_error(false))?;
+                            commit_two_files(
+                                dir,
+                                &file_name,
+                                Some(&profiles_bytes),
+                                Some(&secrets_bytes),
+                                Some((&key, &dec.vault_id, next_gen, &dec.payload)),
+                            )?;
+                        } else {
+                            write_atomic_0600(file_path, &profiles_bytes)?;
+                        }
+                    } else {
+                        write_atomic_0600(file_path, &profiles_bytes)?;
+                    }
+
+                    if had_legacy_entry {
+                        // `connections.json` already persisted `Deleted` so old credentials can never
+                        // resurrect even if legacy cleanup fails, while returning any deletion error.
+                        vault
+                            .delete_legacy_secret(&profile_id)
+                            .map_err(|e| e.into_command_error(false))?;
+                    }
+                }
+
+                Ok(saved)
             }
-            return Err(err);
-        }
+            #[cfg(test)]
+            SecretBackendMode::Direct(secrets) => {
+                let final_bundle = if input.save_secrets {
+                    let existing_bundle = if input.keep_existing_secrets && same_engine {
+                        let raw = secrets.get(&profile_id)?.unwrap_or_default();
+                        match old_binding.as_ref() {
+                            Some(ob) => {
+                                filter_secrets_by_target_compatibility(raw, ob, &new_binding)
+                            }
+                            None => raw,
+                        }
+                    } else {
+                        SecretBundle::default()
+                    };
+                    merge_secret_bundles(
+                        extracted.incoming_secrets,
+                        existing_bundle,
+                        extracted.secret_applicability,
+                    )
+                } else {
+                    SecretBundle::default()
+                };
 
-        Ok(saved)
+                let mut wrote_keychain_for_new = false;
+                if input.save_secrets && !final_bundle.is_empty() {
+                    secrets.set(&profile_id, &final_bundle)?;
+                    if is_new {
+                        wrote_keychain_for_new = true;
+                    }
+                } else {
+                    secrets.delete(&profile_id)?;
+                }
+
+                saved.has_saved_password = input.save_secrets && final_bundle.password.is_some();
+                saved.has_saved_ssh_password =
+                    input.save_secrets && final_bundle.ssh_password.is_some();
+                saved.has_saved_ssh_passphrase =
+                    input.save_secrets && final_bundle.ssh_passphrase.is_some();
+                saved.has_saved_client_key_password =
+                    input.save_secrets && final_bundle.client_key_password.is_some();
+
+                if let Some(idx) = existing_idx {
+                    data.profiles[idx] = saved.clone();
+                } else {
+                    data.profiles.push(saved.clone());
+                }
+                sort_folders(&mut data.folders);
+                sort_profiles(&mut data.profiles);
+
+                if let Err(err) = write_profiles_file_atomic(file_path, &data) {
+                    if wrote_keychain_for_new {
+                        let _ = secrets.delete(&profile_id);
+                    }
+                    return Err(err);
+                }
+
+                Ok(saved)
+            }
+        }
     }
 
     pub fn delete(&self, file_path: &Path, profile_id: &str) -> Result<(), CommandError> {
@@ -792,16 +1031,108 @@ impl ProfileStore {
             ));
         }
 
+        let (dir, file_name) = profiles_dir_and_name(file_path)?;
+        let _flock = ProcessFileLock::acquire(dir)?;
+        recover_pending_commit(dir, &file_name)?;
+
         let mut data = read_profiles_file(file_path)?;
-        let before_len = data.profiles.len();
-        data.profiles.retain(|p| p.id != trimmed);
-        if data.profiles.len() != before_len {
-            sort_folders(&mut data.folders);
-            sort_profiles(&mut data.profiles);
-            write_profiles_file_atomic(file_path, &data.folders, &data.profiles)?;
+        let existing_profile = data.profiles.iter().find(|p| p.id == trimmed).cloned();
+
+        match &self.backend {
+            SecretBackendMode::Vault(vault) => {
+                let prev_state = existing_profile
+                    .as_ref()
+                    .map(|p| effective_secret_state(p, &data.secret_states))
+                    .or_else(|| data.secret_states.get(trimmed).copied());
+                let had_legacy = matches!(
+                    prev_state,
+                    Some(SecretStorageState::LegacyOnly | SecretStorageState::MigratedPendingCleanup)
+                );
+                let vault_exists = fs::symlink_metadata(dir.join(VAULT_FILE_NAME)).is_ok();
+
+                if matches!(prev_state, Some(SecretStorageState::LegacyOnly)) {
+                    // Delete legacy Keychain item first; if Keychain is locked/canceled, keep profile so user can retry.
+                    vault
+                        .delete_legacy_secret(trimmed)
+                        .map_err(|e| e.into_command_error(false))?;
+                }
+
+                let before_len = data.profiles.len();
+                data.profiles.retain(|p| p.id != trimmed);
+                let state_removed = data.secret_states.remove(trimmed).is_some();
+                let profiles_changed = data.profiles.len() != before_len || state_removed;
+                if profiles_changed {
+                    sort_folders(&mut data.folders);
+                    sort_profiles(&mut data.profiles);
+                }
+
+                let should_check_vault = vault_exists
+                    && matches!(
+                        prev_state,
+                        Some(
+                            SecretStorageState::Migrated
+                                | SecretStorageState::MigratedPendingCleanup
+                        )
+                    );
+
+                if should_check_vault {
+                    let key = vault
+                        .load_master_key(dir)
+                        .map_err(|e| e.into_command_error(false))?;
+                    let mut dec = vault
+                        .read_vault_file(dir, &key)
+                        .map_err(|e| e.into_command_error(false))?
+                        .ok_or_else(|| {
+                            VaultError::MissingVaultFileForMigratedProfiles
+                                .into_command_error(false)
+                        })?;
+                    let removed_from_vault = dec.payload.entries.remove(trimmed).is_some();
+                    if removed_from_vault {
+                        let next_gen = dec.generation.checked_add(1).ok_or_else(|| {
+                            VaultError::GenerationLimitReached.into_command_error(false)
+                        })?;
+                        let secrets_bytes =
+                            encrypt_vault_bytes(&key, dec.vault_id, next_gen, &dec.payload)
+                                .map_err(|e| e.into_command_error(false))?;
+                        let profiles_bytes = if profiles_changed {
+                            Some(serialize_profiles_file(&data)?)
+                        } else {
+                            None
+                        };
+                        commit_two_files(
+                            dir,
+                            &file_name,
+                            profiles_bytes.as_deref(),
+                            Some(&secrets_bytes),
+                            Some((&key, &dec.vault_id, next_gen, &dec.payload)),
+                        )?;
+                    } else if profiles_changed {
+                        write_profiles_file_atomic(file_path, &data)?;
+                    }
+                } else if profiles_changed {
+                    write_profiles_file_atomic(file_path, &data)?;
+                }
+
+                if had_legacy && !matches!(prev_state, Some(SecretStorageState::LegacyOnly)) {
+                    vault
+                        .delete_legacy_secret(trimmed)
+                        .map_err(|e| e.into_command_error(false))?;
+                }
+                Ok(())
+            }
+            #[cfg(test)]
+            SecretBackendMode::Direct(secrets) => {
+                let before_len = data.profiles.len();
+                data.profiles.retain(|p| p.id != trimmed);
+                if data.profiles.len() != before_len {
+                    sort_folders(&mut data.folders);
+                    sort_profiles(&mut data.profiles);
+                    write_profiles_file_atomic(file_path, &data)?;
+                }
+                secrets.delete(trimmed)?;
+                Ok(())
+            }
         }
-        self.secrets.delete(trimmed)?;
-        Ok(())
     }
 
     #[cfg(test)]
@@ -829,18 +1160,19 @@ impl ProfileStore {
             ));
         }
 
-        // Release the profile-file lock BEFORE blocking macOS Keychain IPC so concurrent
-        // folder/layout operations never stall while Keychain unlocks or prompts.
-        let mut profile = {
-            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let data = read_profiles_file(file_path)?;
-            data.profiles
-                .into_iter()
-                .find(|p| p.id == trimmed)
-                .ok_or_else(|| {
-                    CommandError::validation("저장된 연결 프로필을 찾을 수 없습니다.", true)
-                })?
-        };
+        let (mut profile, stored_bundle, bound_target) =
+            self.resolve_stored_secrets_for_profile(file_path, trimmed, true)?;
+
+        if let Some(bound) = bound_target {
+            let actual = SecretTargetBinding::from_profile(&profile);
+            if bound != actual {
+                return Err(CommandError::auth(
+                    None,
+                    "저장된 연결 대상(호스트·포트·TLS·SSH 설정)이 암호화된 자격 증명과 일치하지 않습니다. 연결 편집에서 설정을 확인하고 비밀번호를 다시 저장해 주세요.",
+                    true,
+                ));
+            }
+        }
 
         if let Some(db_override) = database_override.map(str::trim).filter(|s| !s.is_empty()) {
             match profile.engine {
@@ -857,12 +1189,6 @@ impl ProfileStore {
             }
         }
 
-        let stored_bundle = if profile.save_secrets && profile.has_any_saved_secret() {
-            self.secrets.get(&profile.id)?.unwrap_or_default()
-        } else {
-            SecretBundle::default()
-        };
-
         let resolved = resolve_connect_secrets(secrets_override, stored_bundle);
         Ok(build_connect_input_from_profile(&profile, &resolved))
     }
@@ -877,13 +1203,18 @@ impl ProfileStore {
             return Ok(input);
         };
 
-        let profile = {
+        let profile_opt = {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let data = read_profiles_file(file_path)?;
-            match data.profiles.into_iter().find(|p| p.id == trimmed_id) {
-                Some(p) => p,
-                None => return Ok(input),
+            let (dir, file_name) = profiles_dir_and_name(file_path)?;
+            if dir.exists() && has_pending_commit(dir) {
+                let _flock = ProcessFileLock::acquire(dir)?;
+                recover_pending_commit(dir, &file_name)?;
             }
+            let data = read_profiles_file(file_path)?;
+            data.profiles.into_iter().find(|p| p.id == trimmed_id)
+        };
+        let Some(profile) = profile_opt else {
+            return Ok(input);
         };
 
         let input_engine = match &input {
@@ -897,8 +1228,397 @@ impl ProfileStore {
             return Ok(input);
         }
 
-        let stored = self.secrets.get(&profile.id)?.unwrap_or_default();
-        Ok(merge_secrets_into_connect_input(input, &stored))
+        let Ok(candidate_extracted) = extract_profile_and_secrets(&input) else {
+            return Ok(input);
+        };
+        let candidate_binding = binding_from_draft(&candidate_extracted.draft);
+        let profile_binding = SecretTargetBinding::from_profile(&profile);
+
+        let any_compatible = profile_binding.db_secret_compatible_with(&candidate_binding)
+            || profile_binding.ssh_secret_compatible_with(&candidate_binding)
+            || profile_binding.client_key_secret_compatible_with(&candidate_binding);
+        if !any_compatible {
+            return Ok(input);
+        }
+
+        let (fresh_profile, stored, bound_target) =
+            self.resolve_stored_secrets_for_profile(file_path, trimmed_id, false)?;
+        let fresh_binding = SecretTargetBinding::from_profile(&fresh_profile);
+        if let Some(bound) = bound_target {
+            if bound != fresh_binding {
+                return Err(CommandError::auth(
+                    None,
+                    "저장된 연결 대상(호스트·포트·TLS·SSH 설정)이 암호화된 자격 증명과 일치하지 않습니다. 연결 편집에서 설정을 확인하고 비밀번호를 다시 저장해 주세요.",
+                    false,
+                ));
+            }
+        }
+        let filtered =
+            filter_secrets_by_target_compatibility(stored, &fresh_binding, &candidate_binding);
+        Ok(merge_secrets_into_connect_input(input, &filtered))
+    }
+
+    fn resolve_stored_secrets_for_profile(
+        &self,
+        file_path: &Path,
+        profile_id: &str,
+        disconnected_on_error: bool,
+    ) -> Result<(SavedConnectionProfile, SecretBundle, Option<SecretTargetBinding>), CommandError>
+    {
+        let (dir, file_name) = profiles_dir_and_name(file_path)?;
+
+        // Fast snapshot check: release the profile lock BEFORE blocking macOS Keychain IPC
+        // on the already-migrated path so folder/layout operations never stall.
+        let (profile, state) = {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if dir.exists() && has_pending_commit(dir) {
+                let _flock = ProcessFileLock::acquire(dir)?;
+                recover_pending_commit(dir, &file_name)?;
+            }
+            let data = read_profiles_file(file_path)?;
+            let profile = data
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .cloned()
+                .ok_or_else(|| {
+                    CommandError::validation(
+                        "저장된 연결 프로필을 찾을 수 없습니다.",
+                        disconnected_on_error,
+                    )
+                })?;
+            let state = effective_secret_state(&profile, &data.secret_states);
+            (profile, state)
+        };
+
+        if !profile.save_secrets || !profile.has_any_saved_secret() {
+            return Ok((profile, SecretBundle::default(), None));
+        }
+
+        match &self.backend {
+            #[cfg(test)]
+            SecretBackendMode::Direct(secrets) => {
+                let stored = secrets.get(&profile.id)?.unwrap_or_default();
+                Ok((profile, stored, None))
+            }
+            SecretBackendMode::Vault(vault) => match state {
+                SecretStorageState::Deleted => Ok((profile, SecretBundle::default(), None)),
+                SecretStorageState::Migrated | SecretStorageState::MigratedPendingCleanup => {
+                    let key = vault
+                        .load_master_key(dir)
+                        .map_err(|e| e.into_command_error(disconnected_on_error))?;
+
+                    let (fresh_profile, fresh_state, entry_opt) = {
+                        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _flock = ProcessFileLock::acquire(dir)?;
+                        recover_pending_commit(dir, &file_name)?;
+                        let data = read_profiles_file(file_path)?;
+                        let fresh_profile = data
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == profile_id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                CommandError::validation(
+                                    "저장된 연결 프로필을 찾을 수 없습니다.",
+                                    disconnected_on_error,
+                                )
+                            })?;
+                        let fresh_state =
+                            effective_secret_state(&fresh_profile, &data.secret_states);
+                        if !fresh_profile.save_secrets
+                            || !fresh_profile.has_any_saved_secret()
+                            || fresh_state == SecretStorageState::Deleted
+                        {
+                            return Ok((fresh_profile, SecretBundle::default(), None));
+                        }
+                        let dec = vault
+                            .read_vault_file(dir, &key)
+                            .map_err(|e| e.into_command_error(disconnected_on_error))?
+                            .ok_or_else(|| {
+                                VaultError::MissingVaultFileForMigratedProfiles
+                                    .into_command_error(disconnected_on_error)
+                            })?;
+                        let entry = dec.payload.entries.get(profile_id).cloned();
+                        (fresh_profile, fresh_state, entry)
+                    };
+
+                    let Some(entry) = entry_opt else {
+                        // Never silently fall back to legacy Keychain for a migrated profile.
+                        return Err(CommandError::auth(
+                            None,
+                            "암호화 볼트(secrets.enc)에서 해당 프로필의 자격 증명을 찾을 수 없습니다. 연결 편집에서 비밀번호를 다시 저장해 주세요.",
+                            disconnected_on_error,
+                        ));
+                    };
+
+                    if fresh_state == SecretStorageState::MigratedPendingCleanup
+                        && vault.delete_legacy_secret(profile_id).is_ok()
+                    {
+                        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Ok(_flock) = ProcessFileLock::acquire(dir) {
+                            let _ = recover_pending_commit(dir, &file_name);
+                            if let Ok(mut data) = read_profiles_file(file_path) {
+                                if data.secret_states.get(profile_id)
+                                    == Some(&SecretStorageState::MigratedPendingCleanup)
+                                {
+                                    data.secret_states.insert(
+                                        profile_id.to_owned(),
+                                        SecretStorageState::Migrated,
+                                    );
+                                    let _ = write_profiles_file_atomic(file_path, &data);
+                                }
+                            }
+                        }
+                    }
+
+                    Ok((fresh_profile, entry.secrets.clone(), entry.target.clone()))
+                }
+                SecretStorageState::LegacyOnly => {
+                    // Lazy migration serialized under the cross-process lock.
+                    let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _flock = ProcessFileLock::acquire(dir)?;
+                    recover_pending_commit(dir, &file_name)?;
+                    let mut data = read_profiles_file(file_path)?;
+                    let fresh_profile = data
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == profile_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            CommandError::validation(
+                                "저장된 연결 프로필을 찾을 수 없습니다.",
+                                disconnected_on_error,
+                            )
+                        })?;
+                    let cur_state = effective_secret_state(&fresh_profile, &data.secret_states);
+                    if !fresh_profile.save_secrets
+                        || !fresh_profile.has_any_saved_secret()
+                        || cur_state == SecretStorageState::Deleted
+                    {
+                        return Ok((fresh_profile, SecretBundle::default(), None));
+                    }
+
+                    // If another thread/process migrated this profile while waiting for the lock:
+                    if matches!(
+                        cur_state,
+                        SecretStorageState::Migrated | SecretStorageState::MigratedPendingCleanup
+                    ) {
+                        let key = vault
+                            .load_master_key(dir)
+                            .map_err(|e| e.into_command_error(disconnected_on_error))?;
+                        let dec = vault
+                            .read_vault_file(dir, &key)
+                            .map_err(|e| e.into_command_error(disconnected_on_error))?
+                            .ok_or_else(|| {
+                                VaultError::MissingVaultFileForMigratedProfiles
+                                    .into_command_error(disconnected_on_error)
+                            })?;
+                        let entry = dec.payload.entries.get(profile_id).cloned().ok_or_else(|| {
+                            CommandError::auth(
+                                None,
+                                "암호화 볼트(secrets.enc)에서 해당 프로필의 자격 증명을 찾을 수 없습니다. 연결 편집에서 비밀번호를 다시 저장해 주세요.",
+                                disconnected_on_error,
+                            )
+                        })?;
+                        return Ok((fresh_profile, entry.secrets.clone(), entry.target.clone()));
+                    }
+
+                    let vault_exists = fs::symlink_metadata(dir.join(VAULT_FILE_NAME)).is_ok();
+                    let has_migrated = any_migrated_profile_except(&data, None);
+                    let mut existing_key: Option<zeroize::Zeroizing<[u8; 32]>> = None;
+                    let mut existing_vault: Option<DecryptedVault> = None;
+
+                    if vault_exists {
+                        // Validate vault health FIRST before touching legacy Keychain.
+                        let key = vault
+                            .load_master_key(dir)
+                            .map_err(|e| e.into_command_error(disconnected_on_error))?;
+                        let dec = vault
+                            .read_vault_file(dir, &key)
+                            .map_err(|e| e.into_command_error(disconnected_on_error))?
+                            .ok_or_else(|| {
+                                VaultError::MissingVaultFileForMigratedProfiles
+                                    .into_command_error(disconnected_on_error)
+                            })?;
+                        // Downgrade-and-return guard: if vault already holds this profile, use it
+                        // rather than re-importing potentially stale legacy Keychain data.
+                        if let Some(entry) = dec.payload.entries.get(profile_id).cloned() {
+                            data.secret_states
+                                .insert(profile_id.to_owned(), SecretStorageState::Migrated);
+                            let _ = write_profiles_file_atomic(file_path, &data);
+                            return Ok((fresh_profile, entry.secrets.clone(), entry.target.clone()));
+                        }
+                        existing_key = Some(key);
+                        existing_vault = Some(dec);
+                    } else {
+                        if has_migrated {
+                            return Err(VaultError::MissingVaultFileForMigratedProfiles
+                                .into_command_error(disconnected_on_error));
+                        }
+                        // Fail closed before prompting legacy Keychain if master key is denied/corrupted.
+                        match vault.load_master_key(dir) {
+                            Ok(key) => existing_key = Some(key),
+                            Err(VaultError::Keychain(KeychainError::NoEntry)) => {}
+                            Err(err) => return Err(err.into_command_error(disconnected_on_error)),
+                        }
+                    }
+
+                    let legacy_opt = vault
+                        .read_legacy_secret(profile_id)
+                        .map_err(|e| e.into_command_error(disconnected_on_error))?;
+                    let Some(legacy_bundle) = legacy_opt else {
+                        return Ok((fresh_profile, SecretBundle::default(), None));
+                    };
+
+                    let key = match existing_key {
+                        Some(k) => k,
+                        None => vault
+                            .ensure_master_key_for_write(dir, has_migrated)
+                            .map_err(|e| e.into_command_error(disconnected_on_error))?,
+                    };
+                    let mut dec = match existing_vault {
+                        Some(v) => v,
+                        None => DecryptedVault {
+                            vault_id: generate_random_id_16()
+                                .map_err(|e| e.into_command_error(disconnected_on_error))?,
+                            generation: 0,
+                            payload: VaultPayload::default(),
+                        },
+                    };
+
+                    let binding = SecretTargetBinding::from_profile(&fresh_profile);
+                    dec.payload.entries.insert(
+                        profile_id.to_owned(),
+                        VaultEntry {
+                            secrets: legacy_bundle.clone(),
+                            target: Some(binding.clone()),
+                        },
+                    );
+                    let next_gen = dec.generation.checked_add(1).ok_or_else(|| {
+                        VaultError::GenerationLimitReached.into_command_error(disconnected_on_error)
+                    })?;
+                    let secrets_bytes =
+                        encrypt_vault_bytes(&key, dec.vault_id, next_gen, &dec.payload)
+                            .map_err(|e| e.into_command_error(disconnected_on_error))?;
+
+                    data.secret_states.insert(
+                        profile_id.to_owned(),
+                        SecretStorageState::MigratedPendingCleanup,
+                    );
+                    let profiles_bytes = serialize_profiles_file(&data)?;
+
+                    commit_two_files(
+                        dir,
+                        &file_name,
+                        Some(&profiles_bytes),
+                        Some(&secrets_bytes),
+                        Some((&key, &dec.vault_id, next_gen, &dec.payload)),
+                    )?;
+
+                    // Delete legacy entry after verified vault commit; if cleanup fails,
+                    // keep `MigratedPendingCleanup` so future connects retry cleanup without losing secrets.
+                    if vault.delete_legacy_secret(profile_id).is_ok() {
+                        data.secret_states
+                            .insert(profile_id.to_owned(), SecretStorageState::Migrated);
+                        let _ = write_profiles_file_atomic(file_path, &data);
+                    }
+
+                    Ok((fresh_profile, legacy_bundle, Some(binding)))
+                }
+            },
+        }
+    }
+}
+
+fn effective_secret_state(
+    profile: &SavedConnectionProfile,
+    secret_states: &BTreeMap<String, SecretStorageState>,
+) -> SecretStorageState {
+    if let Some(&state) = secret_states.get(&profile.id) {
+        return state;
+    }
+    if profile.save_secrets && profile.has_any_saved_secret() {
+        SecretStorageState::LegacyOnly
+    } else {
+        SecretStorageState::Deleted
+    }
+}
+
+fn any_migrated_profile_except(data: &ProfilesFile, exclude_id: Option<&str>) -> bool {
+    data.profiles.iter().any(|p| {
+        if exclude_id.is_some_and(|ex| ex == p.id) {
+            return false;
+        }
+        matches!(
+            data.secret_states.get(&p.id),
+            Some(SecretStorageState::Migrated | SecretStorageState::MigratedPendingCleanup)
+        )
+    })
+}
+
+fn profiles_dir_and_name(file_path: &Path) -> Result<(&Path, String), CommandError> {
+    let dir = file_path.parent().ok_or_else(|| {
+        CommandError::validation("연결 저장 경로가 올바르지 않습니다.", false)
+    })?;
+    let name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            CommandError::validation("연결 저장 파일 이름이 올바르지 않습니다.", false)
+        })?;
+    Ok((dir, name.to_owned()))
+}
+
+fn binding_from_draft(draft: &ProfileDraft) -> SecretTargetBinding {
+    let ssh = draft.ssh_tunnel.as_ref();
+    SecretTargetBinding {
+        engine: draft.engine,
+        host: draft.host.clone(),
+        port: draft.port,
+        user: draft.user.clone(),
+        username: draft.username.clone(),
+        ssl_mode: draft.ssl_mode.clone(),
+        tls: draft.tls,
+        tls_verify: draft.tls_verify,
+        ssh_host: ssh.map(|t| t.host.clone()),
+        ssh_port: ssh.map(|t| t.port),
+        ssh_user: ssh.map(|t| t.user.clone()),
+        ssh_auth_mode: ssh.map(|t| t.auth_mode),
+        ssh_strict_host_key_check: ssh.map(|t| t.strict_host_key_check),
+        client_key_path: draft
+            .ssl_certs
+            .as_ref()
+            .and_then(|c| c.client_key_path.clone()),
+    }
+}
+
+fn filter_secrets_by_target_compatibility(
+    bundle: SecretBundle,
+    source: &SecretTargetBinding,
+    candidate: &SecretTargetBinding,
+) -> SecretBundle {
+    let db_ok = source.db_secret_compatible_with(candidate);
+    let ssh_ok = source.ssh_secret_compatible_with(candidate);
+    let key_ok = source.client_key_secret_compatible_with(candidate);
+    SecretBundle {
+        password: if db_ok { bundle.password.clone() } else { None },
+        ssh_password: if ssh_ok {
+            bundle.ssh_password.clone()
+        } else {
+            None
+        },
+        ssh_passphrase: if ssh_ok {
+            bundle.ssh_passphrase.clone()
+        } else {
+            None
+        },
+        client_key_password: if key_ok {
+            bundle.client_key_password.clone()
+        } else {
+            None
+        },
     }
 }
 
@@ -1427,12 +2147,34 @@ fn normalize_group_sort_orders_with_hints(
 }
 
 fn read_profiles_file(file_path: &Path) -> Result<ProfilesFile, CommandError> {
-    if !file_path.exists() {
-        return Ok(ProfilesFile {
-            version: PROFILES_FILE_VERSION,
-            folders: Vec::new(),
-            profiles: Vec::new(),
-        });
+    let meta = match fs::symlink_metadata(file_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProfilesFile {
+                version: PROFILES_FILE_VERSION,
+                folders: Vec::new(),
+                profiles: Vec::new(),
+                secret_states: BTreeMap::new(),
+            });
+        }
+        Err(_) => {
+            return Err(CommandError::validation(
+                "저장된 연결 목록 파일(connections.json)을 읽지 못했습니다. 파일 권한을 확인하세요.",
+                false,
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CommandError::validation(
+            "저장된 연결 목록 파일(connections.json)이 심볼릭 링크이거나 일반 파일이 아닙니다.",
+            false,
+        ));
+    }
+    if meta.len() > MAX_PROFILES_FILE_BYTES {
+        return Err(CommandError::validation(
+            "저장된 연결 목록 파일(connections.json) 크기가 허용 한도를 초과했습니다.",
+            false,
+        ));
     }
     let bytes = fs::read(file_path).map_err(|_| {
         CommandError::validation(
@@ -1445,6 +2187,7 @@ fn read_profiles_file(file_path: &Path) -> Result<ProfilesFile, CommandError> {
             version: PROFILES_FILE_VERSION,
             folders: Vec::new(),
             profiles: Vec::new(),
+            secret_states: BTreeMap::new(),
         });
     }
     if let Ok(mut file) = serde_json::from_slice::<ProfilesFile>(&bytes) {
@@ -1471,6 +2214,7 @@ fn read_profiles_file(file_path: &Path) -> Result<ProfilesFile, CommandError> {
             version: PROFILES_FILE_VERSION,
             folders: Vec::new(),
             profiles: list,
+            secret_states: BTreeMap::new(),
         });
     }
     Err(CommandError::validation(
@@ -1479,68 +2223,24 @@ fn read_profiles_file(file_path: &Path) -> Result<ProfilesFile, CommandError> {
     ))
 }
 
-fn write_profiles_file_atomic(
-    file_path: &Path,
-    folders: &[SavedConnectionFolder],
-    profiles: &[SavedConnectionProfile],
-) -> Result<(), CommandError> {
-    let parent = file_path.parent().ok_or_else(|| {
-        CommandError::validation("연결 저장 경로가 올바르지 않습니다.", false)
-    })?;
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|_| {
-            CommandError::validation("연결 저장 디렉터리를 생성하지 못했습니다.", false)
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-
+fn serialize_profiles_file(data: &ProfilesFile) -> Result<Vec<u8>, CommandError> {
     let payload = ProfilesFile {
         version: PROFILES_FILE_VERSION,
-        folders: folders.to_vec(),
-        profiles: profiles.to_vec(),
+        folders: data.folders.clone(),
+        profiles: data.profiles.clone(),
+        secret_states: data.secret_states.clone(),
     };
-    let json = serde_json::to_vec_pretty(&payload).map_err(|_| {
+    serde_json::to_vec_pretty(&payload).map_err(|_| {
         CommandError::validation("연결 목록을 직렬화하지 못했습니다.", false)
-    })?;
+    })
+}
 
-    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".connections.json.tmp.{}.{seq}", std::process::id());
-    let tmp_path = parent.join(tmp_name);
-
-    let write_result = (|| -> Result<(), std::io::Error> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-        }
-        fs::rename(&tmp_path, file_path)?;
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CommandError::validation(
-            "저장된 연결 목록 파일(connections.json)을 저장하지 못했습니다. 디스크 공간과 권한을 확인하세요.",
-            false,
-        ));
-    }
-
-    Ok(())
+fn write_profiles_file_atomic(
+    file_path: &Path,
+    data: &ProfilesFile,
+) -> Result<(), CommandError> {
+    let json = serialize_profiles_file(data)?;
+    write_atomic_0600(file_path, &json)
 }
 
 pub fn resolve_profiles_file_path_from_dir(app_data_dir: Option<PathBuf>) -> Result<PathBuf, CommandError> {
@@ -2529,28 +3229,29 @@ mod tests {
 
             let service = format!("org.dbgate.tauri.live-test.{}", std::process::id());
             let (dir, file) = temp_profiles_path("live-kc");
-            let keyring = Arc::new(KeyringSecretStore::with_service(service));
-            let store = ProfileStore::with_secret_store(Arc::clone(&keyring) as Arc<dyn SecretStore>);
+            let vault = VaultManager::new_system_with_service(service);
+            let store = ProfileStore::with_vault_manager(vault.clone());
 
             // Guard cleanup even on panic
             struct CleanupGuard {
                 dir: PathBuf,
-                keyring: Arc<KeyringSecretStore>,
+                vault: VaultManager,
                 ids: StdMutex<Vec<String>>,
             }
             impl Drop for CleanupGuard {
                 fn drop(&mut self) {
                     if let Ok(ids) = self.ids.lock() {
                         for id in ids.iter() {
-                            let _ = self.keyring.delete(id);
+                            let _ = self.vault.delete_legacy_secret(id);
                         }
                     }
+                    let _ = self.vault.delete_master_key_for_test(&self.dir);
                     let _ = fs::remove_dir_all(&self.dir);
                 }
             }
             let cleanup = CleanupGuard {
                 dir: dir.clone(),
-                keyring: Arc::clone(&keyring),
+                vault: vault.clone(),
                 ids: StdMutex::new(Vec::new()),
             };
 
@@ -2615,8 +3316,7 @@ mod tests {
             assert!(!disk_json.contains("postgresql://"));
 
             // 2. Simulate app restart: create a brand-new ProfileStore pointing to same file & Keychain service
-            let restarted_store =
-                ProfileStore::with_secret_store(Arc::clone(&keyring) as Arc<dyn SecretStore>);
+            let restarted_store = ProfileStore::with_vault_manager(vault.clone());
             let reloaded_layout = restarted_store.list_workspace_layout(&file).unwrap();
             assert_eq!(reloaded_layout.folders.len(), 1);
             assert_eq!(reloaded_layout.folders[0].id, folder.id);
@@ -2707,10 +3407,12 @@ mod tests {
                 _ => panic!("expected postgres"),
             }
 
-            // 4. Delete saved profile and verify Keychain entry is removed cleanly
+            // 4. Delete saved profile and verify vault entry is removed cleanly
             restarted_store.delete(&file, &saved_pg.id).unwrap();
             assert!(restarted_store.list(&file).unwrap().is_empty());
-            assert!(keyring.get(&saved_pg.id).unwrap().is_none());
+            let key = vault.load_master_key(&dir).unwrap();
+            let dec = vault.read_vault_file(&dir, &key).unwrap().unwrap();
+            assert!(!dec.payload.entries.contains_key(&saved_pg.id));
         });
     }
 
@@ -2786,6 +3488,1013 @@ mod tests {
             }
             _ => panic!("expected redis params"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct MockKeychainBackend {
+        entries: StdMutex<HashMap<(String, String), Vec<u8>>>,
+        fail_get_for_service: StdMutex<HashMap<String, KeychainError>>,
+        fail_create_for_service: StdMutex<HashMap<String, KeychainError>>,
+        fail_delete_for_service: StdMutex<HashMap<String, KeychainError>>,
+        create_calls: std::sync::atomic::AtomicUsize,
+        legacy_get_calls: std::sync::atomic::AtomicUsize,
+        vault_get_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockKeychainBackend {
+        fn insert_raw(&self, service: &str, account: &str, value: Vec<u8>) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert((service.to_owned(), account.to_owned()), value);
+        }
+
+        fn remove_raw(&self, service: &str, account: &str) -> Option<Vec<u8>> {
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(service.to_owned(), account.to_owned()))
+        }
+
+        fn contains(&self, service: &str, account: &str) -> bool {
+            self.entries
+                .lock()
+                .unwrap()
+                .contains_key(&(service.to_owned(), account.to_owned()))
+        }
+
+        fn entry_count(&self) -> usize {
+            self.entries.lock().unwrap().len()
+        }
+
+        fn set_fail_get(&self, service: &str, err: Option<KeychainError>) {
+            let mut map = self.fail_get_for_service.lock().unwrap();
+            match err {
+                Some(e) => {
+                    map.insert(service.to_owned(), e);
+                }
+                None => {
+                    map.remove(service);
+                }
+            }
+        }
+
+        fn set_fail_delete(&self, service: &str, err: Option<KeychainError>) {
+            let mut map = self.fail_delete_for_service.lock().unwrap();
+            match err {
+                Some(e) => {
+                    map.insert(service.to_owned(), e);
+                }
+                None => {
+                    map.remove(service);
+                }
+            }
+        }
+    }
+
+    impl vault::KeychainBackend for MockKeychainBackend {
+        fn get_secret(
+            &self,
+            service: &str,
+            account: &str,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, KeychainError> {
+            if service.ends_with(".vault") {
+                self.vault_get_calls.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.legacy_get_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(err) = self.fail_get_for_service.lock().unwrap().get(service).cloned() {
+                return Err(err);
+            }
+            let guard = self.entries.lock().unwrap();
+            guard
+                .get(&(service.to_owned(), account.to_owned()))
+                .cloned()
+                .map(zeroize::Zeroizing::new)
+                .ok_or(KeychainError::NoEntry)
+        }
+
+        fn create_secret_only(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &[u8],
+        ) -> Result<(), KeychainError> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self
+                .fail_create_for_service
+                .lock()
+                .unwrap()
+                .get(service)
+                .cloned()
+            {
+                return Err(err);
+            }
+            let mut guard = self.entries.lock().unwrap();
+            let key = (service.to_owned(), account.to_owned());
+            if guard.contains_key(&key) {
+                return Err(KeychainError::DuplicateItem);
+            }
+            guard.insert(key, secret.to_vec());
+            Ok(())
+        }
+
+        fn delete_secret(&self, service: &str, account: &str) -> Result<(), KeychainError> {
+            if let Some(err) = self
+                .fail_delete_for_service
+                .lock()
+                .unwrap()
+                .get(service)
+                .cloned()
+            {
+                return Err(err);
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(service.to_owned(), account.to_owned()));
+            Ok(())
+        }
+    }
+
+    fn pg_save_input(
+        id: Option<&str>,
+        name: &str,
+        host: &str,
+        port: u16,
+        password: Option<&str>,
+        ssl_mode: &str,
+        save_secrets: bool,
+        keep_existing_secrets: bool,
+    ) -> SaveConnectionInput {
+        SaveConnectionInput {
+            id: id.map(str::to_owned),
+            name: Some(name.to_owned()),
+            folder_id: None,
+            connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                host: host.to_owned(),
+                port: Some(port),
+                database: Some("appdb".to_owned()),
+                user: "dbuser".to_owned(),
+                password: password.map(str::to_owned),
+                ssl_mode: Some(ssl_mode.to_owned()),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            }),
+            save_secrets,
+            keep_existing_secrets,
+        }
+    }
+
+    #[test]
+    fn vault_single_master_key_for_multiple_profiles_enforces_permissions_and_zero_plaintext() {
+        let (dir, file) = temp_profiles_path("vault-single-key");
+        let kc = Arc::new(MockKeychainBackend::default());
+        let svc = "org.dbgate.test.single";
+        let vault_svc = format!("{svc}.vault");
+        let store = ProfileStore::with_keychain_backend(Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>, svc);
+
+        let mut saved_ids = Vec::new();
+        // Including a profile literally named "master-key-v1" to verify zero account-name collision!
+        let ids: [Option<&str>; 5] = [Some("master-key-v1"), None, None, None, None];
+        for (i, custom_id) in ids.iter().enumerate() {
+            let pw = format!("SuperSecretDBPass#{i}!");
+            let saved = store
+                .save(
+                    &file,
+                    &pg_save_input(
+                        *custom_id,
+                        &format!("Prod DB {i}"),
+                        &format!("db{i}.internal"),
+                        5432 + i as u16,
+                        Some(&pw),
+                        "verify-full",
+                        true,
+                        false,
+                    ),
+                )
+                .unwrap();
+            saved_ids.push((saved.id, pw));
+        }
+
+        // Only ONE single Keychain item exists across all 5 DB profiles!
+        assert_eq!(kc.entry_count(), 1);
+        assert!(kc.contains(&vault_svc, "master-key-v1"));
+        assert_eq!(kc.create_calls.load(Ordering::SeqCst), 1);
+
+        // Verify directory 0700 and secrets.enc 0600 + zero plaintext leakage in both files
+        let vault_path = dir.join(VAULT_FILE_NAME);
+        let vault_bytes_1 = fs::read(&vault_path).unwrap();
+        let profiles_text = fs::read_to_string(&file).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let vault_mode = fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+            let conn_mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(vault_mode, 0o600);
+            assert_eq!(conn_mode, 0o600);
+        }
+        for (_, pw) in &saved_ids {
+            assert!(!profiles_text.contains(pw));
+            assert!(!vault_bytes_1.windows(pw.len()).any(|w| w == pw.as_bytes()));
+        }
+
+        // Generation is 5 after 5 writes; another write increments generation to 6 with a fresh nonce
+        let gen_1 = u64::from_be_bytes(vault_bytes_1[44..52].try_into().unwrap());
+        let nonce_1 = vault_bytes_1[52..64].to_vec();
+        assert_eq!(gen_1, 5);
+
+        store
+            .save(
+                &file,
+                &pg_save_input(
+                    Some(&saved_ids[0].0),
+                    "Prod DB 0 Renamed",
+                    "db0.internal",
+                    5432,
+                    Some("SuperSecretDBPass#0!"),
+                    "verify-full",
+                    true,
+                    false,
+                ),
+            )
+            .unwrap();
+        let vault_bytes_2 = fs::read(&vault_path).unwrap();
+        let gen_2 = u64::from_be_bytes(vault_bytes_2[44..52].try_into().unwrap());
+        let nonce_2 = vault_bytes_2[52..64].to_vec();
+        assert_eq!(gen_2, 6);
+        assert_ne!(nonce_1, nonce_2, "every write must generate a fresh 96-bit nonce");
+
+        // Fresh store instance (simulating restart) resolves all 5 profiles cleanly
+        let restarted = ProfileStore::with_keychain_backend(
+            Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>,
+            svc,
+        );
+        for (id, expected_pw) in &saved_ids {
+            let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) =
+                restarted.prepare_connect(&file, id, None).unwrap()
+            else {
+                panic!("expected postgres");
+            };
+            assert_eq!(password.as_deref(), Some(expected_pw.as_str()));
+        }
+        assert_eq!(kc.create_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_canceled_locked_and_denied_keychain_preserve_files_and_never_create_key() {
+        let (dir, file) = temp_profiles_path("vault-cancel-lock");
+        let kc = Arc::new(MockKeychainBackend::default());
+        let svc = "org.dbgate.test.cancel";
+        let vault_svc = format!("{svc}.vault");
+        let store = ProfileStore::with_keychain_backend(Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>, svc);
+
+        let saved = store
+            .save(
+                &file,
+                &pg_save_input(None, "Primary", "db.local", 5432, Some("KeepMe!"), "require", true, false),
+            )
+            .unwrap();
+        let orig_vault = fs::read(dir.join(VAULT_FILE_NAME)).unwrap();
+        let orig_conn = fs::read(&file).unwrap();
+
+        for injected in [
+            KeychainError::UserCanceled,
+            KeychainError::LockedOrUnavailable,
+            KeychainError::AccessDenied,
+        ] {
+            kc.set_fail_get(&vault_svc, Some(injected));
+            let err_conn = store.prepare_connect(&file, &saved.id, None).unwrap_err();
+            assert_eq!(err_conn.kind, ErrorKind::Auth);
+            let err_save = store
+                .save(
+                    &file,
+                    &pg_save_input(None, "Second", "db2.local", 5432, Some("Other!"), "require", true, false),
+                )
+                .unwrap_err();
+            assert_eq!(err_save.kind, ErrorKind::Auth);
+            let err_del = store.delete(&file, &saved.id).unwrap_err();
+            assert_eq!(err_del.kind, ErrorKind::Auth);
+
+            assert_eq!(fs::read(dir.join(VAULT_FILE_NAME)).unwrap(), orig_vault);
+            assert_eq!(fs::read(&file).unwrap(), orig_conn);
+            assert_eq!(kc.create_calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Clearing the transient Keychain error restores full access immediately
+        kc.set_fail_get(&vault_svc, None);
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) =
+            store.prepare_connect(&file, &saved.id, None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(password.as_deref(), Some("KeepMe!"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_missing_or_mismatched_master_key_blocks_key_recreation_and_preserves_vault() {
+        let (dir, file) = temp_profiles_path("vault-missing-key");
+        let kc = Arc::new(MockKeychainBackend::default());
+        let svc = "org.dbgate.test.missingkey";
+        let vault_svc = format!("{svc}.vault");
+        let store = ProfileStore::with_keychain_backend(Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>, svc);
+
+        let saved = store
+            .save(
+                &file,
+                &pg_save_input(None, "Primary", "db.local", 5432, Some("OriginalSecret!"), "require", true, false),
+            )
+            .unwrap();
+        let orig_vault = fs::read(dir.join(VAULT_FILE_NAME)).unwrap();
+        let orig_key = kc.remove_raw(&vault_svc, "master-key-v1").unwrap();
+
+        // 1. Missing master key while secrets.enc exists -> MUST NOT create a new master key!
+        assert_eq!(
+            store.prepare_connect(&file, &saved.id, None).unwrap_err().kind,
+            ErrorKind::Auth
+        );
+        assert_eq!(
+            store
+                .save(
+                    &file,
+                    &pg_save_input(None, "New", "db2.local", 5432, Some("New!"), "require", true, false),
+                )
+                .unwrap_err()
+                .kind,
+            ErrorKind::Auth
+        );
+        assert!(!kc.contains(&vault_svc, "master-key-v1"));
+        assert_eq!(kc.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(dir.join(VAULT_FILE_NAME)).unwrap(), orig_vault);
+
+        // 2. Wrong master key (backup mismatch) -> KeyMismatch, vault file preserved bit-for-bit
+        let wrong_key = vault::encode_master_key(&[0x42u8; 32]);
+        kc.insert_raw(&vault_svc, "master-key-v1", wrong_key.to_vec());
+        assert_eq!(
+            store.prepare_connect(&file, &saved.id, None).unwrap_err().kind,
+            ErrorKind::Auth
+        );
+        assert_eq!(
+            store
+                .save(
+                    &file,
+                    &pg_save_input(None, "New", "db2.local", 5432, Some("New!"), "require", true, false),
+                )
+                .unwrap_err()
+                .kind,
+            ErrorKind::Auth
+        );
+        assert_eq!(fs::read(dir.join(VAULT_FILE_NAME)).unwrap(), orig_vault);
+
+        // 3. Restoring original master key immediately decrypts cleanly
+        kc.insert_raw(&vault_svc, "master-key-v1", orig_key);
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) =
+            store.prepare_connect(&file, &saved.id, None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(password.as_deref(), Some("OriginalSecret!"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_corrupted_ciphertext_header_and_unsafe_mode_fail_closed() {
+        let (dir, file) = temp_profiles_path("vault-corrupt");
+        let kc = Arc::new(MockKeychainBackend::default());
+        let svc = "org.dbgate.test.corrupt";
+        let store = ProfileStore::with_keychain_backend(Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>, svc);
+
+        let saved = store
+            .save(
+                &file,
+                &pg_save_input(None, "Primary", "db.local", 5432, Some("IntegrityPw!"), "require", true, false),
+            )
+            .unwrap();
+        let vault_path = dir.join(VAULT_FILE_NAME);
+        let orig_vault = fs::read(&vault_path).unwrap();
+
+        // a) Bit-flip in ciphertext
+        let mut flipped_ct = orig_vault.clone();
+        let last = flipped_ct.len() - 1;
+        flipped_ct[last] ^= 0x01;
+        fs::write(&vault_path, &flipped_ct).unwrap();
+        assert_eq!(
+            store.prepare_connect(&file, &saved.id, None).unwrap_err().kind,
+            ErrorKind::Auth
+        );
+        // Save must NOT overwrite corrupted vault
+        assert_eq!(
+            store
+                .save(
+                    &file,
+                    &pg_save_input(None, "Other", "db2.local", 5432, Some("Pw2!"), "require", true, false),
+                )
+                .unwrap_err()
+                .kind,
+            ErrorKind::Auth
+        );
+        assert_eq!(fs::read(&vault_path).unwrap(), flipped_ct);
+
+        // b) Bit-flip in AAD (generation byte)
+        let mut flipped_aad = orig_vault.clone();
+        flipped_aad[51] ^= 0x01;
+        fs::write(&vault_path, &flipped_aad).unwrap();
+        assert_eq!(
+            store.prepare_connect(&file, &saved.id, None).unwrap_err().kind,
+            ErrorKind::Auth
+        );
+
+        // c) Bad magic / format
+        let mut bad_magic = orig_vault.clone();
+        bad_magic[0] = b'X';
+        fs::write(&vault_path, &bad_magic).unwrap();
+        assert_eq!(
+            store.prepare_connect(&file, &saved.id, None).unwrap_err().kind,
+            ErrorKind::Auth
+        );
+
+        // d) Unsafe permissions (0644)
+        fs::write(&vault_path, &orig_vault).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&vault_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                store.prepare_connect(&file, &saved.id, None).unwrap_err().kind,
+                ErrorKind::Validation
+            );
+            fs::set_permissions(&vault_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Restored valid file succeeds
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) =
+            store.prepare_connect(&file, &saved.id, None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(password.as_deref(), Some("IntegrityPw!"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_two_file_crash_recovery_handles_pre_and_post_commit_crashes() {
+        let (dir, file) = temp_profiles_path("vault-crash");
+        let kc = Arc::new(MockKeychainBackend::default());
+        let svc = "org.dbgate.test.crash";
+        let store = ProfileStore::with_keychain_backend(Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>, svc);
+
+        let p_a = store
+            .save(
+                &file,
+                &pg_save_input(None, "A", "a.local", 5432, Some("PassA!"), "require", true, false),
+            )
+            .unwrap();
+
+        // 1. Simulate crash BEFORE commit marker: stray uncommitted `.next` files must be discarded
+        fs::write(dir.join(".connections.json.next"), b"uncommitted-garbage").unwrap();
+        fs::write(dir.join(".secrets.enc.next"), b"uncommitted-garbage").unwrap();
+
+        let listed = store.list(&file).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, p_a.id);
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) =
+            store.prepare_connect(&file, &p_a.id, None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(password.as_deref(), Some("PassA!"));
+
+        // 2. Simulate crash AFTER commit marker where secrets.enc was renamed but connections.json was NOT yet renamed
+        let old_conn_bytes = fs::read(&file).unwrap();
+        let p_b = store
+            .save(
+                &file,
+                &pg_save_input(None, "B", "b.local", 5433, Some("PassB!"), "require", true, false),
+            )
+            .unwrap();
+        let new_conn_bytes = fs::read(&file).unwrap();
+
+        // Roll connections.json back to old state, place new connections.json in `.connections.json.next`,
+        // and write `.commit-tx.json` as if process died between renaming secrets.enc and connections.json.
+        vault::write_atomic_0600(&file, &old_conn_bytes).unwrap();
+        vault::write_atomic_0600(&dir.join(".connections.json.next"), &new_conn_bytes).unwrap();
+        vault::write_atomic_0600(
+            &dir.join(".commit-tx.json"),
+            br#"{"profilesFileName":"connections.json","applyProfiles":true,"applySecrets":true}"#,
+        )
+        .unwrap();
+
+        // Restarting and listing/connecting MUST replay the committed transaction and recover both A and B!
+        let restarted = ProfileStore::with_keychain_backend(
+            Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>,
+            svc,
+        );
+        let recovered = restarted.list(&file).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert!(!dir.join(".commit-tx.json").exists());
+        assert!(!dir.join(".connections.json.next").exists());
+
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password: pw_b, .. }) =
+            restarted.prepare_connect(&file, &p_b.id, None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(pw_b.as_deref(), Some("PassB!"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_write_failure_on_readonly_dir_preserves_last_good_state() {
+        let (dir, file) = temp_profiles_path("vault-ro-dir");
+        let kc = Arc::new(MockKeychainBackend::default());
+        let svc = "org.dbgate.test.ro";
+        let store = ProfileStore::with_keychain_backend(Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>, svc);
+
+        let p_a = store
+            .save(
+                &file,
+                &pg_save_input(None, "A", "a.local", 5432, Some("SafePass!"), "require", true, false),
+            )
+            .unwrap();
+        let orig_conn = fs::read(&file).unwrap();
+        let orig_vault = fs::read(dir.join(VAULT_FILE_NAME)).unwrap();
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let err = store
+                .save(
+                    &file,
+                    &pg_save_input(None, "B", "b.local", 5433, Some("FailPass!"), "require", true, false),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Validation);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert_eq!(fs::read(&file).unwrap(), orig_conn);
+            assert_eq!(fs::read(dir.join(VAULT_FILE_NAME)).unwrap(), orig_vault);
+            let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) =
+                store.prepare_connect(&file, &p_a.id, None).unwrap()
+            else {
+                panic!("expected postgres");
+            };
+            assert_eq!(password.as_deref(), Some("SafePass!"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_lazy_migration_handles_cancel_delete_failure_downgrade_and_prevents_resurrection() {
+        let (dir, file) = temp_profiles_path("vault-migration");
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let kc = Arc::new(MockKeychainBackend::default());
+        let legacy_svc = "org.dbgate.test.legacy";
+        let vault_svc = format!("{legacy_svc}.vault");
+
+        // Seed a realistic v0.1.1 legacy `connections.json` (no `secretStates` field!)
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "folders": [],
+            "profiles": [
+                {
+                    "id": "prof-legacy-1",
+                    "name": "Legacy 1",
+                    "engine": "postgres",
+                    "host": "db1.legacy.local",
+                    "port": 5432,
+                    "database": "db1",
+                    "user": "u1",
+                    "sslMode": "verify-full",
+                    "folderId": null,
+                    "sortOrder": 0,
+                    "saveSecrets": true,
+                    "hasSavedPassword": true,
+                    "hasSavedSshPassword": false,
+                    "hasSavedSshPassphrase": false,
+                    "hasSavedClientKeyPassword": false,
+                    "updatedAt": 1000
+                },
+                {
+                    "id": "prof-legacy-2",
+                    "name": "Legacy 2",
+                    "engine": "postgres",
+                    "host": "db2.legacy.local",
+                    "port": 5432,
+                    "database": "db2",
+                    "user": "u2",
+                    "sslMode": "require",
+                    "folderId": null,
+                    "sortOrder": 1,
+                    "saveSecrets": true,
+                    "hasSavedPassword": true,
+                    "hasSavedSshPassword": false,
+                    "hasSavedSshPassphrase": false,
+                    "hasSavedClientKeyPassword": false,
+                    "updatedAt": 1001
+                },
+                {
+                    "id": "prof-legacy-3",
+                    "name": "Legacy 3",
+                    "engine": "postgres",
+                    "host": "db3.legacy.local",
+                    "port": 5432,
+                    "database": "db3",
+                    "user": "u3",
+                    "sslMode": "require",
+                    "folderId": null,
+                    "sortOrder": 2,
+                    "saveSecrets": true,
+                    "hasSavedPassword": true,
+                    "hasSavedSshPassword": false,
+                    "hasSavedSshPassphrase": false,
+                    "hasSavedClientKeyPassword": false,
+                    "updatedAt": 1002
+                }
+            ]
+        });
+        vault::write_atomic_0600(&file, &serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        kc.insert_raw(legacy_svc, "prof-legacy-1", br#"{"password":"LegacyPw1!"}"#.to_vec());
+        kc.insert_raw(legacy_svc, "prof-legacy-2", br#"{"password":"LegacyPw2!"}"#.to_vec());
+        kc.insert_raw(legacy_svc, "prof-legacy-3", br#"{"password":"LegacyPw3!"}"#.to_vec());
+
+        let store = ProfileStore::with_keychain_backend(
+            Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>,
+            legacy_svc,
+        );
+
+        // A) Cancel during migration of prof-legacy-1 -> no master key / no secrets.enc created, legacy untouched
+        kc.set_fail_get(legacy_svc, Some(KeychainError::UserCanceled));
+        assert_eq!(
+            store.prepare_connect(&file, "prof-legacy-1", None).unwrap_err().kind,
+            ErrorKind::Auth
+        );
+        assert!(!kc.contains(&vault_svc, "master-key-v1"));
+        assert!(!dir.join(VAULT_FILE_NAME).exists());
+        assert!(kc.contains(legacy_svc, "prof-legacy-1"));
+
+        // Resume migration of prof-legacy-1 -> succeeds, creates 1 master key, deletes legacy-1, leaves legacy-2/3 lazy!
+        kc.set_fail_get(legacy_svc, None);
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password: pw1, .. }) =
+            store.prepare_connect(&file, "prof-legacy-1", None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(pw1.as_deref(), Some("LegacyPw1!"));
+        assert!(kc.contains(&vault_svc, "master-key-v1"));
+        assert!(!kc.contains(legacy_svc, "prof-legacy-1"));
+        assert!(kc.contains(legacy_svc, "prof-legacy-2"));
+        assert!(kc.contains(legacy_svc, "prof-legacy-3"));
+
+        // B) Delete failure during migration of prof-legacy-2 -> persists MigratedPendingCleanup,
+        //    next connect reads ONLY from vault and completes cleanup without re-reading legacy!
+        kc.set_fail_delete(legacy_svc, Some(KeychainError::LockedOrUnavailable));
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password: pw2, .. }) =
+            store.prepare_connect(&file, "prof-legacy-2", None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(pw2.as_deref(), Some("LegacyPw2!"));
+        assert!(kc.contains(legacy_svc, "prof-legacy-2"), "legacy still present because delete failed");
+        let parsed_after_b = read_profiles_file(&file).unwrap();
+        assert_eq!(
+            parsed_after_b.secret_states.get("prof-legacy-2"),
+            Some(&SecretStorageState::MigratedPendingCleanup)
+        );
+
+        kc.set_fail_delete(legacy_svc, None);
+        let legacy_reads_before = kc.legacy_get_calls.load(Ordering::SeqCst);
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password: pw2_retry, .. }) =
+            store.prepare_connect(&file, "prof-legacy-2", None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(pw2_retry.as_deref(), Some("LegacyPw2!"));
+        assert_eq!(
+            kc.legacy_get_calls.load(Ordering::SeqCst),
+            legacy_reads_before,
+            "MigratedPendingCleanup must read from vault, NOT re-read legacy Keychain"
+        );
+        assert!(!kc.contains(legacy_svc, "prof-legacy-2"), "retry cleanup deleted legacy entry");
+        assert_eq!(
+            read_profiles_file(&file).unwrap().secret_states.get("prof-legacy-2"),
+            Some(&SecretStorageState::Migrated)
+        );
+
+        // C) Password deleted (save_secrets=false) while legacy delete fails -> MUST NEVER resurrect!
+        kc.set_fail_delete(legacy_svc, Some(KeychainError::LockedOrUnavailable));
+        let _ = store.save(
+            &file,
+            &pg_save_input(
+                Some("prof-legacy-3"),
+                "Legacy 3",
+                "db3.legacy.local",
+                5432,
+                None,
+                "require",
+                false,
+                false,
+            ),
+        );
+        // Legacy item is STILL sitting in Keychain, yet connections.json persisted Deleted state:
+        assert!(kc.contains(legacy_svc, "prof-legacy-3"));
+        assert_eq!(
+            read_profiles_file(&file).unwrap().secret_states.get("prof-legacy-3"),
+            Some(&SecretStorageState::Deleted)
+        );
+        kc.set_fail_delete(legacy_svc, None);
+        // Even if reconnect is called, Deleted prevents any fallback resurrection!
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password: pw3, .. }) =
+            store.prepare_connect(&file, "prof-legacy-3", None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(pw3, None, "deleted password must NEVER resurrect from legacy Keychain");
+
+        // D) Downgrade-and-return: strip `secretStates` from connections.json (simulating old v0.1.1 write)
+        //    and plant stale legacy item for prof-legacy-1 -> MUST prefer vault entry, NOT stale legacy!
+        let mut stripped = read_profiles_file(&file).unwrap();
+        stripped.secret_states.clear();
+        write_profiles_file_atomic(&file, &stripped).unwrap();
+        kc.insert_raw(legacy_svc, "prof-legacy-1", br#"{"password":"StaleOldLegacy!"}"#.to_vec());
+
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password: pw1_return, .. }) =
+            store.prepare_connect(&file, "prof-legacy-1", None).unwrap()
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(pw1_return.as_deref(), Some("LegacyPw1!"));
+        assert_eq!(
+            read_profiles_file(&file).unwrap().secret_states.get("prof-legacy-1"),
+            Some(&SecretStorageState::Migrated)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_target_binding_blocks_tampering_host_redirect_and_tls_downgrade() {
+        let (dir, file) = temp_profiles_path("vault-target-binding");
+        let kc = Arc::new(MockKeychainBackend::default());
+        let svc = "org.dbgate.test.binding";
+        let store = ProfileStore::with_keychain_backend(Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>, svc);
+
+        let saved = store
+            .save(
+                &file,
+                &SaveConnectionInput {
+                    id: None,
+                    name: Some("Prod Bound".into()),
+                    folder_id: None,
+                    connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                        host: "prod.db.internal".into(),
+                        port: Some(5432),
+                        database: Some("main_db".into()),
+                        user: "alice".into(),
+                        password: Some("ProdDbPw!".into()),
+                        ssl_mode: Some("verify-full".into()),
+                        ssh_tunnel: Some(SshTunnelConfig {
+                            host: "bastion.internal".into(),
+                            port: Some(22),
+                            user: "ops".into(),
+                            auth_mode: SshAuthMode::Password,
+                            password: Some("BastionPw!".into()),
+                            private_key_path: None,
+                            passphrase: None,
+                            strict_host_key_check: Some(true),
+                        }),
+                        ssl_certs: None,
+                    }),
+                    save_secrets: true,
+                    keep_existing_secrets: false,
+                },
+            )
+            .unwrap();
+
+        // 1. merge_test_secrets: same host/port/user/ssl_mode, different database -> ALLOWED
+        let merged_ok = store
+            .merge_test_secrets(
+                &file,
+                ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "prod.db.internal".into(),
+                    port: Some(5432),
+                    database: Some("analytics_db".into()),
+                    user: "alice".into(),
+                    password: None,
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: Some(SshTunnelConfig {
+                        host: "bastion.internal".into(),
+                        port: Some(22),
+                        user: "ops".into(),
+                        auth_mode: SshAuthMode::Password,
+                        password: None,
+                        private_key_path: None,
+                        passphrase: None,
+                        strict_host_key_check: Some(true),
+                    }),
+                    ssl_certs: None,
+                }),
+                Some(&saved.id),
+            )
+            .unwrap();
+        let ConnectInput::Postgres(PostgresConnectInput::Params {
+            password, ssh_tunnel, ..
+        }) = merged_ok
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(password.as_deref(), Some("ProdDbPw!"));
+        assert_eq!(ssh_tunnel.unwrap().password.as_deref(), Some("BastionPw!"));
+
+        // 2. merge_test_secrets: redirected host -> DB password NOT injected
+        let merged_evil_host = store
+            .merge_test_secrets(
+                &file,
+                ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "evil.attacker.example".into(),
+                    port: Some(5432),
+                    database: Some("main_db".into()),
+                    user: "alice".into(),
+                    password: None,
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                Some(&saved.id),
+            )
+            .unwrap();
+        let ConnectInput::Postgres(PostgresConnectInput::Params { password: evil_pw, .. }) =
+            merged_evil_host
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(evil_pw, None);
+
+        // 3. merge_test_secrets: TLS downgrade (verify-full -> disable) & SSH strict downgrade -> NOT injected
+        let merged_downgrade = store
+            .merge_test_secrets(
+                &file,
+                ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "prod.db.internal".into(),
+                    port: Some(5432),
+                    database: Some("main_db".into()),
+                    user: "alice".into(),
+                    password: None,
+                    ssl_mode: Some("disable".into()),
+                    ssh_tunnel: Some(SshTunnelConfig {
+                        host: "bastion.internal".into(),
+                        port: Some(22),
+                        user: "ops".into(),
+                        auth_mode: SshAuthMode::Password,
+                        password: None,
+                        private_key_path: None,
+                        passphrase: None,
+                        strict_host_key_check: Some(false),
+                    }),
+                    ssl_certs: None,
+                }),
+                Some(&saved.id),
+            )
+            .unwrap();
+        let ConnectInput::Postgres(PostgresConnectInput::Params {
+            password: dg_pw,
+            ssh_tunnel: dg_ssh,
+            ..
+        }) = merged_downgrade
+        else {
+            panic!("expected postgres");
+        };
+        assert_eq!(dg_pw, None);
+        assert_eq!(dg_ssh.unwrap().password, None);
+
+        // 4. Out-of-band tampering of connections.json host -> prepare_connect REFUSES with Auth error!
+        let tampered_json = fs::read_to_string(&file)
+            .unwrap()
+            .replace("prod.db.internal", "evil.attacker.example");
+        vault::write_atomic_0600(&file, tampered_json.as_bytes()).unwrap();
+        let tamper_err = store.prepare_connect(&file, &saved.id, None).unwrap_err();
+        assert_eq!(tamper_err.kind, ErrorKind::Auth);
+
+        // 5. Restore connections.json, then save with keep_existing_secrets=true to a DIFFERENT host ->
+        //    must NOT silently carry over ProdDbPw! to the new host!
+        let restored_json = fs::read_to_string(&file)
+            .unwrap()
+            .replace("evil.attacker.example", "prod.db.internal");
+        vault::write_atomic_0600(&file, restored_json.as_bytes()).unwrap();
+        let retargeted = store
+            .save(
+                &file,
+                &pg_save_input(
+                    Some(&saved.id),
+                    "Retargeted",
+                    "other-host.internal",
+                    5432,
+                    None,
+                    "verify-full",
+                    true,
+                    true,
+                ),
+            )
+            .unwrap();
+        assert!(!retargeted.has_saved_password);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_concurrent_saves_across_threads_lose_zero_profiles() {
+        let (dir, file) = temp_profiles_path("vault-concurrent");
+        let kc = Arc::new(MockKeychainBackend::default());
+        let svc = "org.dbgate.test.concurrent";
+
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let kc_c = Arc::clone(&kc);
+            let file_c = file.clone();
+            handles.push(std::thread::spawn(move || {
+                // Separate ProfileStore instances simulate independent writers sharing the same directory/flock
+                let store = ProfileStore::with_keychain_backend(
+                    kc_c as Arc<dyn vault::KeychainBackend>,
+                    svc,
+                );
+                store
+                    .save(
+                        &file_c,
+                        &pg_save_input(
+                            Some(&format!("prof-conc-{i}")),
+                            &format!("Conc {i}"),
+                            &format!("conc-{i}.local"),
+                            5432,
+                            Some(&format!("ConcPw#{i}!")),
+                            "require",
+                            true,
+                            false,
+                        ),
+                    )
+                    .unwrap()
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let verifier = ProfileStore::with_keychain_backend(
+            Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>,
+            svc,
+        );
+        let listed = verifier.list(&file).unwrap();
+        assert_eq!(listed.len(), 6, "zero profiles may be lost under concurrent saves");
+        assert_eq!(kc.entry_count(), 1, "exactly 1 master key must exist in Keychain");
+
+        for i in 0..6 {
+            let ConnectInput::Postgres(PostgresConnectInput::Params { password, .. }) = verifier
+                .prepare_connect(&file, &format!("prof-conc-{i}"), None)
+                .unwrap()
+            else {
+                panic!("expected postgres");
+            };
+            assert_eq!(password.as_deref(), Some(format!("ConcPw#{i}!").as_str()));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_config_dir_override_uses_isolated_master_key_account() {
+        let (dir, _file) = temp_profiles_path("vault-env-isolation");
+        fs::create_dir_all(&dir).unwrap();
+        let vm = VaultManager::new_system();
+
+        {
+            let _g = crate::error::test_env::EnvVarGuard::remove("DBGATE_TAURI_CONFIG_DIR");
+            assert_eq!(vm.master_key_account(&dir), "master-key-v1");
+        }
+        if std::env::var("DBGATE_TAURI_KEYCHAIN_SERVICE")
+            .ok()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            let _g = crate::error::test_env::EnvVarGuard::set(
+                "DBGATE_TAURI_CONFIG_DIR",
+                dir.to_string_lossy().as_ref(),
+            );
+            let isolated = vm.master_key_account(&dir);
+            assert!(isolated.starts_with("master-key-v1-"));
+            assert_ne!(isolated, "master-key-v1");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -106,9 +106,9 @@ Manage PostgreSQL and Redis connections in one explorer tree. Edit values for fi
 ## Data storage and security
 
 - **Connection profiles** are stored in `~/Library/Application Support/org.dbgate.postgres/connections.json` with permissions set to `0600`. The file contains no passwords.
-- **Credentials** including passwords, SSH secrets, and certificate key passphrases are stored in **macOS Keychain** under `org.dbgate.tauri`.
+- **Credentials** including passwords, SSH secrets, and certificate key passphrases are stored in an AES-256-GCM encrypted vault (`secrets.enc`, `0600`) protected by a single 256-bit master key in **macOS Keychain** (`org.dbgate.tauri.vault`). Existing per-profile Keychain entries under `org.dbgate.tauri` are migrated automatically on first use.
 
-When deleting a connection in the app, you can also remove its credentials from Keychain.
+When deleting a connection in the app, its encrypted credentials are removed from the vault as well.
 
 ---
 
