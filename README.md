@@ -17,7 +17,7 @@
   <a href="https://github.com/INT31302/dbgate-rust/releases/latest"><strong>Download the latest release (macOS DMG)</strong></a>
 </p>
 
-![DbGate.rs PostgreSQL data viewer and unified explorer](assets/screenshot-postgres-data.png)
+![DbGate.rs PostgreSQL data viewer and unified explorer](assets/en/screenshot-postgres-data.png)
 
 ---
 
@@ -38,7 +38,7 @@ Only if you trust the download, run the following command once in Terminal to cl
 xattr -cr /Applications/Dbgate-rs.app
 ```
 
-> Automatic updates require the app to run from `/Applications`. Copy it there before launching it from Finder.
+> Automatic updates require the app to run from `/Applications`. Copy it there and open it from that folder. Do not launch it directly from the mounted disk image.
 
 ---
 
@@ -58,13 +58,13 @@ DbGate.rs delivers over-the-air (OTA) updates through **GitHub Releases**.
 
 Write SQL with syntax highlighting, run a selection with `⌘ Enter`, and copy or export results. A warning badge identifies production connections.
 
-![DbGate.rs PostgreSQL SQL editor and query results](assets/screenshot-postgres-sql.png)
+![DbGate.rs PostgreSQL SQL editor and query results](assets/en/screenshot-postgres-sql.png)
 
 ### Redis key browser and inline editing
 
 Manage PostgreSQL and Redis connections in one explorer tree. Edit values for five Redis data types (`string`, `hash`, `list`, `set`, `zset`) and adjust their time to live (TTL) inline.
 
-![DbGate.rs Redis key browser and inline hash editor](assets/screenshot-redis.png)
+![DbGate.rs Redis key browser and inline hash editor](assets/en/screenshot-redis.png)
 
 ---
 
