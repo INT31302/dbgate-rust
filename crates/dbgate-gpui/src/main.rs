@@ -6250,6 +6250,82 @@ mod tests {
                 .banner_message()
                 .is_some_and(|m| m.contains("프로필 접속 대상이 변경되었습니다"))
         }));
+
+        // Newly opened PG table tab and PG SQL tab on the already-drifted PROD session must inherit
+        // BOTH is_production == true AND reconnect_required == true!
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_pg_table_tab_for_connection(
+                    "conn-prof-shop-pg",
+                    "public",
+                    "customers",
+                    "table",
+                    window,
+                    cx,
+                );
+                app.open_pg_sql_tab_for_connection("conn-prof-shop-pg", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let new_grid = vcx.update(|_, cx| wb.read(cx).pg_grids().last().cloned().unwrap());
+        let new_sql = vcx.update(|_, cx| wb.read(cx).pg_sql_editors().last().cloned().unwrap());
+        assert!(vcx.update(|_, cx| new_grid.read(cx).is_production()));
+        assert!(vcx.update(|_, cx| new_grid.read(cx).reconnect_required()));
+        assert!(vcx.update(|_, cx| new_sql.read(cx).is_production()));
+        assert!(vcx.update(|_, cx| new_sql.read(cx).reconnect_required()));
+
+        // Rebinding the disconnected SQL tab onto the drifted PROD session must preserve
+        // is_production == true AND reconnect_required == true!
+        vcx.update(|_, cx| {
+            disc_sql.update(cx, |ed, cx| {
+                ed.request_rebind_session("conn-prof-shop-pg".into(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| disc_sql.read(cx).is_disconnected()));
+        assert!(vcx.update(|_, cx| disc_sql.read(cx).is_production()));
+        assert!(vcx.update(|_, cx| disc_sql.read(cx).reconnect_required()));
+
+        // Also edit the connected PROD Redis profile's host -> dev + uncheck PROD, then open a
+        // brand-new Redis console tab on that drifted session and verify reconnect_required propagates.
+        let prod_redis_profile = vcx.update(|_, cx| {
+            wb.read(cx)
+                .profiles()
+                .iter()
+                .find(|p| p.id() == "prof-cache-redis")
+                .cloned()
+                .expect("prof-cache-redis profile")
+        });
+        let modal_rd = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_edit_profile_modal(prod_redis_profile, window, cx)
+            })
+        });
+        vcx.update(|window, cx| {
+            modal_rd.update(cx, |m, cx| {
+                m.set_host("cache.dev.local", window, cx);
+                m.set_is_production(false, cx);
+                m.submit_save(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).connect_modal().is_some())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_console_tab_for_connection("conn-prof-cache-redis", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let new_redis = vcx.update(|_, cx| wb.read(cx).redis_views().last().cloned().unwrap());
+        assert!(vcx.update(|_, cx| new_redis.read(cx).is_production()));
+        assert!(vcx.update(|_, cx| new_redis.read(cx).reconnect_required()));
     }
 
     #[gpui::test]

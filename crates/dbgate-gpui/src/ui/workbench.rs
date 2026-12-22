@@ -1852,6 +1852,7 @@ impl WorkbenchApp {
         };
         let target_label = format!("{} / {}", session.profile_name(), session.db_label());
         let is_prod = session.is_production();
+        let reconnect_required = session.reconnect_required();
         let session_gen = self.bump_session_generation(&cid);
         self.upsert_session(session, cx);
 
@@ -1874,6 +1875,7 @@ impl WorkbenchApp {
                             next_db,
                             next_label,
                             is_prod,
+                            reconnect_required,
                             session_gen,
                             cx,
                         );
@@ -1974,6 +1976,7 @@ impl WorkbenchApp {
                         let label =
                             format!("{} / {}", session.profile_name(), session.db_label());
                         let is_prod = session.is_production();
+                        let reconnect_required = session.reconnect_required();
                         match &session {
                             ConnectSession::Postgres { info, .. } => {
                                 let next_database = Some(info.database.clone());
@@ -1991,6 +1994,7 @@ impl WorkbenchApp {
                                                 settled_gen,
                                                 cx,
                                             );
+                                            ed.set_reconnect_required(reconnect_required, cx);
                                         });
                                     }
                                 }
@@ -2225,23 +2229,30 @@ impl WorkbenchApp {
         target_connection_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some((target_profile_id, target_database, target_label, is_production)) =
-            self.sessions.iter().find_map(|s| match s {
-                ConnectSession::Postgres {
-                    connection_id,
-                    profile_id,
-                    profile_name,
-                    is_production,
-                    info,
-                    ..
-                } if connection_id == target_connection_id => Some((
-                    profile_id.clone(),
-                    Some(info.database.clone()),
-                    format!("{profile_name} / {}", info.database),
-                    *is_production,
-                )),
-                _ => None,
-            })
+        let Some((
+            target_profile_id,
+            target_database,
+            target_label,
+            is_production,
+            reconnect_required,
+        )) = self.sessions.iter().find_map(|s| match s {
+            ConnectSession::Postgres {
+                connection_id,
+                profile_id,
+                profile_name,
+                is_production,
+                reconnect_required,
+                info,
+                ..
+            } if connection_id == target_connection_id => Some((
+                profile_id.clone(),
+                Some(info.database.clone()),
+                format!("{profile_name} / {}", info.database),
+                *is_production,
+                *reconnect_required,
+            )),
+            _ => None,
+        })
         else {
             self.banner = Some(WorkbenchBanner::Warning(
                 "선택한 PostgreSQL 연결이 더 이상 활성 상태가 아닙니다.".into(),
@@ -2267,6 +2278,7 @@ impl WorkbenchApp {
                         next_db,
                         next_label,
                         is_production,
+                        reconnect_required,
                         session_gen,
                         cx,
                     );
@@ -2526,7 +2538,7 @@ impl WorkbenchApp {
             return existing.id.clone();
         }
         let id = self.next_id("pg-data");
-        let (profile_id, expected_database, is_production, accent_hex) = self
+        let (profile_id, expected_database, is_production, accent_hex, reconnect_required) = self
             .sessions
             .iter()
             .find(|s| s.connection_id() == connection_id)
@@ -2540,6 +2552,7 @@ impl WorkbenchApp {
                     db,
                     s.is_production(),
                     s.accent_hex(),
+                    s.reconnect_required(),
                 )
             })
             .unwrap_or_else(|| {
@@ -2548,13 +2561,14 @@ impl WorkbenchApp {
                     None,
                     false,
                     default_accent_for_engine(EngineKind::Postgres, false),
+                    false,
                 )
             });
         let backend = self.backend.clone();
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
         let view = cx.new(|cx| {
-            PgDataGridView::new_with_session_state(
+            let mut grid = PgDataGridView::new_with_session_state(
                 backend,
                 connection_id.to_string(),
                 expected_database,
@@ -2568,7 +2582,11 @@ impl WorkbenchApp {
                 session_gen,
                 window,
                 cx,
-            )
+            );
+            if reconnect_required {
+                grid.set_reconnect_required(true, cx);
+            }
+            grid
         });
         self._subscriptions.push(cx.subscribe(
             &view,
@@ -2608,7 +2626,7 @@ impl WorkbenchApp {
             .count()
             + 1;
         let id = self.next_id("pg-sql");
-        let (profile_id, expected_database, target_label, is_prod) = self
+        let (profile_id, expected_database, target_label, is_prod, reconnect_required) = self
             .sessions
             .iter()
             .find(|s| s.connection_id() == connection_id)
@@ -2622,9 +2640,10 @@ impl WorkbenchApp {
                     db,
                     format!("{} / {}", s.profile_name(), s.db_label()),
                     s.is_production(),
+                    s.reconnect_required(),
                 )
             })
-            .unwrap_or_else(|| (None, None, "Postgres".into(), false));
+            .unwrap_or_else(|| (None, None, "Postgres".into(), false, false));
 
         let backend = self.backend.clone();
         let switching = self.switching_connections.contains(connection_id);
@@ -2643,6 +2662,9 @@ impl WorkbenchApp {
                 cx,
             );
             ed.set_available_pg_targets(rebind_targets, cx);
+            if reconnect_required {
+                ed.set_reconnect_required(true, cx);
+            }
             ed
         });
         self._subscriptions.push(cx.subscribe(
@@ -2705,7 +2727,7 @@ impl WorkbenchApp {
             return existing.id.clone();
         }
 
-        let (profile_id, is_production, accent_hex, current_db, databases) = self
+        let (profile_id, is_production, accent_hex, reconnect_required, current_db, databases) = self
             .sessions
             .iter()
             .find_map(|s| match s {
@@ -2714,6 +2736,7 @@ impl WorkbenchApp {
                     profile_id,
                     is_production,
                     accent_hex,
+                    reconnect_required,
                     info,
                     databases,
                     ..
@@ -2721,6 +2744,7 @@ impl WorkbenchApp {
                     profile_id.clone(),
                     *is_production,
                     *accent_hex,
+                    *reconnect_required,
                     info.db,
                     databases.clone(),
                 )),
@@ -2731,6 +2755,7 @@ impl WorkbenchApp {
                     None,
                     false,
                     default_accent_for_engine(EngineKind::Redis, false),
+                    false,
                     0,
                     (0..16).collect(),
                 )
@@ -2748,7 +2773,7 @@ impl WorkbenchApp {
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
         let view = cx.new(|cx| {
-            RedisBrowserView::new_with_session_state(
+            let mut browser = RedisBrowserView::new_with_session_state(
                 backend,
                 connection_id.to_string(),
                 is_production,
@@ -2761,7 +2786,11 @@ impl WorkbenchApp {
                 session_gen,
                 window,
                 cx,
-            )
+            );
+            if reconnect_required {
+                browser.set_reconnect_required(true, cx);
+            }
+            browser
         });
         self._subscriptions.push(cx.subscribe_in(
             &view,

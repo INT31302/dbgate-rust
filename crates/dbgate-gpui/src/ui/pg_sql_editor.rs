@@ -546,13 +546,15 @@ impl PgSqlEditorView {
         cx.notify();
     }
 
-    /// Rebinds a preserved SQL editor tab to a newly connected session without auto-executing.
+    /// Rebinds a preserved SQL editor tab to a connected session without auto-executing.
+    #[allow(clippy::too_many_arguments)]
     pub fn reconnect_to_session(
         &mut self,
         connection_id: String,
         expected_database: Option<String>,
         target_label: String,
         is_production: bool,
+        reconnect_required: bool,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
@@ -560,7 +562,7 @@ impl PgSqlEditorView {
         self.expected_database = expected_database;
         self.target_label = target_label;
         self.is_production = is_production;
-        self.reconnect_required = false;
+        self.reconnect_required = reconnect_required;
         self.disconnected = false;
         self.db_switching = false;
         self.running = false;
