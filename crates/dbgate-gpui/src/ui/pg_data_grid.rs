@@ -6,7 +6,7 @@ use crate::backend::{
     default_accent_for_engine, EngineKind,
 };
 use crate::export_flow::{
-    ExportCellValue, ExportPayload, prepare_pg_table_cells_export, save_export_with_dialog,
+    ExportPayload, SqlExportCell, prepare_pg_table_cells_export, save_export_with_dialog,
 };
 use crate::theme::DbGatePalette;
 use crate::tokio_bridge::TokioBridge;
@@ -1814,19 +1814,19 @@ impl PgDataGridView {
     pub fn build_effective_export_cells(
         &self,
         cx: &App,
-    ) -> Option<(PgTableDataResponse, Vec<Vec<ExportCellValue>>)> {
+    ) -> Option<(PgTableDataResponse, Vec<Vec<SqlExportCell>>)> {
         let base = self.last_loaded_data.as_ref()?;
         let resp = base.to_core_response();
         let col_count = resp.columns.len();
 
-        let loaded_row_to_cells = |row: &PgDataRow| -> Vec<ExportCellValue> {
-            let mut cells: Vec<ExportCellValue> = (0..col_count)
+        let loaded_row_to_cells = |row: &PgDataRow| -> Vec<SqlExportCell> {
+            let mut cells: Vec<SqlExportCell> = (0..col_count)
                 .map(|idx| match row.cells.get(idx).and_then(|c| c.as_ref()) {
-                    Some(v) => ExportCellValue::Value(v.clone()),
-                    None => ExportCellValue::Null,
+                    Some(v) => SqlExportCell::Value(v.clone()),
+                    None => SqlExportCell::Null,
                 })
                 .collect();
-            cells.resize(col_count, ExportCellValue::Null);
+            cells.resize(col_count, SqlExportCell::Null);
             cells
         };
 
@@ -1869,11 +1869,11 @@ impl PgDataGridView {
             }
         }
 
-        let cell_to_export = |val: &PgCellValue| -> ExportCellValue {
+        let cell_to_export = |val: &PgCellValue| -> SqlExportCell {
             match val {
-                PgCellValue::Value { value } => ExportCellValue::Value(value.clone()),
-                PgCellValue::Null => ExportCellValue::Null,
-                PgCellValue::Default => ExportCellValue::Default,
+                PgCellValue::Value { value } => SqlExportCell::Value(value.clone()),
+                PgCellValue::Null => SqlExportCell::Null,
+                PgCellValue::Default => SqlExportCell::Default,
             }
         };
 
@@ -1924,9 +1924,9 @@ impl PgDataGridView {
                     Some(val) => cell_to_export(val),
                     None => {
                         if col.is_identity || col.has_default || !col.editable {
-                            ExportCellValue::Default
+                            SqlExportCell::Default
                         } else {
-                            ExportCellValue::Null
+                            SqlExportCell::Null
                         }
                     }
                 })
@@ -1955,8 +1955,8 @@ impl PgDataGridView {
                 cells: row
                     .into_iter()
                     .map(|c| match c {
-                        ExportCellValue::Value(v) => Some(v),
-                        ExportCellValue::Null | ExportCellValue::Default => None,
+                        SqlExportCell::Value(v) => Some(v),
+                        SqlExportCell::Null | SqlExportCell::Default => None,
                     })
                     .collect(),
             })

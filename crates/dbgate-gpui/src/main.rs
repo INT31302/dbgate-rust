@@ -1096,16 +1096,18 @@ mod tests {
         }
 
         /// Blocks until released and returns a completion guard that marks `completed`
-        /// ONLY after the enclosing backend operation finishes returning its result.
+        /// ONLY after the enclosing backend operation finishes returning its result (or
+        /// when the task is aborted while suspended at the gate).
         #[must_use]
         async fn wait(&self) -> GateCompletionGuard {
+            let guard = GateCompletionGuard {
+                completed: self.completed.clone(),
+            };
             self.entered_flag
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             self.entered.notify_one();
             self.release.notified().await;
-            GateCompletionGuard {
-                completed: self.completed.clone(),
-            }
+            guard
         }
 
         fn wait_until_entered(&self, vcx: &mut gpui::VisualTestContext) {
@@ -5411,22 +5413,11 @@ mod tests {
             });
         });
         switch_gate.wait_until_entered(vcx);
-        // Release the cancelled first load while switch is in flight and ensure the stale
-        // completion is dropped by PgDataGridView before proceeding.
-        let loads_settled_before = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+        // Release the cancelled first load while switch is in flight; `set_db_switching(true)`
+        // drops `_load_task` (aborting the Tokio task), so wait until its gate guard drops.
         cancelled_load_gate.release();
         cancelled_load_gate.wait_until_completed(vcx);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while vcx.update(|_, cx| grid.read(cx).settled_load_count()) <= loads_settled_before
-            && Instant::now() < deadline
-        {
-            vcx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            vcx.update(|_, cx| grid.read(cx).settled_load_count()) >= loads_settled_before,
-            "cancelled load gate must settle cleanly"
-        );
+        vcx.run_until_parked();
 
         // Release DB switch -> returns 3D000 (disconnected: false) -> automatically triggers recovery reload!
         switch_gate.release();

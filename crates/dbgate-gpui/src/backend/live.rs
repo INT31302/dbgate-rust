@@ -1,7 +1,7 @@
 use super::*;
 use dbgate_core::{
     ConnectResponse, DbGateService, PgTableDataQueryOptions, QueryResult, RedisCommandResult,
-    RedisKeyPreview,
+    RedisKeyPreview, RedisMutationOutcome,
 };
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -22,14 +22,6 @@ pub(crate) struct SessionMeta {
     pub accent_hex: u32,
     pub endpoint: ConnectionEndpoint,
     pub reconnect_required: bool,
-}
-
-/// Swap boundary matching `dbgate_core::RedisMutationOutcome` so wiring to
-/// `DbGateService::redis_mutate_key_outcome_in_db` during integration is a drop-in swap.
-#[derive(Debug, Clone)]
-struct CoreRedisMutationOutcome {
-    preview: Option<RedisKeyPreview>,
-    reload_error: Option<CommandError>,
 }
 
 /// Production live backend wrapping [`dbgate_core::DbGateService`].
@@ -240,15 +232,10 @@ impl CoreBackend {
         connection_id: &str,
         expected_db: Option<i64>,
         mutation: RedisKeyMutationInput,
-    ) -> BackendResult<CoreRedisMutationOutcome> {
-        let preview = self
-            .service
-            .redis_mutate_key_in_db(connection_id, expected_db, mutation)
-            .await?;
-        Ok(CoreRedisMutationOutcome {
-            preview: Some(preview),
-            reload_error: None,
-        })
+    ) -> BackendResult<RedisMutationOutcome> {
+        self.service
+            .redis_mutate_key_outcome_in_db(connection_id, expected_db, mutation)
+            .await
     }
 
     async fn redis_execute_in_service(
