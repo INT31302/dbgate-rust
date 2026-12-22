@@ -10,11 +10,12 @@ pub use dbgate_core::{
     PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode, PgInsertRowInput, PgRowIdentity,
     PgSortDirection, PgTableChangesInput, PgTableDataResponse, PgTableFilterInput,
     PgTableSortInput, PgUpdateRowInput, PostgresConnectInput, ProfilePlacementInput, QueryResult,
-    RedisConnectInput, RedisConnectionInfo, RedisKeyMutationInput, RedisListPushPosition,
-    RedisValueKind, RefreshResponse, ReorderConnectionsInput, SaveConnectionInput, SaveFolderInput,
-    SavedConnectionFolder, SavedConnectionProfile, SavedEngine, SavedSshTunnelProfile,
-    SavedWorkspaceLayout, SqlInsertOptions, SshAuthMode, SshTunnelConfig, SshTunnelInfo,
-    SslCertConfig, SslCertSummary, TestConnectionResponse, TruncationReason,
+    REDIS_LIST_ITEM_CHANGED_CODE, RedisConnectInput, RedisConnectionInfo, RedisKeyMutationInput,
+    RedisListPushPosition, RedisValueKind, RefreshResponse, ReorderConnectionsInput,
+    SaveConnectionInput, SaveFolderInput, SavedConnectionFolder, SavedConnectionProfile,
+    SavedEngine, SavedSshTunnelProfile, SavedWorkspaceLayout, SqlInsertOptions, SshAuthMode,
+    SshTunnelConfig, SshTunnelInfo, SslCertConfig, SslCertSummary, TestConnectionResponse,
+    TruncationReason,
 };
 
 pub type BackendResult<T> = std::result::Result<T, CommandError>;
@@ -538,6 +539,7 @@ pub struct RedisScanPage {
     pub cursor: u64,
     pub has_more: bool,
     pub total_db_keys: u64,
+    pub total_db_keys_known: bool,
     pub elapsed_ms: u64,
 }
 

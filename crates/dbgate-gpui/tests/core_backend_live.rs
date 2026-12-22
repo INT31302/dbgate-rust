@@ -1171,6 +1171,7 @@ async fn live_core_backend_redis_end_to_end() {
                 key: k_list.clone(),
                 index: 1,
                 value: "두번째".into(),
+                expected_value: Some("second".into()),
             },
         )
         .await

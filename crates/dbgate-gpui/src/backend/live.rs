@@ -1012,6 +1012,7 @@ impl DbGateBackend for CoreBackend {
             cursor: scan.cursor,
             has_more: scan.has_more,
             total_db_keys: scan.db_size,
+            total_db_keys_known: scan.db_size_known,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }

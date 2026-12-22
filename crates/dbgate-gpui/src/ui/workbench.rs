@@ -146,6 +146,8 @@ pub struct WorkbenchApp {
     session_generations: HashMap<String, u64>,
     redis_shared_keys_issued_seq: HashMap<String, Arc<AtomicU64>>,
     redis_shared_keys_applied_seq: HashMap<String, u64>,
+    redis_shared_db_size_issued_seq: HashMap<String, Arc<AtomicU64>>,
+    redis_shared_db_size_applied_seq: HashMap<String, u64>,
     redis_shared_keys_needs_sync: HashSet<String>,
     redis_shared_keys_in_flight_seq: HashMap<String, u64>,
     tabs: Vec<WorkTab>,
@@ -246,6 +248,8 @@ impl WorkbenchApp {
             session_generations: HashMap::new(),
             redis_shared_keys_issued_seq: HashMap::new(),
             redis_shared_keys_applied_seq: HashMap::new(),
+            redis_shared_db_size_issued_seq: HashMap::new(),
+            redis_shared_db_size_applied_seq: HashMap::new(),
             redis_shared_keys_needs_sync: HashSet::new(),
             redis_shared_keys_in_flight_seq: HashMap::new(),
             tabs: Vec::new(),
@@ -950,12 +954,28 @@ impl WorkbenchApp {
             .clone()
     }
 
+    fn redis_shared_db_size_counter(&mut self, connection_id: &str) -> Arc<AtomicU64> {
+        self.redis_shared_db_size_issued_seq
+            .entry(connection_id.to_owned())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+
+    fn bump_redis_shared_db_size_seq(&mut self, connection_id: &str) -> u64 {
+        let counter = self.redis_shared_db_size_counter(connection_id);
+        let next = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        self.redis_shared_db_size_applied_seq
+            .insert(connection_id.to_owned(), next);
+        next
+    }
+
     fn bump_redis_shared_keys_seq(&mut self, connection_id: &str) -> u64 {
         let counter = self.redis_shared_keys_counter(connection_id);
         let next = counter.fetch_add(1, Ordering::SeqCst) + 1;
         self.redis_shared_keys_applied_seq
             .insert(connection_id.to_owned(), next);
         self.redis_shared_keys_in_flight_seq.remove(connection_id);
+        self.bump_redis_shared_db_size_seq(connection_id);
         next
     }
 
@@ -1053,10 +1073,12 @@ impl WorkbenchApp {
         db: i64,
         generation: u64,
         shared_scan_seq: u64,
+        db_size_seq: u64,
         keys: Vec<RedisKeyEntry>,
         cursor: u64,
         has_more: bool,
         total_db_keys: u64,
+        total_db_keys_known: bool,
         cx: &mut Context<Self>,
     ) {
         if self.current_session_generation(connection_id) != generation {
@@ -1071,7 +1093,13 @@ impl WorkbenchApp {
         if shared_scan_seq <= applied_seq {
             return;
         }
+        let applied_db_size_seq = self
+            .redis_shared_db_size_applied_seq
+            .get(connection_id)
+            .copied()
+            .unwrap_or(0);
         let mut updated = false;
+        let mut advance_db_size_seq = false;
         if let Some(ConnectSession::Redis {
             info,
             keys: sess_keys,
@@ -1088,13 +1116,22 @@ impl WorkbenchApp {
             *sess_keys = keys;
             *sess_cursor = cursor;
             *sess_has_more = has_more;
-            info.db_size = total_db_keys;
+            if (total_db_keys_known || !has_more) && db_size_seq > applied_db_size_seq {
+                info.db_size = total_db_keys;
+                if total_db_keys_known {
+                    advance_db_size_seq = true;
+                }
+            }
             *keys_stale = false;
             updated = true;
         }
         if updated {
             self.redis_shared_keys_applied_seq
                 .insert(connection_id.to_owned(), shared_scan_seq);
+            if advance_db_size_seq {
+                self.redis_shared_db_size_applied_seq
+                    .insert(connection_id.to_owned(), db_size_seq);
+            }
             self.redis_shared_keys_needs_sync.remove(connection_id);
             self.sync_sidebar_sessions(cx);
             cx.notify();
@@ -1247,6 +1284,10 @@ impl WorkbenchApp {
             .redis_shared_keys_counter(&connection_id)
             .fetch_add(1, Ordering::SeqCst)
             + 1;
+        let db_size_seq = self
+            .redis_shared_db_size_counter(&connection_id)
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
         self.redis_shared_keys_in_flight_seq
             .insert(connection_id.clone(), shared_scan_seq);
         let backend = self.backend.clone();
@@ -1265,10 +1306,12 @@ impl WorkbenchApp {
                         db,
                         expected_gen,
                         shared_scan_seq,
+                        db_size_seq,
                         page.keys,
                         page.cursor,
                         page.has_more,
                         page.total_db_keys,
+                        page.total_db_keys_known,
                         cx,
                     );
                 }
@@ -1729,6 +1772,8 @@ impl WorkbenchApp {
         });
         self.redis_shared_keys_issued_seq.remove(connection_id);
         self.redis_shared_keys_applied_seq.remove(connection_id);
+        self.redis_shared_db_size_issued_seq.remove(connection_id);
+        self.redis_shared_db_size_applied_seq.remove(connection_id);
         self.redis_shared_keys_needs_sync.remove(connection_id);
         self.redis_shared_keys_in_flight_seq.remove(connection_id);
         self.bump_session_generation(connection_id);
@@ -1810,6 +1855,8 @@ impl WorkbenchApp {
         });
         self.redis_shared_keys_issued_seq.remove(connection_id);
         self.redis_shared_keys_applied_seq.remove(connection_id);
+        self.redis_shared_db_size_issued_seq.remove(connection_id);
+        self.redis_shared_db_size_applied_seq.remove(connection_id);
         self.redis_shared_keys_needs_sync.remove(connection_id);
         self.redis_shared_keys_in_flight_seq.remove(connection_id);
         self.bump_session_generation(connection_id);
@@ -3149,6 +3196,7 @@ impl WorkbenchApp {
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
         let shared_keys_issued_seq = self.redis_shared_keys_counter(connection_id);
+        let shared_keys_db_size_issued_seq = self.redis_shared_db_size_counter(connection_id);
         let view = cx.new(|cx| {
             let mut browser = RedisBrowserView::new_with_session_state(
                 backend,
@@ -3162,6 +3210,7 @@ impl WorkbenchApp {
                 switching,
                 session_gen,
                 shared_keys_issued_seq,
+                shared_keys_db_size_issued_seq,
                 window,
                 cx,
             );
@@ -3266,18 +3315,22 @@ impl WorkbenchApp {
                     cursor,
                     has_more,
                     total_db_keys,
+                    total_db_keys_known,
                     generation,
                     shared_scan_seq,
+                    db_size_seq,
                 } => {
                     this.apply_shared_redis_keys_success(
                         &connection_id,
                         db,
                         generation,
                         shared_scan_seq,
+                        db_size_seq,
                         keys,
                         cursor,
                         has_more,
                         total_db_keys,
+                        total_db_keys_known,
                         cx,
                     );
                 }
@@ -3332,26 +3385,32 @@ impl WorkbenchApp {
                     connection_id,
                     db,
                     total_db_keys,
+                    total_db_keys_known,
                     generation,
-                    shared_scan_seq,
+                    db_size_seq,
                 } => {
                     if this.current_session_generation(&connection_id) == generation {
-                        let applied_seq = this
-                            .redis_shared_keys_applied_seq
+                        let applied_db_size_seq = this
+                            .redis_shared_db_size_applied_seq
                             .get(&connection_id)
                             .copied()
                             .unwrap_or(0);
-                        if shared_scan_seq >= applied_seq
+                        if total_db_keys_known
+                            && db_size_seq > applied_db_size_seq
                             && let Some(ConnectSession::Redis { info, .. }) = this
                                 .sessions
                                 .iter_mut()
                                 .find(|s| s.connection_id() == connection_id)
                             && info.db == db
-                            && info.db_size != total_db_keys
                         {
+                            let changed = info.db_size != total_db_keys;
                             info.db_size = total_db_keys;
-                            this.sync_sidebar_sessions(cx);
-                            cx.notify();
+                            this.redis_shared_db_size_applied_seq
+                                .insert(connection_id.clone(), db_size_seq);
+                            if changed {
+                                this.sync_sidebar_sessions(cx);
+                                cx.notify();
+                            }
                         }
                         if !this
                             .redis_shared_keys_in_flight_seq
@@ -3388,11 +3447,10 @@ impl WorkbenchApp {
                     connection_id,
                     db,
                     key,
-                    exists,
-                    key_type,
-                    ttl_seconds,
+                    detail,
                     generation,
                     shared_scan_seq,
+                    db_size_seq,
                 } => {
                     if this.current_session_generation(&connection_id) == generation {
                         this.clear_redis_shared_keys_in_flight_if_settled(
@@ -3404,12 +3462,21 @@ impl WorkbenchApp {
                             .get(&connection_id)
                             .copied()
                             .unwrap_or(0);
-                        if shared_scan_seq > applied_seq {
+                        let applied_db_size_seq = this
+                            .redis_shared_db_size_applied_seq
+                            .get(&connection_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let should_apply_keys = shared_scan_seq > applied_seq;
+                        let should_advance_db_size = db_size_seq > applied_db_size_seq;
+                        let detail_missing = detail.is_none();
+                        if should_apply_keys || should_advance_db_size {
                             let mut matched_session = false;
                             let mut updated = false;
                             if let Some(ConnectSession::Redis {
                                 info,
                                 keys: sess_keys,
+                                keys_stale,
                                 ..
                             }) = this
                                 .sessions
@@ -3418,27 +3485,51 @@ impl WorkbenchApp {
                                 && info.db == db
                             {
                                 matched_session = true;
-                                if !exists {
-                                    let prev_len = sess_keys.len();
-                                    sess_keys.retain(|entry| entry.key != key);
-                                    let removed = prev_len.saturating_sub(sess_keys.len()) as u64;
-                                    if removed > 0 {
-                                        info.db_size = info.db_size.saturating_sub(removed);
-                                        updated = true;
+                                if should_apply_keys {
+                                    match detail {
+                                        Some(state) => {
+                                            if !state.exists {
+                                                let prev_len = sess_keys.len();
+                                                sess_keys.retain(|entry| entry.key != key);
+                                                let removed =
+                                                    prev_len.saturating_sub(sess_keys.len()) as u64;
+                                                if removed > 0 {
+                                                    if should_advance_db_size {
+                                                        info.db_size =
+                                                            info.db_size.saturating_sub(removed);
+                                                    }
+                                                    updated = true;
+                                                }
+                                            } else if let Some(entry) =
+                                                sess_keys.iter_mut().find(|entry| entry.key == key)
+                                                && (entry.key_type != state.key_type
+                                                    || entry.ttl_seconds != state.ttl_seconds)
+                                            {
+                                                entry.key_type = state.key_type;
+                                                entry.ttl_seconds = state.ttl_seconds;
+                                                updated = true;
+                                            }
+                                        }
+                                        None => {
+                                            *keys_stale = true;
+                                            updated = true;
+                                        }
                                     }
-                                } else if let Some(entry) =
-                                    sess_keys.iter_mut().find(|entry| entry.key == key)
-                                    && (entry.key_type != key_type
-                                        || entry.ttl_seconds != ttl_seconds)
-                                {
-                                    entry.key_type = key_type;
-                                    entry.ttl_seconds = ttl_seconds;
-                                    updated = true;
                                 }
                             }
                             if matched_session {
-                                this.redis_shared_keys_applied_seq
-                                    .insert(connection_id.clone(), shared_scan_seq);
+                                if should_apply_keys {
+                                    this.redis_shared_keys_applied_seq
+                                        .insert(connection_id.clone(), shared_scan_seq);
+                                    if detail_missing {
+                                        this.redis_shared_keys_needs_sync
+                                            .insert(connection_id.clone());
+                                    }
+                                }
+                                if should_advance_db_size {
+                                    this.redis_shared_db_size_applied_seq
+                                        .insert(connection_id.clone(), db_size_seq);
+                                }
                                 if updated {
                                     this.sync_sidebar_sessions(cx);
                                     cx.notify();

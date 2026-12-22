@@ -50,6 +50,7 @@ struct MockState {
 
 pub struct MockBackend {
     state: Arc<RwLock<MockState>>,
+    next_redis_scan_db_size_known: std::sync::Mutex<Option<bool>>,
 }
 
 impl Default for MockBackend {
@@ -304,7 +305,46 @@ impl MockBackend {
                 next_insert_id: 90_422,
                 next_seq: 1,
             })),
+            next_redis_scan_db_size_known: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn set_next_redis_scan_db_size_known(&self, known: bool) {
+        *self.next_redis_scan_db_size_known.lock().unwrap() = Some(known);
+    }
+
+    pub async fn seed_redis_list(&self, key: impl Into<String>, items: Vec<String>) {
+        let key = key.into();
+        let mut state = self.state.write().await;
+        if !state.redis_store.contains_key(&key) {
+            state.redis_keys.insert(0, key.clone());
+        }
+        state.redis_store.insert(
+            key,
+            MockRedisEntry {
+                key_type: RedisKeyType::List,
+                ttl_seconds: None,
+                payload: RedisValuePayload::List(items),
+            },
+        );
+    }
+
+    pub async fn redis_list_lpop(&self, key: &str) -> Option<String> {
+        let mut state = self.state.write().await;
+        let mut popped = None;
+        let mut became_empty = false;
+        if let Some(entry) = state.redis_store.get_mut(key)
+            && let RedisValuePayload::List(ref mut items) = entry.payload
+            && !items.is_empty()
+        {
+            popped = Some(items.remove(0));
+            became_empty = items.is_empty();
+        }
+        if became_empty {
+            state.redis_store.remove(key);
+            state.redis_keys.retain(|k| k != key);
+        }
+        popped
     }
 
     pub async fn seed_redis_hash(&self, key: impl Into<String>, fields: Vec<(String, String)>) {
@@ -2666,7 +2706,6 @@ impl DbGateBackend for MockBackend {
     ) -> BackendResult<RedisScanPage> {
         let started = Instant::now();
         let state = self.state.read().await;
-        let total_db_keys = state.redis_keys.len() as u64;
         let pat = pattern.unwrap_or("*");
         let page_size = count.unwrap_or(200).max(1);
         let start = cursor.unwrap_or(0) as usize;
@@ -2697,11 +2736,24 @@ impl DbGateBackend for MockBackend {
         let has_more = next_pos < matched.len();
         let next_cursor = if has_more { next_pos as u64 } else { 0 };
 
+        let total_db_keys_known = self
+            .next_redis_scan_db_size_known
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(true);
+        let total_db_keys = if total_db_keys_known {
+            state.redis_keys.len() as u64
+        } else {
+            keys.len() as u64
+        };
+
         Ok(RedisScanPage {
             keys,
             cursor: next_cursor,
             has_more,
             total_db_keys,
+            total_db_keys_known,
             elapsed_ms: started.elapsed().as_millis().max(1) as u64,
         })
     }
@@ -2860,7 +2912,12 @@ impl DbGateBackend for MockBackend {
                     }
                     key
                 }
-                RedisKeyMutationInput::ListSet { key, index, value } => {
+                RedisKeyMutationInput::ListSet {
+                    key,
+                    index,
+                    value,
+                    expected_value,
+                } => {
                     if index < 0 {
                         return Err(CommandError::validation(
                             "List 인덱스는 0 이상이어야 합니다.",
@@ -2868,6 +2925,22 @@ impl DbGateBackend for MockBackend {
                         ));
                     }
                     let ix = index as usize;
+                    if let Some(expected) = expected_value {
+                        let matched = state.redis_store.get(&key).is_some_and(|entry| match &entry.payload {
+                            RedisValuePayload::List(items) => {
+                                items.get(ix).map(String::as_str) == Some(expected.as_str())
+                            }
+                            _ => false,
+                        });
+                        if !matched {
+                            return Err(CommandError {
+                                kind: ErrorKind::Validation,
+                                code: Some(REDIS_LIST_ITEM_CHANGED_CODE.to_owned()),
+                                message: "편집 중이던 List 항목의 원본 값이 변경되었거나 이동되어 저장을 취소했습니다. 최신 목록을 확인한 뒤 다시 반영하세요.".to_owned(),
+                                disconnected: false,
+                            });
+                        }
+                    }
                     if let Some(entry) = state.redis_store.get_mut(&key)
                         && let RedisValuePayload::List(ref mut items) = entry.payload
                         && ix < items.len()
