@@ -552,13 +552,60 @@ fn escape_sql_string_literal(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-fn format_identity_setval_sql(target: &str, col_name: &str) -> String {
+fn format_sql_bigint_literal(value: i64) -> String {
+    if value < 0 {
+        format!("({value})::bigint")
+    } else {
+        format!("{value}::bigint")
+    }
+}
+
+fn format_identity_setval_sql(
+    target: &str,
+    col_name: &str,
+    batch_bounds: Option<(i64, i64)>,
+) -> String {
     let target_lit = escape_sql_string_literal(target);
     let col_lit = escape_sql_string_literal(col_name);
     let quoted_col = quote_sql_ident(col_name);
+    let (min_expr, max_expr) = match batch_bounds {
+        Some((batch_min, batch_max)) => (
+            format!(
+                "LEAST(MIN({quoted_col})::bigint, {})",
+                format_sql_bigint_literal(batch_min)
+            ),
+            format!(
+                "GREATEST(MAX({quoted_col})::bigint, {})",
+                format_sql_bigint_literal(batch_max)
+            ),
+        ),
+        None => (
+            format!("MIN({quoted_col})::bigint"),
+            format!("MAX({quoted_col})::bigint"),
+        ),
+    };
     format!(
-        "SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), (SELECT MAX({quoted_col}) FROM {target}), true) WHERE (SELECT MAX({quoted_col}) FROM {target}) IS NOT NULL AND pg_get_serial_sequence('{target_lit}', '{col_lit}') IS NOT NULL;"
+        "SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), CASE WHEN s.seqincrement > 0 THEN LEAST(v.max_val, s.seqmax) ELSE GREATEST(v.min_val, s.seqmin) END, true) FROM pg_catalog.pg_sequence s CROSS JOIN (SELECT {min_expr} AS min_val, {max_expr} AS max_val FROM {target}) v WHERE s.seqrelid = pg_get_serial_sequence('{target_lit}', '{col_lit}')::regclass AND ((s.seqincrement > 0 AND v.max_val IS NOT NULL AND v.max_val >= s.seqmin) OR (s.seqincrement < 0 AND v.min_val IS NOT NULL AND v.min_val <= s.seqmax));"
     )
+}
+
+fn later_explicit_bounds(
+    ordered_rows: &[&[SqlExportCell]],
+    col_idx: usize,
+    from_row_ix: usize,
+) -> Option<(i64, i64)> {
+    let mut bounds: Option<(i64, i64)> = None;
+    for row in &ordered_rows[from_row_ix..] {
+        if let Some(SqlExportCell::Value(raw)) = row.get(col_idx) {
+            if let Ok(val) = raw.trim().parse::<i64>() {
+                bounds = Some(match bounds {
+                    Some((min_v, max_v)) => (min_v.min(val), max_v.max(val)),
+                    None => (val, val),
+                });
+            }
+        }
+    }
+    bounds
 }
 
 fn matching_identity_columns<'a>(
@@ -586,11 +633,12 @@ fn matching_identity_columns<'a>(
 
 /// Formats tabular rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements.
 ///
-/// Fixes pre-GPUI finding **F-06**: duplicate and empty column names (e.g. from JOIN queries)
-/// are disambiguated via [`disambiguate_columns`] so emitted SQL never repeats a column name.
+/// Duplicate and empty column names (e.g. from JOIN queries) are disambiguated via
+/// [`disambiguate_columns`] so emitted SQL never repeats a column name.
 /// When `options.identity_columns` contains included identity columns with explicit values, emits
-/// a trailing `SELECT setval(...)` statement per identity column so subsequent auto-generated
-/// inserts advance past the restored maximum value.
+/// a direction-aware, bounds-safe trailing `SELECT setval(...)` statement per identity column so
+/// subsequent auto-generated inserts advance past restored explicit values without collisions or
+/// out-of-bounds sequence errors.
 pub fn format_sql_insert(
     columns: &[String],
     rows: &[Vec<Option<String>>],
@@ -633,7 +681,7 @@ pub fn format_sql_insert(
             .iter()
             .any(|row| row.get(idx).and_then(|c| c.as_deref()).is_some())
         {
-            stmts.push(format_identity_setval_sql(&target, col_name));
+            stmts.push(format_identity_setval_sql(&target, col_name, None));
         }
     }
 
@@ -644,10 +692,11 @@ pub fn format_sql_insert(
 /// statements, preserving the distinction between literal values, `NULL`, and unquoted `DEFAULT`.
 ///
 /// When `options.identity_columns` matches included columns and at least one row supplies an
-/// explicit identity value, emits explicit-identity rows first (in relative order), synchronizes
-/// each affected identity sequence via `SELECT setval(pg_get_serial_sequence(...), ...)`, and
-/// then emits any remaining `DEFAULT`-identity rows (in relative order) so generated keys never
-/// collide with restored explicit IDs.
+/// explicit identity value, emits rows with no identity `DEFAULT` first (in relative order)
+/// followed by rows with one or more identity `DEFAULT` cells (in relative order), synchronizing
+/// each identity sequence independently with direction-aware, bounds-safe `SELECT setval(...)`
+/// statements (including pre-syncing later explicit bounds on cross-mixed multi-identity rows)
+/// so generated keys never collide with restored explicit IDs.
 pub fn format_sql_insert_cells(
     columns: &[String],
     rows: &[Vec<SqlExportCell>],
@@ -696,20 +745,12 @@ pub fn format_sql_insert_cells(
             .join("\n");
     }
 
-    let mut explicit_rows: Vec<&[SqlExportCell]> = Vec::new();
-    let mut default_rows: Vec<&[SqlExportCell]> = Vec::new();
-    for row in rows {
-        let has_explicit_identity = identity_cols
+    let has_any_explicit_identity = rows.iter().any(|row| {
+        identity_cols
             .iter()
-            .any(|&(idx, _)| matches!(row.get(idx), Some(SqlExportCell::Value(_))));
-        if has_explicit_identity {
-            explicit_rows.push(row.as_slice());
-        } else {
-            default_rows.push(row.as_slice());
-        }
-    }
-
-    if explicit_rows.is_empty() {
+            .any(|&(idx, _)| matches!(row.get(idx), Some(SqlExportCell::Value(_))))
+    });
+    if !has_any_explicit_identity {
         return rows
             .iter()
             .map(|r| render_row(r))
@@ -717,21 +758,56 @@ pub fn format_sql_insert_cells(
             .join("\n");
     }
 
-    let mut stmts: Vec<String> = Vec::with_capacity(rows.len() + identity_cols.len());
-    for row in &explicit_rows {
-        stmts.push(render_row(row));
-    }
-    for (idx, col_name) in &identity_cols {
-        if explicit_rows
+    let mut no_default_rows: Vec<&[SqlExportCell]> = Vec::new();
+    let mut with_default_rows: Vec<&[SqlExportCell]> = Vec::new();
+    for row in rows {
+        let has_default_identity = identity_cols
             .iter()
-            .any(|row| matches!(row.get(*idx), Some(SqlExportCell::Value(_))))
-        {
-            stmts.push(format_identity_setval_sql(&target, col_name));
+            .any(|&(idx, _)| matches!(row.get(idx), Some(SqlExportCell::Default)));
+        if has_default_identity {
+            with_default_rows.push(row.as_slice());
+        } else {
+            no_default_rows.push(row.as_slice());
         }
     }
-    for row in &default_rows {
+
+    let mut ordered_rows: Vec<&[SqlExportCell]> = Vec::with_capacity(rows.len());
+    ordered_rows.extend(no_default_rows);
+    ordered_rows.extend(with_default_rows);
+
+    let mut stmts: Vec<String> = Vec::with_capacity(rows.len() + identity_cols.len() * 2);
+    let mut needs_sync = vec![false; identity_cols.len()];
+    let mut pre_synced_later = vec![false; identity_cols.len()];
+
+    for (row_ix, row) in ordered_rows.iter().enumerate() {
+        for (k, &(col_idx, col_name)) in identity_cols.iter().enumerate() {
+            if matches!(row.get(col_idx), Some(SqlExportCell::Default)) {
+                let later_bounds = later_explicit_bounds(&ordered_rows, col_idx, row_ix + 1);
+                if needs_sync[k] || (!pre_synced_later[k] && later_bounds.is_some()) {
+                    stmts.push(format_identity_setval_sql(&target, col_name, later_bounds));
+                    needs_sync[k] = false;
+                    if later_bounds.is_some() {
+                        pre_synced_later[k] = true;
+                    }
+                }
+            }
+        }
+
         stmts.push(render_row(row));
+
+        for (k, &(col_idx, _)) in identity_cols.iter().enumerate() {
+            if matches!(row.get(col_idx), Some(SqlExportCell::Value(_))) {
+                needs_sync[k] = true;
+            }
+        }
     }
+
+    for (k, &(_, col_name)) in identity_cols.iter().enumerate() {
+        if needs_sync[k] {
+            stmts.push(format_identity_setval_sql(&target, col_name, None));
+        }
+    }
+
     stmts.join("\n")
 }
 
@@ -779,7 +855,7 @@ pub fn format_sql_insert_values(
             .iter()
             .any(|row| !matches!(row.get(idx), None | Some(serde_json::Value::Null)))
         {
-            stmts.push(format_identity_setval_sql(&target, col_name));
+            stmts.push(format_identity_setval_sql(&target, col_name, None));
         }
     }
 
@@ -1524,7 +1600,7 @@ mod tests {
             [
                 "INSERT INTO \"public\".\"order items\" (\"id\", \"sku\", \"amount\", \"active\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-1', 120.50, TRUE);",
                 "INSERT INTO \"public\".\"order items\" (\"id\", \"sku\", \"amount\", \"active\") OVERRIDING SYSTEM VALUE VALUES (20, 'sku-2', NULL, FALSE);",
-                "SELECT setval(pg_get_serial_sequence('\"public\".\"order items\"', 'id'), (SELECT MAX(\"id\") FROM \"public\".\"order items\"), true) WHERE (SELECT MAX(\"id\") FROM \"public\".\"order items\") IS NOT NULL AND pg_get_serial_sequence('\"public\".\"order items\"', 'id') IS NOT NULL;",
+                format_identity_setval_sql("\"public\".\"order items\"", "id", None).as_str(),
             ]
             .join("\n")
         );
@@ -1709,7 +1785,7 @@ mod tests {
             sql,
             [
                 "INSERT INTO \"public\".\"staged items\" (\"id\", \"sku\", \"status\", \"note\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-a', 'active', NULL);",
-                "SELECT setval(pg_get_serial_sequence('\"public\".\"staged items\"', 'id'), (SELECT MAX(\"id\") FROM \"public\".\"staged items\"), true) WHERE (SELECT MAX(\"id\") FROM \"public\".\"staged items\") IS NOT NULL AND pg_get_serial_sequence('\"public\".\"staged items\"', 'id') IS NOT NULL;",
+                format_identity_setval_sql("\"public\".\"staged items\"", "id", None).as_str(),
                 "INSERT INTO \"public\".\"staged items\" (\"id\", \"sku\", \"status\", \"note\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'sku-b', DEFAULT, 'DEFAULT');",
             ]
             .join("\n")
@@ -1790,7 +1866,7 @@ mod tests {
             overriding_system_value: true,
             identity_columns: cols(&["id"]),
         };
-        let expected_setval = "SELECT setval(pg_get_serial_sequence('\"public\".\"items\"', 'id'), (SELECT MAX(\"id\") FROM \"public\".\"items\"), true) WHERE (SELECT MAX(\"id\") FROM \"public\".\"items\") IS NOT NULL AND pg_get_serial_sequence('\"public\".\"items\"', 'id') IS NOT NULL;";
+        let expected_setval = "SELECT setval(pg_get_serial_sequence('\"public\".\"items\"', 'id'), CASE WHEN s.seqincrement > 0 THEN LEAST(v.max_val, s.seqmax) ELSE GREATEST(v.min_val, s.seqmin) END, true) FROM pg_catalog.pg_sequence s CROSS JOIN (SELECT MIN(\"id\")::bigint AS min_val, MAX(\"id\")::bigint AS max_val FROM \"public\".\"items\") v WHERE s.seqrelid = pg_get_serial_sequence('\"public\".\"items\"', 'id')::regclass AND ((s.seqincrement > 0 AND v.max_val IS NOT NULL AND v.max_val >= s.seqmin) OR (s.seqincrement < 0 AND v.min_val IS NOT NULL AND v.min_val <= s.seqmax));";
 
         // 1. Explicit id=1 followed by DEFAULT row -> explicit insert, then setval, then DEFAULT insert
         let explicit_then_default = format_sql_insert_cells(
@@ -1922,10 +1998,138 @@ mod tests {
             quoted_sql,
             [
                 "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'a');",
-                "SELECT setval(pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1'), (SELECT MAX(\"id'col\"\"1\") FROM \"o'brien\".\"a\"\"b'c\"), true) WHERE (SELECT MAX(\"id'col\"\"1\") FROM \"o'brien\".\"a\"\"b'c\") IS NOT NULL AND pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1') IS NOT NULL;",
+                "SELECT setval(pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1'), CASE WHEN s.seqincrement > 0 THEN LEAST(v.max_val, s.seqmax) ELSE GREATEST(v.min_val, s.seqmin) END, true) FROM pg_catalog.pg_sequence s CROSS JOIN (SELECT MIN(\"id'col\"\"1\")::bigint AS min_val, MAX(\"id'col\"\"1\")::bigint AS max_val FROM \"o'brien\".\"a\"\"b'c\") v WHERE s.seqrelid = pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1')::regclass AND ((s.seqincrement > 0 AND v.max_val IS NOT NULL AND v.max_val >= s.seqmin) OR (s.seqincrement < 0 AND v.min_val IS NOT NULL AND v.min_val <= s.seqmax));",
                 "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'b');",
             ]
             .join("\n")
         );
+    }
+
+    #[test]
+    fn format_sql_insert_cells_handles_zero_descending_and_multi_identity_columns() {
+        let single_opts = SqlInsertOptions {
+            schema: Some("public".into()),
+            table: Some("items".into()),
+            column_types: cols(&["integer", "text"]),
+            overriding_system_value: true,
+            identity_columns: cols(&["id"]),
+        };
+
+        // 1. Explicit id=0 + DEFAULT emits direction-aware & bounds-safe setval (guarded by v.max_val >= s.seqmin)
+        let asc_zero = format_sql_insert_cells(
+            &cols(&["id", "sku"]),
+            &[
+                vec![SqlExportCell::Value("0".into()), SqlExportCell::Value("zero".into())],
+                vec![SqlExportCell::Default, SqlExportCell::Value("next".into())],
+            ],
+            &single_opts,
+        );
+        assert_eq!(
+            asc_zero,
+            [
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (0, 'zero');",
+                format_identity_setval_sql("\"public\".\"items\"", "id", None).as_str(),
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'next');",
+            ]
+            .join("\n")
+        );
+        assert!(asc_zero.contains("s.seqincrement > 0 AND v.max_val IS NOT NULL AND v.max_val >= s.seqmin"));
+
+        // 2. Descending explicit -1, -2 + DEFAULT uses MIN/seqmin/seqmax branch
+        let desc_rows = format_sql_insert_cells(
+            &cols(&["id", "sku"]),
+            &[
+                vec![SqlExportCell::Value("-1".into()), SqlExportCell::Value("d1".into())],
+                vec![SqlExportCell::Value("-2".into()), SqlExportCell::Value("d2".into())],
+                vec![SqlExportCell::Default, SqlExportCell::Value("d3".into())],
+            ],
+            &single_opts,
+        );
+        assert_eq!(
+            desc_rows,
+            [
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (-1, 'd1');",
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (-2, 'd2');",
+                format_identity_setval_sql("\"public\".\"items\"", "id", None).as_str(),
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'd3');",
+            ]
+            .join("\n")
+        );
+        assert!(desc_rows.contains("ELSE GREATEST(v.min_val, s.seqmin) END"));
+        assert!(desc_rows.contains("s.seqincrement < 0 AND v.min_val IS NOT NULL AND v.min_val <= s.seqmax"));
+
+        // 3. Multi-identity (a, b): (1, 1) + (DEFAULT, 2) -> sync a before row 2, sync b at end
+        let multi_opts = SqlInsertOptions {
+            schema: Some("public".into()),
+            table: Some("dual".into()),
+            column_types: cols(&["integer", "integer", "text"]),
+            overriding_system_value: true,
+            identity_columns: cols(&["a", "b"]),
+        };
+        let multi_one_default = format_sql_insert_cells(
+            &cols(&["a", "b", "label"]),
+            &[
+                vec![
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Value("r1".into()),
+                ],
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("2".into()),
+                    SqlExportCell::Value("r2".into()),
+                ],
+            ],
+            &multi_opts,
+        );
+        assert_eq!(
+            multi_one_default,
+            [
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (1, 1, 'r1');",
+                format_identity_setval_sql("\"public\".\"dual\"", "a", None).as_str(),
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 2, 'r2');",
+                format_identity_setval_sql("\"public\".\"dual\"", "b", None).as_str(),
+            ]
+            .join("\n")
+        );
+
+        // 4. Cross-mixed multi-identity (a, b): (DEFAULT, 1) + (1, DEFAULT)
+        //    -> pre-sync a with batch bounds (1, 1), insert (DEFAULT, 1), sync b, insert (1, DEFAULT), trailing sync a
+        let cross_mixed = format_sql_insert_cells(
+            &cols(&["a", "b", "label"]),
+            &[
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Value("r1".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r2".into()),
+                ],
+            ],
+            &multi_opts,
+        );
+        assert_eq!(
+            cross_mixed,
+            [
+                format_identity_setval_sql("\"public\".\"dual\"", "a", Some((1, 1))).as_str(),
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
+                format_identity_setval_sql("\"public\".\"dual\"", "b", None).as_str(),
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (1, DEFAULT, 'r2');",
+                format_identity_setval_sql("\"public\".\"dual\"", "a", None).as_str(),
+            ]
+            .join("\n")
+        );
+        assert!(cross_mixed.contains("LEAST(MIN(\"a\")::bigint, 1::bigint)"));
+        assert!(cross_mixed.contains("GREATEST(MAX(\"a\")::bigint, 1::bigint)"));
+
+        // 5. Table-rename string replacement updates both FROM target and pg_get_serial_sequence target
+        let renamed = cross_mixed.replace("\"public\".\"dual\"", "\"public\".\"dual_dst\"");
+        assert!(!renamed.contains("\"public\".\"dual\""));
+        assert!(renamed.contains("FROM \"public\".\"dual_dst\""));
+        assert!(renamed.contains("pg_get_serial_sequence('\"public\".\"dual_dst\"', 'a')"));
+        assert!(renamed.contains("pg_get_serial_sequence('\"public\".\"dual_dst\"', 'b')"));
     }
 }

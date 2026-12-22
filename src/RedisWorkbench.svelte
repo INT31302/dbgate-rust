@@ -1,7 +1,7 @@
 <script>
   import { onDestroy } from 'svelte';
   import ExecutionTarget from './ExecutionTarget.svelte';
-  import { initialRedisValues, redisChanges } from './workspaceChanges.js';
+  import { initialRedisValues, preservedRedisDraftEntries, redisChanges } from './workspaceChanges.js';
   import { loadAce } from './aceLoader.js';
   import { locale, t } from './i18n.js';
   import { errorLabel, formatErrorCode, formatTtl, invokeTauri, isMacPlatform, normalizeError } from './ipc.js';
@@ -458,7 +458,8 @@
   $: isStringReadOnly = keyTypeLower === 'string' && Boolean(keyPreview?.truncated || keyPreview?.isBinary);
   $: isStringDirty =
     keyTypeLower === 'string' && !isStringReadOnly && values.stringDraft !== (keyPreview?.stringValue ?? '');
-  $: hasPreservedStringDraft = !keyPreview && Boolean(tab.redisDraft && 'stringDraft' in tab.redisDraft);
+  $: preservedDraftEntries = !keyPreview && tab.redisDraft ? preservedRedisDraftEntries(tab.redisDraft) : [];
+  $: hasPreservedDraft = preservedDraftEntries.length > 0;
   $: isStaleDbTab =
     isKeyTab &&
     tab.db !== undefined &&
@@ -705,6 +706,7 @@
   function resetDraft() {
     values = initialRedisValues(keyPreview);
     if (!keyPreview) {
+      ttlOpen = false;
       onUpdateTab(tabId, { redisDraft: null });
     }
   }
@@ -1143,7 +1145,7 @@
         {#if error}
           <div
             class="error-box result-error"
-            class:inline-banner-error={Boolean(keyPreview || hasPreservedStringDraft)}
+            class:inline-banner-error={Boolean(keyPreview || hasPreservedDraft)}
             role="alert"
             data-testid="RedisWorkbench_error"
             data-error-kind={error.kind}
@@ -1923,19 +1925,55 @@
               </div>
             {/if}
           {/if}
-        {:else if hasPreservedStringDraft}
+        {:else if hasPreservedDraft}
           <div class="info-banner" role="status" data-testid="RedisWorkbench_preservedDraftNotice">
-            <span>{t(lang, 'redis.preservedStringDraftNotice')}</span>
+            <span>{t(lang, 'redis.preservedDraftNotice')}</span>
           </div>
-          <div class="string-editor-pane" data-testid="RedisWorkbench_preservedDraftPane">
-            <textarea
-              class="string-textarea"
-              data-testid="RedisWorkbench_preservedStringDraft"
-              aria-label={t(lang, 'redis.preservedStringDraftAria')}
-              readonly
-              spellcheck="false"
-              value={tab.redisDraft.stringDraft}
-            ></textarea>
+          <div class="preserved-draft-pane" data-testid="RedisWorkbench_preservedDraftPane">
+            {#each preservedDraftEntries as entry (entry.key)}
+              {@const fieldLabel = entry.labelKey ? t(lang, entry.labelKey) : entry.key}
+              {@const displayValue =
+                entry.key === 'listPushPosition'
+                  ? entry.value === 'head'
+                    ? t(lang, 'redis.listPushHead')
+                    : entry.value === 'tail'
+                      ? t(lang, 'redis.listPushTail')
+                      : entry.value
+                  : entry.value}
+              <div
+                class="preserved-draft-field"
+                class:preserved-draft-field-grow={entry.multiline}
+                data-testid={`RedisWorkbench_preservedDraftField_${entry.key}`}
+              >
+                <label class="preserved-draft-label" for={`preserved-${tabId}-${entry.key}`}>
+                  {fieldLabel}
+                </label>
+                {#if entry.multiline}
+                  <textarea
+                    id={`preserved-${tabId}-${entry.key}`}
+                    class="string-textarea preserved-draft-textarea"
+                    data-testid={entry.key === 'stringDraft'
+                      ? 'RedisWorkbench_preservedStringDraft'
+                      : `RedisWorkbench_preservedDraft_${entry.key}`}
+                    aria-label={fieldLabel}
+                    readonly
+                    spellcheck="false"
+                    value={displayValue}
+                  ></textarea>
+                {:else}
+                  <input
+                    id={`preserved-${tabId}-${entry.key}`}
+                    type="text"
+                    class="inline-input preserved-draft-input"
+                    data-testid={`RedisWorkbench_preservedDraft_${entry.key}`}
+                    aria-label={fieldLabel}
+                    readonly
+                    spellcheck="false"
+                    value={displayValue}
+                  />
+                {/if}
+              </div>
+            {/each}
           </div>
         {:else if !activeBusy && !error}
           <p class="notice" data-testid="RedisWorkbench_previewIdle">{t(lang, 'redis.previewIdleNotice')}</p>
@@ -2512,6 +2550,40 @@
     flex-direction: column;
     padding: 12px 14px;
     gap: 10px;
+  }
+  .preserved-draft-pane {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    padding: 12px 14px;
+    gap: 12px;
+  }
+  .preserved-draft-field {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .preserved-draft-field-grow {
+    flex: 1;
+    min-height: 160px;
+  }
+  .preserved-draft-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .preserved-draft-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 7px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--data-font-size, 13px);
+  }
+  .preserved-draft-textarea {
+    box-sizing: border-box;
   }
   .string-textarea {
     flex: 1;

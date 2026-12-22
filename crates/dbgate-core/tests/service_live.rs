@@ -2469,3 +2469,271 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
     .unwrap();
     svc.disconnect(&conn_id).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_export_pg_identity_zero_descending_and_multi_identity_restores() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+
+    let env = IsolatedServiceEnv::new("pg_export_identity_edges");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url,
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Postgres { connection_id, .. } => connection_id,
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+
+    let schema = format!("dbgate_export_ident_live_{}", std::process::id());
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+               CREATE SCHEMA "{schema}";
+
+               CREATE TABLE "{schema}".asc_zero_src (
+                 id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                 label text NOT NULL
+               );
+               CREATE TABLE "{schema}".asc_zero_dst (
+                 LIKE "{schema}".asc_zero_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".desc_id_src (
+                 id integer GENERATED ALWAYS AS IDENTITY (INCREMENT BY -1 START WITH -1 MAXVALUE -1) PRIMARY KEY,
+                 label text NOT NULL
+               );
+               CREATE TABLE "{schema}".desc_id_dst (
+                 LIKE "{schema}".desc_id_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".multi_id_src (
+                 a integer GENERATED ALWAYS AS IDENTITY UNIQUE,
+                 b integer GENERATED ALWAYS AS IDENTITY UNIQUE,
+                 label text NOT NULL,
+                 PRIMARY KEY (a, b)
+               );
+               CREATE TABLE "{schema}".multi_id_dst1 (
+                 LIKE "{schema}".multi_id_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".multi_id_dst2 (
+                 LIKE "{schema}".multi_id_src INCLUDING ALL
+               );"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    // ------------------------------------------------------------------
+    // 1. Explicit id = 0 on default ascending identity (MINVALUE 1) + DEFAULT + plain INSERT -> 0, 1, 2
+    // ------------------------------------------------------------------
+    let asc_zero_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "asc_zero_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let asc_zero_sql = export_pg_table_cells(
+        &asc_zero_meta,
+        &[
+            vec![SqlExportCell::Value("0".into()), SqlExportCell::Value("zero".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"asc_zero_src\""),
+        &format!("\"{schema}\".\"asc_zero_dst\""),
+    );
+    svc.execute(&conn_id, &asc_zero_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".asc_zero_dst (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let asc_zero_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".asc_zero_dst ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_zero_rows.rows,
+        vec![
+            vec![Some("0".into()), Some("zero".into())],
+            vec![Some("1".into()), Some("def".into())],
+            vec![Some("2".into()), Some("post".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 2. Descending identity (-1, -2) + DEFAULT + plain INSERT -> -1, -2, -3, -4
+    // ------------------------------------------------------------------
+    let desc_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "desc_id_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let desc_sql = export_pg_table_cells(
+        &desc_meta,
+        &[
+            vec![SqlExportCell::Value("-1".into()), SqlExportCell::Value("r1".into())],
+            vec![SqlExportCell::Value("-2".into()), SqlExportCell::Value("r2".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("r3".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"desc_id_src\""),
+        &format!("\"{schema}\".\"desc_id_dst\""),
+    );
+    svc.execute(&conn_id, &desc_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".desc_id_dst (label) VALUES ('r4');"#),
+    )
+    .await
+    .unwrap();
+    let desc_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".desc_id_dst ORDER BY id DESC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_rows.rows,
+        vec![
+            vec![Some("-1".into()), Some("r1".into())],
+            vec![Some("-2".into()), Some("r2".into())],
+            vec![Some("-3".into()), Some("r3".into())],
+            vec![Some("-4".into()), Some("r4".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 3a. Multi-identity (a, b): (1, 1) + (DEFAULT, 2) + subsequent plain INSERT -> (1, 1), (2, 2), (3, 3)
+    // ------------------------------------------------------------------
+    let multi_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "multi_id_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let multi_sql_1 = export_pg_table_cells(
+        &multi_meta,
+        &[
+            vec![
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Value("r1".into()),
+            ],
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("2".into()),
+                SqlExportCell::Value("r2".into()),
+            ],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"multi_id_src\""),
+        &format!("\"{schema}\".\"multi_id_dst1\""),
+    );
+    svc.execute(&conn_id, &multi_sql_1).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".multi_id_dst1 (label) VALUES ('r3');"#),
+    )
+    .await
+    .unwrap();
+    let multi_rows_1 = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT a, b, label FROM "{schema}".multi_id_dst1 ORDER BY a ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        multi_rows_1.rows,
+        vec![
+            vec![Some("1".into()), Some("1".into()), Some("r1".into())],
+            vec![Some("2".into()), Some("2".into()), Some("r2".into())],
+            vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 3b. Cross-mixed multi-identity (a, b): (DEFAULT, 1) + (1, DEFAULT) + subsequent plain INSERT -> (1, 2), (2, 1), (3, 3)
+    // ------------------------------------------------------------------
+    let multi_sql_2 = export_pg_table_cells(
+        &multi_meta,
+        &[
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Value("r1".into()),
+            ],
+            vec![
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r2".into()),
+            ],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"multi_id_src\""),
+        &format!("\"{schema}\".\"multi_id_dst2\""),
+    );
+    svc.execute(&conn_id, &multi_sql_2).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".multi_id_dst2 (label) VALUES ('r3');"#),
+    )
+    .await
+    .unwrap();
+    let multi_rows_2 = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT a, b, label FROM "{schema}".multi_id_dst2 ORDER BY a ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        multi_rows_2.rows,
+        vec![
+            vec![Some("1".into()), Some("2".into()), Some("r2".into())],
+            vec![Some("2".into()), Some("1".into()), Some("r1".into())],
+            vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+        ]
+    );
+
+    svc.execute(
+        &conn_id,
+        &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#),
+    )
+    .await
+    .unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+}

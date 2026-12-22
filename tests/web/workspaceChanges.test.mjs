@@ -4,10 +4,12 @@ import {
   hasChanges,
   initialRedisValues,
   pgChanges,
+  preservedRedisDraftEntries,
   redisChanges,
   redisSaveInput,
   remainingRedisDraft,
 } from '../../src/workspaceChanges.js';
+import { MESSAGES, t } from '../../src/i18n.js';
 
 function makePgTableData(identityMode = 'primary_key') {
   return {
@@ -437,5 +439,206 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
       redisSaveInput({ key: 'k:multi', redisDraft: { stringDraft: 'x', ttlDraft: '60' } }),
       null,
     );
+  });
+
+  test('preservedRedisDraftEntries returns ordered recovery fields for string, collection, and TTL drafts', () => {
+    assert.deepEqual(preservedRedisDraftEntries(null), []);
+    assert.deepEqual(preservedRedisDraftEntries(undefined), []);
+    assert.deepEqual(preservedRedisDraftEntries({}), []);
+
+    // 1. String drafts (both non-empty and intentionally empty '') stay multiline and preserved
+    assert.deepEqual(preservedRedisDraftEntries({ stringDraft: 'hello world' }), [
+      {
+        key: 'stringDraft',
+        labelKey: 'redis.preservedDraftField.stringDraft',
+        value: 'hello world',
+        multiline: true,
+      },
+    ]);
+    assert.deepEqual(preservedRedisDraftEntries({ stringDraft: '' }), [
+      {
+        key: 'stringDraft',
+        labelKey: 'redis.preservedDraftField.stringDraft',
+        value: '',
+        multiline: true,
+      },
+    ]);
+
+    // 2. Hash add draft preserved after hash_delete write-success + reload-failure (preview === null)
+    const hashTab = {
+      key: 'user:1001',
+      redisDraft: {
+        hashNewField: 'dept',
+        hashNewValue: 'engineering',
+        editingHashField: 'old_field',
+        hashEditField: 'renamed',
+        hashEditValue: 'stale',
+      },
+    };
+    const preservedHashDraft = remainingRedisDraft(
+      hashTab,
+      { op: 'hash_delete', key: 'user:1001', field: 'old_field' },
+      null,
+    );
+    assert.deepEqual(preservedHashDraft, {
+      hashNewField: 'dept',
+      hashNewValue: 'engineering',
+    });
+    assert.deepEqual(preservedRedisDraftEntries(preservedHashDraft), [
+      {
+        key: 'hashNewField',
+        labelKey: 'redis.preservedDraftField.hashNewField',
+        value: 'dept',
+        multiline: false,
+      },
+      {
+        key: 'hashNewValue',
+        labelKey: 'redis.preservedDraftField.hashNewValue',
+        value: 'engineering',
+        multiline: false,
+      },
+    ]);
+
+    // Multiline collection value flips multiline to true
+    assert.deepEqual(
+      preservedRedisDraftEntries({ hashNewField: 'bio', hashNewValue: 'line 1\nline 2' }),
+      [
+        {
+          key: 'hashNewField',
+          labelKey: 'redis.preservedDraftField.hashNewField',
+          value: 'bio',
+          multiline: false,
+        },
+        {
+          key: 'hashNewValue',
+          labelKey: 'redis.preservedDraftField.hashNewValue',
+          value: 'line 1\nline 2',
+          multiline: true,
+        },
+      ],
+    );
+
+    // 3. List push draft (value + head position)
+    assert.deepEqual(
+      preservedRedisDraftEntries({ listPushPosition: 'head', listNewValue: 'urgent-job' }),
+      [
+        {
+          key: 'listNewValue',
+          labelKey: 'redis.preservedDraftField.listNewValue',
+          value: 'urgent-job',
+          multiline: false,
+        },
+        {
+          key: 'listPushPosition',
+          labelKey: 'redis.preservedDraftField.listPushPosition',
+          value: 'head',
+          multiline: false,
+        },
+      ],
+    );
+
+    // 4. Set add draft
+    assert.deepEqual(preservedRedisDraftEntries({ setNewMember: 'beta-user' }), [
+      {
+        key: 'setNewMember',
+        labelKey: 'redis.preservedDraftField.setNewMember',
+        value: 'beta-user',
+        multiline: false,
+      },
+    ]);
+
+    // 5. ZSet add draft (member + score in canonical order)
+    assert.deepEqual(
+      preservedRedisDraftEntries({ zsetNewScore: '42.5', zsetNewMember: 'alice' }),
+      [
+        {
+          key: 'zsetNewMember',
+          labelKey: 'redis.preservedDraftField.zsetNewMember',
+          value: 'alice',
+          multiline: false,
+        },
+        {
+          key: 'zsetNewScore',
+          labelKey: 'redis.preservedDraftField.zsetNewScore',
+          value: '42.5',
+          multiline: false,
+        },
+      ],
+    );
+
+    // 6. TTL draft (string or number)
+    assert.deepEqual(preservedRedisDraftEntries({ ttlDraft: '600' }), [
+      {
+        key: 'ttlDraft',
+        labelKey: 'redis.preservedDraftField.ttlDraft',
+        value: '600',
+        multiline: false,
+      },
+    ]);
+    assert.deepEqual(preservedRedisDraftEntries({ ttlDraft: 300 }), [
+      {
+        key: 'ttlDraft',
+        labelKey: 'redis.preservedDraftField.ttlDraft',
+        value: '300',
+        multiline: false,
+      },
+    ]);
+
+    // 7. Unknown non-empty entries follow known fields; empty non-string / nullish entries are skipped
+    const mixed = preservedRedisDraftEntries({
+      customExtra: 'extra-val',
+      customMultiline: 'a\nb',
+      emptyExtra: '',
+      nullExtra: null,
+      ttlDraft: '',
+      stringDraft: '',
+      setNewMember: 'm1',
+    });
+    assert.deepEqual(mixed, [
+      {
+        key: 'stringDraft',
+        labelKey: 'redis.preservedDraftField.stringDraft',
+        value: '',
+        multiline: true,
+      },
+      {
+        key: 'setNewMember',
+        labelKey: 'redis.preservedDraftField.setNewMember',
+        value: 'm1',
+        multiline: false,
+      },
+      {
+        key: 'customExtra',
+        labelKey: null,
+        value: 'extra-val',
+        multiline: false,
+      },
+      {
+        key: 'customMultiline',
+        labelKey: null,
+        value: 'a\nb',
+        multiline: true,
+      },
+    ]);
+
+    // Every known labelKey exists and translates non-empty in both ko and en
+    const allKnown = preservedRedisDraftEntries({
+      stringDraft: 'v',
+      ttlDraft: '60',
+      hashNewField: 'f',
+      hashNewValue: 'hv',
+      listNewValue: 'lv',
+      listPushPosition: 'head',
+      setNewMember: 'sm',
+      zsetNewMember: 'zm',
+      zsetNewScore: '1',
+    });
+    assert.equal(allKnown.length, 9);
+    for (const entry of allKnown) {
+      assert.ok(entry.labelKey && entry.labelKey in MESSAGES.ko, `missing ko key ${entry.labelKey}`);
+      assert.ok(entry.labelKey && entry.labelKey in MESSAGES.en, `missing en key ${entry.labelKey}`);
+      assert.ok(t('ko', entry.labelKey).trim().length > 0);
+      assert.ok(t('en', entry.labelKey).trim().length > 0);
+    }
   });
 });

@@ -20,6 +20,7 @@ import {
   formatTtl,
   formatTtlShort,
   invokeTauri,
+  isEditableRedisStringPreview,
   isLocalHost,
   isMacPlatform,
   isSameReconnectTarget,
@@ -835,10 +836,263 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
       { normalizeError, lang: 'en', elapsed: 7, now: 12345 },
     );
     assert.equal(normalApplied.reloaded, true);
+    assert.equal(normalApplied.previewUpdated, true);
     assert.equal(normalApplied.tabPatch.keyPreview, updatedPreview);
     assert.equal(normalApplied.tabPatch.error, null);
     assert.equal(normalApplied.tabPatch.redisDraft, null);
     assert.deepEqual(normalApplied.tabPatch.saveMessage, { op: 'string_set', at: 12345 });
+  });
+
+  test('isEditableRedisStringPreview accepts only existing non-binary non-truncated strings', () => {
+    assert.equal(
+      isEditableRedisStringPreview({
+        key: 'k',
+        exists: true,
+        keyType: 'string',
+        isBinary: false,
+        truncated: false,
+      }),
+      true,
+    );
+    assert.equal(
+      isEditableRedisStringPreview({
+        key: 'k',
+        exists: true,
+        keyType: 'STRING',
+        isBinary: false,
+        truncated: false,
+      }),
+      true,
+    );
+    assert.equal(
+      isEditableRedisStringPreview({
+        key: 'k',
+        exists: false,
+        keyType: 'string',
+        isBinary: false,
+        truncated: false,
+      }),
+      false,
+    );
+    assert.equal(
+      isEditableRedisStringPreview({
+        key: 'k',
+        exists: true,
+        keyType: 'string',
+        isBinary: true,
+        truncated: false,
+      }),
+      false,
+    );
+    assert.equal(
+      isEditableRedisStringPreview({
+        key: 'k',
+        exists: true,
+        keyType: 'string',
+        isBinary: false,
+        truncated: true,
+      }),
+      false,
+    );
+    assert.equal(
+      isEditableRedisStringPreview({
+        key: 'k',
+        exists: true,
+        keyType: 'hash',
+        isBinary: false,
+        truncated: false,
+      }),
+      false,
+    );
+    assert.equal(isEditableRedisStringPreview(null), false);
+    assert.equal(isEditableRedisStringPreview(undefined), false);
+  });
+
+  test('applyRedisMutationOutcome protects stringDraft when set_ttl reload returns missing, binary, truncated, or changed-type preview', () => {
+    const owner = {
+      id: 'r-1',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 0 },
+      sessionLost: false,
+    };
+
+    const incompatibleCases = [
+      {
+        label: 'missing/expired key',
+        preview: {
+          key: 'app:title',
+          exists: false,
+          keyType: 'none',
+          ttlSeconds: -2,
+          isBinary: false,
+          truncated: false,
+          stringValue: null,
+        },
+        enMatch: /expired|no longer exists/i,
+        koMatch: /만료|존재하지/,
+      },
+      {
+        label: 'binary string key',
+        preview: {
+          key: 'app:title',
+          exists: true,
+          keyType: 'string',
+          ttlSeconds: 120,
+          isBinary: true,
+          truncated: false,
+          stringValue: '<binary>',
+        },
+        enMatch: /binary/i,
+        koMatch: /바이너리/,
+      },
+      {
+        label: 'truncated string key',
+        preview: {
+          key: 'app:title',
+          exists: true,
+          keyType: 'string',
+          ttlSeconds: 120,
+          isBinary: false,
+          truncated: true,
+          stringValue: 'prefix...',
+        },
+        enMatch: /truncated|size limit/i,
+        koMatch: /크기 제한|일부만/,
+      },
+      {
+        label: 'changed key type to hash',
+        preview: {
+          key: 'app:title',
+          exists: true,
+          keyType: 'hash',
+          ttlSeconds: 120,
+          isBinary: false,
+          truncated: false,
+          stringValue: null,
+          columns: ['Field', 'Value'],
+          rows: [['f', 'v']],
+        },
+        enMatch: /hash/i,
+        koMatch: /hash/,
+      },
+    ];
+
+    for (const tc of incompatibleCases) {
+      for (const draftValue of ['unsaved string draft', '']) {
+        const strTab = {
+          id: 't-str',
+          connectionId: 'r-1',
+          type: 'redis-key',
+          db: 0,
+          key: 'app:title',
+          keyPreview: {
+            key: 'app:title',
+            exists: true,
+            keyType: 'string',
+            ttlSeconds: 300,
+            isBinary: false,
+            truncated: false,
+            stringValue: 'original',
+          },
+          redisDraft: {
+            ttlDraft: '120',
+            stringDraft: draftValue,
+            editingHashField: 'stale',
+            hashEditField: 'stale',
+            hashEditValue: 'stale',
+          },
+          saveMessage: { op: 'set_ttl', at: 1 },
+          error: null,
+        };
+
+        const appliedEn = applyRedisMutationOutcome(
+          strTab,
+          { op: 'set_ttl', key: 'app:title', ttlSeconds: 120 },
+          { preview: tc.preview, reloadError: null },
+          { normalizeError, lang: 'en', elapsed: 18, now: 9999 },
+        );
+        assert.equal(appliedEn.reloaded, false, tc.label);
+        assert.equal(appliedEn.previewUpdated, true, tc.label);
+        assert.equal(appliedEn.preview, tc.preview, tc.label);
+        assert.equal(appliedEn.reloadError, null, tc.label);
+        assert.equal(appliedEn.sessionLost, false, tc.label);
+        assert.equal(appliedEn.shouldReconcileDb, false, tc.label);
+        assert.equal(appliedEn.tabPatch.keyPreview, null, tc.label);
+        assert.equal(appliedEn.tabPatch.saveMessage, null, tc.label);
+        assert.deepEqual(appliedEn.tabPatch.redisDraft, { stringDraft: draftValue }, tc.label);
+        assert.equal(appliedEn.tabPatch.error.disconnected, false, tc.label);
+        assert.match(appliedEn.tabPatch.error.message, tc.enMatch, tc.label);
+        assert.match(appliedEn.tabPatch.error.message, /preserved/i, tc.label);
+
+        const nextTab = { ...strTab, ...appliedEn.tabPatch };
+        assert.equal(hasChanges(nextTab), true, tc.label);
+        assert.deepEqual(redisSaveInput(nextTab), {
+          op: 'string_set',
+          value: draftValue,
+          key: 'app:title',
+        });
+        assert.equal(canSaveGuardedTab(nextTab, owner, redisSaveInput(nextTab)), false, tc.label);
+
+        const appliedKo = applyRedisMutationOutcome(
+          strTab,
+          { op: 'set_ttl', key: 'app:title', ttlSeconds: 120 },
+          { preview: tc.preview, reloadError: null },
+          { normalizeError, lang: 'ko', elapsed: 18, now: 9999 },
+        );
+        assert.equal(appliedKo.tabPatch.keyPreview, null, tc.label);
+        assert.deepEqual(appliedKo.tabPatch.redisDraft, { stringDraft: draftValue }, tc.label);
+        assert.match(appliedKo.tabPatch.error.message, tc.koMatch, tc.label);
+        assert.match(appliedKo.tabPatch.error.message, /보존/, tc.label);
+      }
+    }
+
+    // Normal editable string preview returned after set_ttl keeps normal reload behavior and retains stringDraft (including '')
+    for (const draftValue of ['unsaved string draft', '']) {
+      const strTab = {
+        id: 't-str-ok',
+        connectionId: 'r-1',
+        type: 'redis-key',
+        db: 0,
+        key: 'app:title',
+        keyPreview: {
+          key: 'app:title',
+          exists: true,
+          keyType: 'string',
+          ttlSeconds: 300,
+          isBinary: false,
+          truncated: false,
+          stringValue: 'original',
+        },
+        redisDraft: {
+          ttlDraft: '120',
+          stringDraft: draftValue,
+        },
+      };
+      const editablePreview = {
+        key: 'app:title',
+        exists: true,
+        keyType: 'string',
+        ttlSeconds: 120,
+        isBinary: false,
+        truncated: false,
+        stringValue: 'original',
+      };
+      const applied = applyRedisMutationOutcome(
+        strTab,
+        { op: 'set_ttl', key: 'app:title', ttlSeconds: 120 },
+        { preview: editablePreview, reloadError: null },
+        { normalizeError, lang: 'en', elapsed: 6, now: 42 },
+      );
+      assert.equal(applied.reloaded, true);
+      assert.equal(applied.previewUpdated, true);
+      assert.equal(applied.tabPatch.keyPreview, editablePreview);
+      assert.equal(applied.tabPatch.error, null);
+      assert.deepEqual(applied.tabPatch.redisDraft, { stringDraft: draftValue });
+      assert.deepEqual(applied.tabPatch.saveMessage, { op: 'set_ttl', at: 42 });
+      const nextTab = { ...strTab, ...applied.tabPatch };
+      assert.equal(hasChanges(nextTab), true);
+      assert.equal(canSaveGuardedTab(nextTab, owner, redisSaveInput(nextTab)), true);
+    }
   });
 
   test('reconcileRedisDbChange updates session DB, clears stale keys/tabs, and preserves dirty key tab db binding', () => {

@@ -2513,7 +2513,7 @@
         updateWorkTab(tabId, applied.tabPatch);
       }
 
-      if (applied.reloaded && applied.preview) {
+      if ((applied.reloaded || applied.previewUpdated) && applied.preview) {
         const latestSession = getSession(connectionId);
         if (
           latestSession &&

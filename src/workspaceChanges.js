@@ -91,6 +91,60 @@ export function remainingRedisDraft(tab, input, preview) {
   return redisChanges({ ...initialRedisValues(preview), ...draft }, preview);
 }
 
+const PRESERVED_REDIS_DRAFT_FIELDS = [
+  {
+    key: 'stringDraft',
+    labelKey: 'redis.preservedDraftField.stringDraft',
+    allowEmpty: true,
+    alwaysMultiline: true,
+  },
+  { key: 'ttlDraft', labelKey: 'redis.preservedDraftField.ttlDraft' },
+  { key: 'hashNewField', labelKey: 'redis.preservedDraftField.hashNewField' },
+  { key: 'hashNewValue', labelKey: 'redis.preservedDraftField.hashNewValue' },
+  { key: 'listNewValue', labelKey: 'redis.preservedDraftField.listNewValue' },
+  { key: 'listPushPosition', labelKey: 'redis.preservedDraftField.listPushPosition' },
+  { key: 'setNewMember', labelKey: 'redis.preservedDraftField.setNewMember' },
+  { key: 'zsetNewMember', labelKey: 'redis.preservedDraftField.zsetNewMember' },
+  { key: 'zsetNewScore', labelKey: 'redis.preservedDraftField.zsetNewScore' },
+];
+
+export function preservedRedisDraftEntries(draft) {
+  if (!draft || typeof draft !== 'object') return [];
+  const entries = [];
+  const seen = new Set();
+
+  for (const field of PRESERVED_REDIS_DRAFT_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(draft, field.key)) continue;
+    seen.add(field.key);
+    const raw = draft[field.key];
+    if (raw === null || raw === undefined) continue;
+    const value = String(raw);
+    if (!field.allowEmpty && value === '') continue;
+    entries.push({
+      key: field.key,
+      labelKey: field.labelKey,
+      value,
+      multiline: Boolean(field.alwaysMultiline || value.includes('\n')),
+    });
+  }
+
+  for (const key of Object.keys(draft)) {
+    if (seen.has(key)) continue;
+    const raw = draft[key];
+    if (raw === null || raw === undefined) continue;
+    const value = String(raw);
+    if (value === '') continue;
+    entries.push({
+      key,
+      labelKey: null,
+      value,
+      multiline: value.includes('\n'),
+    });
+  }
+
+  return entries;
+}
+
 // A single complete edit can be saved from the close dialog. For ambiguous or incomplete
 // forms, return to the tab so that the user chooses which operation to submit.
 export function redisSaveInput(tab) {

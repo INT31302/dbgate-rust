@@ -325,6 +325,30 @@ export function shouldReconcileRedisDbOnConsoleError(err) {
   return Boolean(err && !err.disconnected);
 }
 
+export function isEditableRedisStringPreview(preview) {
+  return Boolean(
+    preview?.exists &&
+      String(preview.keyType || '').toLowerCase() === 'string' &&
+      !preview.truncated &&
+      !preview.isBinary,
+  );
+}
+
+function formatIncompatibleStringReloadMessage(preview, lang) {
+  if (!preview?.exists) {
+    return t(lang, 'redis.ttlReloadKeyMissing');
+  }
+  if (String(preview.keyType || '').toLowerCase() !== 'string') {
+    return t(lang, 'redis.ttlReloadKeyTypeChanged', {
+      keyType: preview.keyType || 'unknown',
+    });
+  }
+  if (preview.isBinary) {
+    return t(lang, 'redis.ttlReloadKeyBinary');
+  }
+  return t(lang, 'redis.ttlReloadKeyTruncated');
+}
+
 export function applyRedisMutationOutcome(
   tab,
   input,
@@ -339,8 +363,39 @@ export function applyRedisMutationOutcome(
   const preview = outcome?.preview ?? null;
   const rawReloadError = outcome?.reloadError ?? null;
   if (preview && !rawReloadError) {
+    if (
+      input?.op === 'set_ttl' &&
+      tab?.redisDraft &&
+      'stringDraft' in tab.redisDraft &&
+      !isEditableRedisStringPreview(preview)
+    ) {
+      const recoveryError = {
+        kind: 'redis_command',
+        code: null,
+        message: formatIncompatibleStringReloadMessage(preview, lang),
+        disconnected: false,
+      };
+      return {
+        reloaded: false,
+        previewUpdated: true,
+        preview,
+        tabPatch: {
+          busy: '',
+          elapsed,
+          keyPreview: null,
+          error: recoveryError,
+          redisDraft: remainingRedisDraft(tab, input, null),
+          saveMessage: null,
+        },
+        reloadError: null,
+        sessionLost: false,
+        shouldReconcileDb: false,
+      };
+    }
+
     return {
       reloaded: true,
+      previewUpdated: true,
       preview,
       tabPatch: {
         busy: '',
@@ -373,6 +428,7 @@ export function applyRedisMutationOutcome(
   const sessionLost = Boolean(reloadError.disconnected);
   return {
     reloaded: false,
+    previewUpdated: false,
     preview: null,
     tabPatch: {
       busy: '',
