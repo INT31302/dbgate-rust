@@ -146,6 +146,8 @@ pub struct WorkbenchApp {
     session_generations: HashMap<String, u64>,
     redis_shared_keys_issued_seq: HashMap<String, Arc<AtomicU64>>,
     redis_shared_keys_applied_seq: HashMap<String, u64>,
+    redis_shared_keys_needs_sync: HashSet<String>,
+    redis_shared_keys_in_flight_seq: HashMap<String, u64>,
     tabs: Vec<WorkTab>,
     active_tab_id: Option<String>,
     next_tab_seq: usize,
@@ -244,6 +246,8 @@ impl WorkbenchApp {
             session_generations: HashMap::new(),
             redis_shared_keys_issued_seq: HashMap::new(),
             redis_shared_keys_applied_seq: HashMap::new(),
+            redis_shared_keys_needs_sync: HashSet::new(),
+            redis_shared_keys_in_flight_seq: HashMap::new(),
             tabs: Vec::new(),
             active_tab_id: None,
             next_tab_seq: 1,
@@ -797,6 +801,7 @@ impl WorkbenchApp {
                                 cx,
                             );
                         } else {
+                            let mut resume_shared_sync = false;
                             if let Some((
                                 saved_keys,
                                 saved_cursor,
@@ -820,6 +825,8 @@ impl WorkbenchApp {
                                 *keys_stale = saved_keys_stale;
                                 app.bump_redis_shared_keys_seq(&connection_id);
                                 app.sync_sidebar_sessions(cx);
+                                resume_shared_sync = !saved_keys_stale
+                                    && app.redis_shared_keys_needs_sync.contains(&connection_id);
                             }
                             app.set_connection_switching(
                                 &connection_id,
@@ -828,6 +835,14 @@ impl WorkbenchApp {
                                 window,
                                 cx,
                             );
+                            if resume_shared_sync {
+                                app.spawn_sidebar_redis_key_refresh(
+                                    connection_id.clone(),
+                                    previous_db,
+                                    settled_gen,
+                                    cx,
+                                );
+                            }
                         }
                     }
                     Err(err) => {
@@ -848,6 +863,7 @@ impl WorkbenchApp {
                                     cx,
                                 );
                             } else {
+                                let mut resume_shared_sync = false;
                                 if let Some((
                                     saved_keys,
                                     saved_cursor,
@@ -871,6 +887,10 @@ impl WorkbenchApp {
                                     *keys_stale = saved_keys_stale;
                                     app.bump_redis_shared_keys_seq(&connection_id);
                                     app.sync_sidebar_sessions(cx);
+                                    resume_shared_sync = !saved_keys_stale
+                                        && app
+                                            .redis_shared_keys_needs_sync
+                                            .contains(&connection_id);
                                 }
                                 app.set_connection_switching(
                                     &connection_id,
@@ -879,6 +899,14 @@ impl WorkbenchApp {
                                     window,
                                     cx,
                                 );
+                                if resume_shared_sync {
+                                    app.spawn_sidebar_redis_key_refresh(
+                                        connection_id.clone(),
+                                        previous_db,
+                                        settled_gen,
+                                        cx,
+                                    );
+                                }
                             }
                         }
                         app.handle_backend_error(Some(&connection_id), err, cx);
@@ -927,7 +955,95 @@ impl WorkbenchApp {
         let next = counter.fetch_add(1, Ordering::SeqCst) + 1;
         self.redis_shared_keys_applied_seq
             .insert(connection_id.to_owned(), next);
+        self.redis_shared_keys_in_flight_seq.remove(connection_id);
         next
+    }
+
+    fn record_redis_shared_keys_in_flight(
+        &mut self,
+        connection_id: &str,
+        db: i64,
+        generation: u64,
+        shared_scan_seq: u64,
+    ) {
+        if self.current_session_generation(connection_id) != generation
+            || self.switching_connections.contains(connection_id)
+        {
+            return;
+        }
+        let applied_seq = self
+            .redis_shared_keys_applied_seq
+            .get(connection_id)
+            .copied()
+            .unwrap_or(0);
+        if shared_scan_seq <= applied_seq {
+            return;
+        }
+        let on_expected_db = self.sessions.iter().any(|s| match s {
+            ConnectSession::Redis {
+                connection_id: cid,
+                info,
+                ..
+            } => cid == connection_id && info.db == db,
+            _ => false,
+        });
+        if !on_expected_db {
+            return;
+        }
+        let entry = self
+            .redis_shared_keys_in_flight_seq
+            .entry(connection_id.to_owned())
+            .or_insert(0);
+        if shared_scan_seq > *entry {
+            *entry = shared_scan_seq;
+        }
+    }
+
+    fn clear_redis_shared_keys_in_flight_if_settled(
+        &mut self,
+        connection_id: &str,
+        shared_scan_seq: u64,
+    ) {
+        if self
+            .redis_shared_keys_in_flight_seq
+            .get(connection_id)
+            .is_some_and(|in_flight| *in_flight <= shared_scan_seq)
+        {
+            self.redis_shared_keys_in_flight_seq.remove(connection_id);
+        }
+    }
+
+    fn handle_redis_unfiltered_scan_cancelled(
+        &mut self,
+        connection_id: &str,
+        db: i64,
+        generation: u64,
+        shared_scan_seq: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_session_generation(connection_id) != generation {
+            return;
+        }
+        let matches_in_flight = self
+            .redis_shared_keys_in_flight_seq
+            .get(connection_id)
+            .is_some_and(|in_flight| *in_flight == shared_scan_seq);
+        if matches_in_flight {
+            self.redis_shared_keys_in_flight_seq.remove(connection_id);
+        }
+        let no_other_in_flight = !self
+            .redis_shared_keys_in_flight_seq
+            .contains_key(connection_id);
+        let applied_seq = self
+            .redis_shared_keys_applied_seq
+            .get(connection_id)
+            .copied()
+            .unwrap_or(0);
+        if (matches_in_flight || (no_other_in_flight && shared_scan_seq > applied_seq))
+            && self.redis_shared_keys_needs_sync.contains(connection_id)
+        {
+            self.spawn_sidebar_redis_key_refresh(connection_id.to_owned(), db, generation, cx);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -946,6 +1062,7 @@ impl WorkbenchApp {
         if self.current_session_generation(connection_id) != generation {
             return;
         }
+        self.clear_redis_shared_keys_in_flight_if_settled(connection_id, shared_scan_seq);
         let applied_seq = self
             .redis_shared_keys_applied_seq
             .get(connection_id)
@@ -978,6 +1095,7 @@ impl WorkbenchApp {
         if updated {
             self.redis_shared_keys_applied_seq
                 .insert(connection_id.to_owned(), shared_scan_seq);
+            self.redis_shared_keys_needs_sync.remove(connection_id);
             self.sync_sidebar_sessions(cx);
             cx.notify();
         }
@@ -994,6 +1112,7 @@ impl WorkbenchApp {
         if self.current_session_generation(connection_id) != generation {
             return;
         }
+        self.clear_redis_shared_keys_in_flight_if_settled(connection_id, shared_scan_seq);
         let issued_seq = self
             .redis_shared_keys_issued_seq
             .get(connection_id)
@@ -1022,6 +1141,8 @@ impl WorkbenchApp {
         if updated {
             self.redis_shared_keys_applied_seq
                 .insert(connection_id.to_owned(), shared_scan_seq);
+            self.redis_shared_keys_needs_sync
+                .insert(connection_id.to_owned());
             self.sync_sidebar_sessions(cx);
             cx.notify();
         }
@@ -1042,6 +1163,7 @@ impl WorkbenchApp {
             keys,
             cursor,
             has_more,
+            keys_stale,
             ..
         }) = self
             .sessions
@@ -1049,13 +1171,17 @@ impl WorkbenchApp {
             .find(|s| s.connection_id() == connection_id)
         {
             info.db = next_db;
+            info.db_size = 0;
             *databases = normalized_redis_databases(databases, next_db);
             keys.clear();
             *cursor = 0;
             *has_more = false;
+            *keys_stale = false;
             dbs = databases.clone();
         }
         self.bump_redis_shared_keys_seq(connection_id);
+        self.redis_shared_keys_needs_sync
+            .insert(connection_id.to_owned());
         self.switching_connections.remove(connection_id);
         let switching_snapshot = self.switching_connections.clone();
         self.sidebar.update(cx, |sb, cx| {
@@ -1063,24 +1189,29 @@ impl WorkbenchApp {
         });
         self.reset_redis_key_tab_titles_for_connection(connection_id, cx);
         let normalized_dbs = normalized_redis_databases(&dbs, next_db);
-        let mut any_unfiltered_scan_started = false;
+        let mut latest_unfiltered_seq: Option<u64> = None;
         for tab in &self.tabs {
             if tab.connection_id == connection_id
                 && let WorkTabContent::Redis(ref view) = tab.content
             {
-                let started_unfiltered = view.update(cx, |v, cx| {
+                let started_seq = view.update(cx, |v, cx| {
                     v.sync_db_state(next_db, normalized_dbs.clone(), settled_gen, window, cx)
                 });
-                any_unfiltered_scan_started |= started_unfiltered;
+                if let Some(seq) = started_seq {
+                    latest_unfiltered_seq =
+                        Some(latest_unfiltered_seq.map_or(seq, |prev| prev.max(seq)));
+                }
             }
         }
+        if let Some(seq) = latest_unfiltered_seq {
+            self.record_redis_shared_keys_in_flight(connection_id, next_db, settled_gen, seq);
+        }
         self.sync_sidebar_sessions(cx);
-        if !any_unfiltered_scan_started {
+        if latest_unfiltered_seq.is_none() {
             self.spawn_sidebar_redis_key_refresh(
                 connection_id.to_owned(),
                 next_db,
                 settled_gen,
-                window,
                 cx,
             );
         }
@@ -1091,13 +1222,33 @@ impl WorkbenchApp {
         connection_id: String,
         db: i64,
         expected_gen: u64,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.current_session_generation(&connection_id) != expected_gen
+            || self.switching_connections.contains(&connection_id)
+            || self
+                .redis_shared_keys_in_flight_seq
+                .contains_key(&connection_id)
+        {
+            return;
+        }
+        let on_expected_db = self.sessions.iter().any(|s| match s {
+            ConnectSession::Redis {
+                connection_id: cid,
+                info,
+                ..
+            } => cid == &connection_id && info.db == db,
+            _ => false,
+        });
+        if !on_expected_db {
+            return;
+        }
         let shared_scan_seq = self
             .redis_shared_keys_counter(&connection_id)
             .fetch_add(1, Ordering::SeqCst)
             + 1;
+        self.redis_shared_keys_in_flight_seq
+            .insert(connection_id.clone(), shared_scan_seq);
         let backend = self.backend.clone();
         let cid_bg = connection_id.clone();
         let task = TokioBridge::spawn(cx, async move {
@@ -1105,9 +1256,9 @@ impl WorkbenchApp {
                 .redis_scan_in_db(&cid_bg, Some(db), None, Some(0), Some(200))
                 .await
         });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update_in(cx, |app, _, cx| match res {
+            let _ = this.update(cx, |app, cx| match res {
                 Ok(page) => {
                     app.apply_shared_redis_keys_success(
                         &connection_id,
@@ -1121,7 +1272,10 @@ impl WorkbenchApp {
                         cx,
                     );
                 }
-                Err(_) => {
+                Err(err) => {
+                    if app.current_session_generation(&connection_id) != expected_gen {
+                        return;
+                    }
                     app.apply_shared_redis_keys_failure(
                         &connection_id,
                         db,
@@ -1129,6 +1283,9 @@ impl WorkbenchApp {
                         shared_scan_seq,
                         cx,
                     );
+                    if err.disconnected {
+                        app.handle_backend_error(Some(&connection_id), err, cx);
+                    }
                 }
             });
         })
@@ -1572,6 +1729,8 @@ impl WorkbenchApp {
         });
         self.redis_shared_keys_issued_seq.remove(connection_id);
         self.redis_shared_keys_applied_seq.remove(connection_id);
+        self.redis_shared_keys_needs_sync.remove(connection_id);
+        self.redis_shared_keys_in_flight_seq.remove(connection_id);
         self.bump_session_generation(connection_id);
         if let Some(ref prompt) = self.pending_guard {
             let stale_for_conn = match &prompt.action {
@@ -1651,6 +1810,8 @@ impl WorkbenchApp {
         });
         self.redis_shared_keys_issued_seq.remove(connection_id);
         self.redis_shared_keys_applied_seq.remove(connection_id);
+        self.redis_shared_keys_needs_sync.remove(connection_id);
+        self.redis_shared_keys_in_flight_seq.remove(connection_id);
         self.bump_session_generation(connection_id);
         self.tabs.retain(|t| t.connection_id != connection_id);
         if self
@@ -2194,6 +2355,7 @@ impl WorkbenchApp {
                                 let db = info.db;
                                 let dbs = normalized_redis_databases(databases, db);
                                 app.bump_redis_shared_keys_seq(&connection_id);
+                                app.redis_shared_keys_needs_sync.remove(&connection_id);
                                 app.reset_redis_key_tab_titles_for_connection(&connection_id, cx);
                                 for tab in &app.tabs {
                                     if tab.connection_id == connection_id
@@ -2264,6 +2426,8 @@ impl WorkbenchApp {
                                     dbs = databases.clone();
                                 }
                                 app.bump_redis_shared_keys_seq(&connection_id);
+                                app.redis_shared_keys_needs_sync
+                                    .insert(connection_id.clone());
                                 app.switching_connections.remove(&connection_id);
                                 let switching_snapshot = app.switching_connections.clone();
                                 app.sidebar.update(cx, |sb, cx| {
@@ -2295,6 +2459,7 @@ impl WorkbenchApp {
                                 app.handle_backend_error(Some(&connection_id), err, cx);
                                 return;
                             }
+                            let mut resume_shared_sync = false;
                             if let Some(ConnectSession::Redis {
                                 keys,
                                 cursor,
@@ -2312,7 +2477,26 @@ impl WorkbenchApp {
                                 *keys_stale = saved_keys_stale;
                                 app.bump_redis_shared_keys_seq(&connection_id);
                                 app.sync_sidebar_sessions(cx);
+                                resume_shared_sync = !saved_keys_stale
+                                    && app.redis_shared_keys_needs_sync.contains(&connection_id);
                             }
+                            app.set_connection_switching(
+                                &connection_id,
+                                false,
+                                settled_gen,
+                                window,
+                                cx,
+                            );
+                            if resume_shared_sync {
+                                app.spawn_sidebar_redis_key_refresh(
+                                    connection_id.clone(),
+                                    previous_db,
+                                    settled_gen,
+                                    cx,
+                                );
+                            }
+                            app.handle_backend_error(Some(&connection_id), err, cx);
+                            return;
                         }
                         app.set_connection_switching(
                             &connection_id,
@@ -2627,6 +2811,15 @@ impl WorkbenchApp {
     }
 
     fn upsert_session(&mut self, session: ConnectSession, cx: &mut Context<Self>) {
+        if let ConnectSession::Redis {
+            ref connection_id,
+            keys_stale,
+            ..
+        } = session
+            && !keys_stale
+        {
+            self.redis_shared_keys_needs_sync.remove(connection_id);
+        }
         if let Some(slot) = self
             .sessions
             .iter_mut()
@@ -2977,6 +3170,9 @@ impl WorkbenchApp {
             }
             browser
         });
+        if let Some(seq) = view.read(cx).in_flight_unfiltered_scan_seq() {
+            self.record_redis_shared_keys_in_flight(connection_id, current_db, session_gen, seq);
+        }
         self._subscriptions.push(cx.subscribe_in(
             &view,
             window,
@@ -3099,19 +3295,59 @@ impl WorkbenchApp {
                         cx,
                     );
                 }
+                RedisBrowserEvent::UnfilteredScanStarted {
+                    connection_id,
+                    db,
+                    generation,
+                    shared_scan_seq,
+                } => {
+                    let source_id = emitter.entity_id();
+                    let tab_alive = this.tabs.iter().any(|t| {
+                        matches!(&t.content, WorkTabContent::Redis(v) if v.entity_id() == source_id)
+                    });
+                    if tab_alive {
+                        this.record_redis_shared_keys_in_flight(
+                            &connection_id,
+                            db,
+                            generation,
+                            shared_scan_seq,
+                        );
+                    }
+                }
+                RedisBrowserEvent::UnfilteredScanCancelled {
+                    connection_id,
+                    db,
+                    generation,
+                    shared_scan_seq,
+                } => {
+                    this.handle_redis_unfiltered_scan_cancelled(
+                        &connection_id,
+                        db,
+                        generation,
+                        shared_scan_seq,
+                        cx,
+                    );
+                }
                 RedisBrowserEvent::FilteredScanSucceeded {
                     connection_id,
                     db,
                     generation,
                 } => {
-                    if this.current_session_generation(&connection_id) == generation {
+                    if this.current_session_generation(&connection_id) == generation
+                        && !this
+                            .redis_shared_keys_in_flight_seq
+                            .contains_key(&connection_id)
+                    {
+                        let needs_sync = this
+                            .redis_shared_keys_needs_sync
+                            .contains(&connection_id);
                         let needs_recovery = this.sessions.iter().any(|s| match s {
                             ConnectSession::Redis {
                                 connection_id: cid,
                                 info,
                                 keys_stale,
                                 ..
-                            } => cid == &connection_id && info.db == db && *keys_stale,
+                            } => cid == &connection_id && info.db == db && (*keys_stale || needs_sync),
                             _ => false,
                         });
                         if needs_recovery {
@@ -3119,7 +3355,6 @@ impl WorkbenchApp {
                                 connection_id,
                                 db,
                                 generation,
-                                window,
                                 cx,
                             );
                         }
@@ -3161,7 +3396,7 @@ impl WorkbenchApp {
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
-        self.tabs.remove(pos);
+        let removed = self.tabs.remove(pos);
         if self.active_tab_id.as_deref() == Some(tab_id) {
             let next_id = self
                 .tabs
@@ -3169,6 +3404,22 @@ impl WorkbenchApp {
                 .or_else(|| pos.checked_sub(1).and_then(|i| self.tabs.get(i)))
                 .map(|t| t.id.clone());
             self.active_tab_id = next_id;
+        }
+        if let WorkTabContent::Redis(ref view) = removed.content {
+            let cancelled = {
+                let v = view.read(cx);
+                v.in_flight_unfiltered_scan_seq()
+                    .map(|seq| (v.current_db(), v.session_generation(), seq))
+            };
+            if let Some((db, generation, shared_scan_seq)) = cancelled {
+                self.handle_redis_unfiltered_scan_cancelled(
+                    &removed.connection_id,
+                    db,
+                    generation,
+                    shared_scan_seq,
+                    cx,
+                );
+            }
         }
         cx.notify();
     }

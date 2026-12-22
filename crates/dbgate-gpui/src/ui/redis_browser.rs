@@ -61,6 +61,18 @@ pub enum RedisBrowserEvent {
         generation: u64,
         shared_scan_seq: u64,
     },
+    UnfilteredScanStarted {
+        connection_id: String,
+        db: i64,
+        generation: u64,
+        shared_scan_seq: u64,
+    },
+    UnfilteredScanCancelled {
+        connection_id: String,
+        db: i64,
+        generation: u64,
+        shared_scan_seq: u64,
+    },
     FilteredScanSucceeded {
         connection_id: String,
         db: i64,
@@ -142,6 +154,7 @@ pub struct RedisBrowserView {
     pending_local_action: Option<PendingRedisLocalAction>,
     session_generation: u64,
     shared_keys_issued_seq: Arc<AtomicU64>,
+    in_flight_unfiltered_scan_seq: Option<u64>,
     scan_seq: u64,
     key_load_seq: u64,
     settled_key_loads: u64,
@@ -284,6 +297,7 @@ impl RedisBrowserView {
             pending_local_action: None,
             session_generation: initial_session_generation,
             shared_keys_issued_seq,
+            in_flight_unfiltered_scan_seq: None,
             scan_seq: 0,
             key_load_seq: 0,
             settled_key_loads: 0,
@@ -457,6 +471,14 @@ impl RedisBrowserView {
 
     pub fn current_db(&self) -> i64 {
         self.current_db
+    }
+
+    pub fn session_generation(&self) -> u64 {
+        self.session_generation
+    }
+
+    pub fn in_flight_unfiltered_scan_seq(&self) -> Option<u64> {
+        self.in_flight_unfiltered_scan_seq
     }
 
     pub fn databases(&self) -> &[i64] {
@@ -883,6 +905,7 @@ impl RedisBrowserView {
         self.db_switching = switching;
         self.session_generation = generation;
         if switching {
+            self.in_flight_unfiltered_scan_seq = None;
             self.scan_seq = self.scan_seq.wrapping_add(1);
             self.key_load_seq = self.key_load_seq.wrapping_add(1);
             self.key_mutate_seq = self.key_mutate_seq.wrapping_add(1);
@@ -905,6 +928,8 @@ impl RedisBrowserView {
         self.mutating = false;
         self.console_running = false;
         self.pending_local_action = None;
+        self.status_notice = None;
+        self.in_flight_unfiltered_scan_seq = None;
         self.scan_seq = self.scan_seq.wrapping_add(1);
         self.key_load_seq = self.key_load_seq.wrapping_add(1);
         self.key_mutate_seq = self.key_mutate_seq.wrapping_add(1);
@@ -1021,6 +1046,7 @@ impl RedisBrowserView {
         self.session_generation = generation;
         self.db_switching = false;
         self.databases = normalized_redis_databases(&databases, db);
+        self.in_flight_unfiltered_scan_seq = None;
         self.scan_seq = self.scan_seq.wrapping_add(1);
         self.key_load_seq = self.key_load_seq.wrapping_add(1);
         self.key_mutate_seq = self.key_mutate_seq.wrapping_add(1);
@@ -1029,6 +1055,7 @@ impl RedisBrowserView {
         self.key_detail = None;
         self.loaded_string_value = None;
         self.string_draft_recovery_notice = None;
+        self.status_notice = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
         self.loading_keys = false;
@@ -1057,7 +1084,7 @@ impl RedisBrowserView {
         generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<u64> {
         self.reset_state_for_db(db, databases, generation, window, cx);
         self.scan_keys_now(true, window, cx)
     }
@@ -1289,10 +1316,16 @@ impl RedisBrowserView {
         self.scan_keys_now(reset, window, cx);
     }
 
-    fn scan_keys_now(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn scan_keys_now(
+        &mut self,
+        reset: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         if self.db_switching || self.disconnected {
-            return false;
+            return None;
         }
+        let prev_in_flight_unfiltered = self.in_flight_unfiltered_scan_seq.take();
         self.loading_keys = true;
         self.scan_seq = self.scan_seq.wrapping_add(1);
         let req_seq = self.scan_seq;
@@ -1310,6 +1343,22 @@ impl RedisBrowserView {
         let is_filtered_reset = reset && pattern.is_some();
         let shared_scan_seq = is_unfiltered_reset
             .then(|| self.shared_keys_issued_seq.fetch_add(1, Ordering::SeqCst) + 1);
+        self.in_flight_unfiltered_scan_seq = shared_scan_seq;
+        if let Some(next_seq) = shared_scan_seq {
+            cx.emit(RedisBrowserEvent::UnfilteredScanStarted {
+                connection_id: self.connection_id.clone(),
+                db: expected_db,
+                generation: expected_gen,
+                shared_scan_seq: next_seq,
+            });
+        } else if let Some(cancelled_seq) = prev_in_flight_unfiltered {
+            cx.emit(RedisBrowserEvent::UnfilteredScanCancelled {
+                connection_id: self.connection_id.clone(),
+                db: expected_db,
+                generation: expected_gen,
+                shared_scan_seq: cancelled_seq,
+            });
+        }
         let cursor = if reset { Some(0) } else { Some(self.scan_cursor) };
         let count = Some(self.scan_count);
 
@@ -1327,6 +1376,11 @@ impl RedisBrowserView {
                     || view.current_db != expected_db
                 {
                     return;
+                }
+                if shared_scan_seq.is_some()
+                    && view.in_flight_unfiltered_scan_seq == shared_scan_seq
+                {
+                    view.in_flight_unfiltered_scan_seq = None;
                 }
                 view.loading_keys = false;
                 match res {
@@ -1400,7 +1454,7 @@ impl RedisBrowserView {
         })
         .detach();
         cx.notify();
-        is_unfiltered_reset
+        shared_scan_seq
     }
 
     pub fn switch_db(&mut self, db: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1422,6 +1476,7 @@ impl RedisBrowserView {
         self.pending_local_action = None;
         self.mutating = false;
         self.console_running = false;
+        self.in_flight_unfiltered_scan_seq = None;
         self.scan_seq = self.scan_seq.wrapping_add(1);
         self.key_load_seq = self.key_load_seq.wrapping_add(1);
         self.key_mutate_seq = self.key_mutate_seq.wrapping_add(1);
@@ -1722,6 +1777,7 @@ impl RedisBrowserView {
                         }
                     }
                     Err(err) => {
+                        view.status_notice = None;
                         view.error_message = Some(format!("Redis 변경 실패: {}", err.message));
                         cx.emit(RedisBrowserEvent::BackendError {
                             connection_id: view.connection_id.clone(),
@@ -1748,6 +1804,7 @@ impl RedisBrowserView {
         self.key_detail = None;
         self.loaded_string_value = None;
         self.string_draft_recovery_notice = None;
+        self.status_notice = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
         self.pending_local_action = None;
@@ -1764,6 +1821,7 @@ impl RedisBrowserView {
         self.keys.clear();
         self.scan_cursor = 0;
         self.scan_has_more = false;
+        self.in_flight_unfiltered_scan_seq = None;
         self.scan_keys_now(true, window, cx);
         cx.emit(RedisBrowserEvent::ConsoleDbChanged {
             connection_id: self.connection_id.clone(),
