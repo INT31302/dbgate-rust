@@ -219,6 +219,129 @@ export async function invokeTauri(command, args) {
   return await window.__TAURI__.core.invoke(command, args);
 }
 
+export async function redisScan(connectionId, options = {}) {
+  const { pattern, cursor, count, expectedDb } = options || {};
+  const args = { connectionId };
+  if (pattern !== undefined) args.pattern = pattern;
+  if (cursor !== undefined) args.cursor = cursor;
+  if (count !== undefined) args.count = count;
+  if (expectedDb !== undefined && expectedDb !== null) {
+    args.expectedDb = expectedDb;
+  }
+  return await invokeTauri('redis_scan', args);
+}
+
+export async function redisGet(connectionId, key, expectedDb = undefined) {
+  const args = { connectionId, key };
+  if (expectedDb !== undefined && expectedDb !== null) {
+    args.expectedDb = expectedDb;
+  }
+  return await invokeTauri('redis_get', args);
+}
+
+export async function redisMutateKey(connectionId, input, expectedDb = undefined) {
+  const args = { connectionId, input };
+  if (expectedDb !== undefined && expectedDb !== null) {
+    args.expectedDb = expectedDb;
+  }
+  return await invokeTauri('redis_mutate_key', args);
+}
+
+export async function redisExecute(connectionId, command, expectedDb = undefined) {
+  const args = { connectionId, command };
+  if (expectedDb !== undefined && expectedDb !== null) {
+    args.expectedDb = expectedDb;
+  }
+  return await invokeTauri('redis_execute', args);
+}
+
+export async function redisCurrentDb(connectionId) {
+  return await invokeTauri('redis_current_db', { connectionId });
+}
+
+export function scriptMayChangeRedisDb(script) {
+  const lines = String(script || '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
+    const match = trimmed.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
+    const cmd = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').toUpperCase();
+    if (cmd === 'SELECT' || cmd === 'RESET') {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function reconcileRedisDbChange(
+  session,
+  workTabs,
+  nextDb,
+  { originConsoleTabId = null, preserveError = null, hasTabChanges = () => false } = {},
+) {
+  const targetDb = Number(nextDb);
+  if (
+    !session ||
+    session.engine !== 'redis' ||
+    !Number.isInteger(targetDb) ||
+    targetDb < 0 ||
+    session.info?.db === targetDb
+  ) {
+    return { changed: false, session, workTabs };
+  }
+
+  const nextSession = {
+    ...session,
+    info: { ...session.info, db: targetDb, dbSize: 0 },
+    databases: ensureRedisDatabases(session.databases, targetDb),
+    keys: [],
+    cursor: 0,
+    hasMore: false,
+    pattern: '*',
+    typeFilter: 'all',
+    restoreDatabase: String(targetDb),
+    busy: session.busy === 'scan' ? '' : session.busy,
+    scanSeq: (session.scanSeq || 0) + 1,
+    error: preserveError ?? null,
+  };
+
+  const nextTabs = [];
+  for (const tab of workTabs || []) {
+    if (tab.connectionId !== session.id) {
+      nextTabs.push(tab);
+      continue;
+    }
+    if (tab.type === 'redis-key' && tab.db !== targetDb) {
+      if (!hasTabChanges(tab)) {
+        continue;
+      }
+      // Keep dirty old-DB key tabs so unsaved drafts are not silently lost,
+      // while preserving original tab.db and clearing stale save banners/errors.
+      nextTabs.push({
+        ...tab,
+        saveMessage: null,
+        error: null,
+      });
+      continue;
+    }
+    if (tab.type === 'redis-console' && tab.id !== originConsoleTabId) {
+      nextTabs.push({
+        ...tab,
+        commandResult: null,
+        elapsed: 0,
+        sourceMeta: null,
+        columnWidths: {},
+        columnSignature: '',
+        error: null,
+      });
+      continue;
+    }
+    nextTabs.push(tab);
+  }
+
+  return { changed: true, session: nextSession, workTabs: nextTabs };
+}
+
 export function formatSslModeBadge(selectedMode, lang = get(locale)) {
   if (
     selectedMode === 'require' ||

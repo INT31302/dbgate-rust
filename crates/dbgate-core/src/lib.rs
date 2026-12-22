@@ -16,11 +16,12 @@ pub use error::{
     MAX_PREVIEW_ROWS, QUERY_TIMEOUT_SECS,
 };
 pub use export::{
-    build_export_filename, disambiguate_columns, export_pg_table_data,
+    build_export_filename, disambiguate_columns, export_pg_table_cells, export_pg_table_data,
     export_pg_table_data_to_file, export_query_result, export_query_result_to_file, export_rows,
     export_rows_to_file, format_csv, format_csv_values, format_json, format_json_values,
-    format_markdown, format_row_json, format_row_tsv, format_sql_insert, format_sql_insert_values,
-    format_tsv, quote_sql_ident, ExportFormat, SqlInsertOptions,
+    format_markdown, format_row_json, format_row_tsv, format_sql_insert, format_sql_insert_cells,
+    format_sql_insert_values, format_tsv, quote_sql_ident, ExportFormat, SqlExportCell,
+    SqlInsertOptions,
 };
 pub use pg_type_editor::{
     apply_picker_value_to_pg_string, classify_pg_type, detect_pg_editor_kind, format_byte_size,
@@ -51,8 +52,8 @@ pub use redis_db::{
     detect_redis_db_change_in_script, ensure_rustls_crypto_provider, parse_redis_command_line,
     parse_redis_commands, sanitize_redis_script_for_history, script_may_change_redis_db,
     RedisCommandResult, RedisConnectInput, RedisConnectionInfo, RedisKeyEntry,
-    RedisKeyMutationInput, RedisKeyPreview, RedisListPushPosition, RedisScanResponse, RedisSession,
-    RedisValueKind,
+    RedisKeyMutationInput, RedisKeyPreview, RedisListPushPosition, RedisMutationOutcome,
+    RedisScanResponse, RedisSession, RedisValueKind,
 };
 pub use service::{
     normalize_export_extension, resolve_save_dialog_title, run_test_connection,

@@ -21,8 +21,15 @@ import {
   isMacPlatform,
   normalizeError,
   quoteIdent,
+  reconcileRedisDbChange,
+  redisCurrentDb,
+  redisExecute,
+  redisGet,
+  redisMutateKey,
+  redisScan,
   resolveFkNavigationTargets,
   sanitizeErrorMessage,
+  scriptMayChangeRedisDb,
   sortFolders,
   sortProfiles,
   sslCertIndicators,
@@ -453,5 +460,144 @@ describe('ipc.js — dirty counting, tree grouping, ordering, and FK navigation'
       r1: { sku_code: { kind: 'null' } },
     });
     assert.deepEqual(nullRes, { status: 'null_value', links: [] });
+  });
+});
+
+describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change sync', () => {
+  test('redisScan, redisGet, redisMutateKey, redisExecute forward expectedDb when set and omit when null/undefined', async () => {
+    const calls = [];
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __TAURI__: {
+          core: {
+            async invoke(cmd, args) {
+              calls.push({ cmd, args });
+              if (cmd === 'redis_current_db') return 3;
+              return { ok: true, cmd };
+            },
+          },
+        },
+      },
+    });
+
+    // Explicit expectedDb = 0 (falsy number!) must be forwarded intact
+    await redisScan('conn-1', { pattern: 'user:*', cursor: 0, count: 200, expectedDb: 0 });
+    await redisGet('conn-1', 'user:1', 0);
+    await redisMutateKey('conn-1', { op: 'string_set', key: 'user:1', value: 'v' }, 0);
+    await redisExecute('conn-1', 'SELECT 1\nPING', 0);
+
+    // Explicit positive expectedDb = 2
+    await redisScan('conn-1', { pattern: '*', cursor: 10, count: 50, expectedDb: 2 });
+    await redisGet('conn-1', 'k', 2);
+    await redisMutateKey('conn-1', { op: 'set_ttl', key: 'k', ttlSeconds: 30 }, 2);
+    await redisExecute('conn-1', 'PING', 2);
+
+    // Omitted or null expectedDb stays backward-compatible (key omitted from invoke payload)
+    await redisScan('conn-1', { pattern: '*', cursor: 0, count: 100 });
+    await redisScan('conn-1', { pattern: '*', expectedDb: null });
+    await redisGet('conn-1', 'k');
+    await redisGet('conn-1', 'k', null);
+    await redisMutateKey('conn-1', { op: 'set_ttl', key: 'k', ttlSeconds: -1 }, undefined);
+    await redisMutateKey('conn-1', { op: 'set_ttl', key: 'k', ttlSeconds: -1 }, null);
+    await redisExecute('conn-1', 'PING');
+    await redisExecute('conn-1', 'PING', null);
+
+    // redisCurrentDb queries redis_current_db with connectionId
+    const curDb = await redisCurrentDb('conn-1');
+    assert.equal(curDb, 3);
+
+    assert.deepEqual(calls, [
+      { cmd: 'redis_scan', args: { connectionId: 'conn-1', pattern: 'user:*', cursor: 0, count: 200, expectedDb: 0 } },
+      { cmd: 'redis_get', args: { connectionId: 'conn-1', key: 'user:1', expectedDb: 0 } },
+      {
+        cmd: 'redis_mutate_key',
+        args: { connectionId: 'conn-1', input: { op: 'string_set', key: 'user:1', value: 'v' }, expectedDb: 0 },
+      },
+      { cmd: 'redis_execute', args: { connectionId: 'conn-1', command: 'SELECT 1\nPING', expectedDb: 0 } },
+      { cmd: 'redis_scan', args: { connectionId: 'conn-1', pattern: '*', cursor: 10, count: 50, expectedDb: 2 } },
+      { cmd: 'redis_get', args: { connectionId: 'conn-1', key: 'k', expectedDb: 2 } },
+      {
+        cmd: 'redis_mutate_key',
+        args: { connectionId: 'conn-1', input: { op: 'set_ttl', key: 'k', ttlSeconds: 30 }, expectedDb: 2 },
+      },
+      { cmd: 'redis_execute', args: { connectionId: 'conn-1', command: 'PING', expectedDb: 2 } },
+      { cmd: 'redis_scan', args: { connectionId: 'conn-1', pattern: '*', cursor: 0, count: 100 } },
+      { cmd: 'redis_scan', args: { connectionId: 'conn-1', pattern: '*' } },
+      { cmd: 'redis_get', args: { connectionId: 'conn-1', key: 'k' } },
+      { cmd: 'redis_get', args: { connectionId: 'conn-1', key: 'k' } },
+      { cmd: 'redis_mutate_key', args: { connectionId: 'conn-1', input: { op: 'set_ttl', key: 'k', ttlSeconds: -1 } } },
+      { cmd: 'redis_mutate_key', args: { connectionId: 'conn-1', input: { op: 'set_ttl', key: 'k', ttlSeconds: -1 } } },
+      { cmd: 'redis_execute', args: { connectionId: 'conn-1', command: 'PING' } },
+      { cmd: 'redis_execute', args: { connectionId: 'conn-1', command: 'PING' } },
+      { cmd: 'redis_current_db', args: { connectionId: 'conn-1' } },
+    ]);
+  });
+
+  test('scriptMayChangeRedisDb detects SELECT and RESET ignoring comments and case', () => {
+    assert.equal(scriptMayChangeRedisDb('PING\nGET foo'), false);
+    assert.equal(scriptMayChangeRedisDb('# SELECT 1\n// RESET\nGET bar'), false);
+    assert.equal(scriptMayChangeRedisDb('select 2\nHGETALL bad'), true);
+    assert.equal(scriptMayChangeRedisDb('MULTI\n"SELECT" 1\nEXEC'), true);
+    assert.equal(scriptMayChangeRedisDb('  reset  '), true);
+    assert.equal(scriptMayChangeRedisDb(''), false);
+  });
+
+  test('reconcileRedisDbChange updates session DB, clears stale keys/tabs, and preserves dirty key tab db binding', () => {
+    const session = {
+      id: 'conn-1',
+      engine: 'redis',
+      info: { host: 'localhost', port: 6379, db: 0, dbSize: 12 },
+      databases: [0, 1],
+      keys: [{ key: 'db0:key', keyType: 'string', ttlSeconds: null }],
+      cursor: 42,
+      hasMore: true,
+      pattern: 'db0:*',
+      typeFilter: 'string',
+      busy: 'scan',
+      scanSeq: 2,
+      error: { kind: 'redis_command', message: 'old' },
+    };
+    const tabs = [
+      { id: 't-console-origin', connectionId: 'conn-1', type: 'redis-console', commandResult: { formatted: 'PONG' } },
+      { id: 't-console-sibling', connectionId: 'conn-1', type: 'redis-console', commandResult: { formatted: 'OLD' }, elapsed: 15 },
+      { id: 't-key-clean', connectionId: 'conn-1', type: 'redis-key', db: 0, key: 'db0:clean', redisDraft: null },
+      { id: 't-key-dirty', connectionId: 'conn-1', type: 'redis-key', db: 0, key: 'db0:dirty', redisDraft: { stringDraft: 'edit' }, saveMessage: { op: 'string_set' } },
+      { id: 't-other-conn', connectionId: 'conn-2', type: 'redis-key', db: 0, key: 'other:key', redisDraft: null },
+    ];
+
+    // No-op when DB matches
+    const same = reconcileRedisDbChange(session, tabs, 0);
+    assert.equal(same.changed, false);
+
+    // Transition from DB 0 -> DB 3
+    const res = reconcileRedisDbChange(session, tabs, 3, {
+      originConsoleTabId: 't-console-origin',
+      hasTabChanges: tab => Boolean(tab.redisDraft),
+    });
+    assert.equal(res.changed, true);
+    assert.equal(res.session.info.db, 3);
+    assert.equal(res.session.info.dbSize, 0);
+    assert.deepEqual(res.session.databases, [0, 1, 3]);
+    assert.deepEqual(res.session.keys, []);
+    assert.equal(res.session.cursor, 0);
+    assert.equal(res.session.hasMore, false);
+    assert.equal(res.session.pattern, '*');
+    assert.equal(res.session.typeFilter, 'all');
+    assert.equal(res.session.busy, '');
+    assert.equal(res.session.scanSeq, 3);
+    assert.equal(res.session.error, null);
+
+    // Clean old-DB key tab closed; dirty old-DB key tab keeps db=0 (never retargeted to 3!)
+    assert.deepEqual(
+      res.workTabs.map(t => t.id),
+      ['t-console-origin', 't-console-sibling', 't-key-dirty', 't-other-conn'],
+    );
+    assert.deepEqual(res.workTabs[0].commandResult, { formatted: 'PONG' });
+    assert.equal(res.workTabs[1].commandResult, null);
+    assert.equal(res.workTabs[1].elapsed, 0);
+    assert.equal(res.workTabs[2].db, 0);
+    assert.equal(res.workTabs[2].saveMessage, null);
+    assert.deepEqual(res.workTabs[2].redisDraft, { stringDraft: 'edit' });
   });
 });

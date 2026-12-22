@@ -113,6 +113,19 @@ pub struct RedisKeyPreview {
     pub rows: Vec<Vec<String>>,
 }
 
+/// Result of a Redis key mutation that distinguishes write success from a follow-up reload error.
+///
+/// When the server-side write succeeds and the follow-up key read succeeds, `preview` is `Some`
+/// and `reload_error` is `None`. When the write succeeds but the follow-up read fails (for example
+/// due to ACL restrictions or a post-write disconnect), `preview` is `None` and `reload_error` is
+/// `Some(err)`. Write failures themselves are returned as `Err(CommandError)`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisMutationOutcome {
+    pub preview: Option<RedisKeyPreview>,
+    pub reload_error: Option<CommandError>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RedisListPushPosition {
@@ -1715,6 +1728,23 @@ impl RedisSession {
         &self,
         input: &RedisKeyMutationInput,
     ) -> Result<RedisKeyPreview, CommandError> {
+        let outcome = self.mutate_key_with_outcome(input).await?;
+        if let Some(preview) = outcome.preview {
+            Ok(preview)
+        } else if let Some(err) = outcome.reload_error {
+            Err(err)
+        } else {
+            Err(CommandError::redis_command(
+                None,
+                "키 변경 후 최신 값을 불러오지 못했습니다.",
+            ))
+        }
+    }
+
+    pub async fn mutate_key_with_outcome(
+        &self,
+        input: &RedisKeyMutationInput,
+    ) -> Result<RedisMutationOutcome, CommandError> {
         if self.is_closed() {
             return Err(CommandError::connection_closed(
                 None,
@@ -1774,24 +1804,42 @@ impl RedisSession {
                 let val_owned = value.clone();
                 let ttl_opt = *ttl_seconds;
                 let mut conn = self.conn.clone();
-                // Pipeline SET + TTL and build preview locally without re-downloading up to 256 KiB.
-                let (_, ttl_raw): (Value, i64) = self
+                let _: Value = self
                     .run_bounded(false, async move {
-                        let mut pipe = redis::pipe();
-                        let set_cmd = pipe.cmd("SET").arg(&key_owned).arg(&val_owned);
+                        let mut cmd = redis::cmd("SET");
+                        cmd.arg(&key_owned).arg(&val_owned);
                         match ttl_opt {
                             None => {
-                                set_cmd.arg("KEEPTTL");
+                                cmd.arg("KEEPTTL");
                             }
                             Some(-1) => {}
                             Some(ttl) => {
-                                set_cmd.arg("EX").arg(ttl);
+                                cmd.arg("EX").arg(ttl);
                             }
                         }
-                        pipe.cmd("TTL").arg(&key_owned);
-                        pipe.query_async(&mut conn).await
+                        cmd.query_async(&mut conn).await
                     })
                     .await?;
+
+                let key_owned = key.clone();
+                let mut conn = self.conn.clone();
+                let ttl_raw: i64 = match self
+                    .run_bounded(false, async move {
+                        redis::cmd("TTL")
+                            .arg(&key_owned)
+                            .query_async(&mut conn)
+                            .await
+                    })
+                    .await
+                {
+                    Ok(ttl_raw) => ttl_raw,
+                    Err(err) => {
+                        return Ok(RedisMutationOutcome {
+                            preview: None,
+                            reload_error: Some(err),
+                        });
+                    }
+                };
 
                 let total_length = value.len() as u64;
                 let truncated = value.len() > MAX_STRING_PREVIEW_BYTES;
@@ -1804,18 +1852,21 @@ impl RedisSession {
                 } else {
                     (value.clone(), None)
                 };
-                return Ok(RedisKeyPreview {
-                    key: key.clone(),
-                    exists: true,
-                    key_type: "string".into(),
-                    ttl_seconds: if ttl_raw >= 0 { Some(ttl_raw) } else { None },
-                    total_length,
-                    truncated,
-                    truncation_reason,
-                    string_value: Some(preview_text),
-                    is_binary: false,
-                    columns: Vec::new(),
-                    rows: Vec::new(),
+                return Ok(RedisMutationOutcome {
+                    preview: Some(RedisKeyPreview {
+                        key: key.clone(),
+                        exists: true,
+                        key_type: "string".into(),
+                        ttl_seconds: if ttl_raw >= 0 { Some(ttl_raw) } else { None },
+                        total_length,
+                        truncated,
+                        truncation_reason,
+                        string_value: Some(preview_text),
+                        is_binary: false,
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    }),
+                    reload_error: None,
                 });
             }
             RedisKeyMutationInput::SetTtl { key, ttl_seconds } => {
@@ -2043,7 +2094,16 @@ impl RedisSession {
             }
         }
 
-        self.get_key(key).await
+        match self.get_key(key).await {
+            Ok(preview) => Ok(RedisMutationOutcome {
+                preview: Some(preview),
+                reload_error: None,
+            }),
+            Err(err) => Ok(RedisMutationOutcome {
+                preview: None,
+                reload_error: Some(err),
+            }),
+        }
     }
 
     async fn discard_open_multi(&mut self) -> Result<(), CommandError> {
@@ -3662,6 +3722,220 @@ mod tests {
             drop(session);
         });
         let _ = server2.join();
+    }
+
+    #[test]
+    fn mock_redis_mutate_key_with_outcome_distinguishes_write_success_from_reload_failure() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+            let mut header = String::new();
+            let n = reader.read_line(&mut header).ok()?;
+            if n == 0 {
+                return None;
+            }
+            let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut len_line = String::new();
+                reader.read_line(&mut len_line).ok()?;
+                let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            Some(args)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+
+            while let Some(args) = read_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                let key = args.get(1).map(String::as_str).unwrap_or("");
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":0\r\n");
+                    }
+                    "LPUSH" => {
+                        if key == "write_fail_key" {
+                            let _ = writer.write_all(
+                                b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                            );
+                        } else {
+                            let _ = writer.write_all(b":2\r\n");
+                        }
+                    }
+                    "TYPE" => {
+                        if key == "noperm_type_list" {
+                            let _ = writer.write_all(
+                                b"-NOPERM User has no permissions to run the 'type' command\r\n",
+                            );
+                        } else if key == "noperm_lrange_list" || key == "ok_list" {
+                            let _ = writer.write_all(b"+list\r\n");
+                        } else if key == "noperm_ttl_str" {
+                            let _ = writer.write_all(b"+string\r\n");
+                        } else {
+                            let _ = writer.write_all(b"+none\r\n");
+                        }
+                    }
+                    "TTL" => {
+                        if key == "noperm_ttl_str" {
+                            let _ = writer.write_all(
+                                b"-NOPERM User has no permissions to run the 'ttl' command\r\n",
+                            );
+                        } else {
+                            let _ = writer.write_all(b":-1\r\n");
+                        }
+                    }
+                    "SET" => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "LLEN" => {
+                        let _ = writer.write_all(b":2\r\n");
+                    }
+                    "LRANGE" => {
+                        if key == "noperm_lrange_list" {
+                            let _ = writer.write_all(
+                                b"-NOPERM User has no permissions to run the 'lrange' command\r\n",
+                            );
+                        } else {
+                            let _ = writer.write_all(b"*2\r\n$3\r\nnew\r\n$3\r\nold\r\n");
+                        }
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+
+            // 1. LPUSH succeeds (:2), follow-up TYPE returns -NOPERM -> Ok(outcome) with reload_error
+            let type_reload_err = session
+                .mutate_key_with_outcome(&RedisKeyMutationInput::ListPush {
+                    key: "noperm_type_list".into(),
+                    value: "v".into(),
+                    position: Some(RedisListPushPosition::Head),
+                })
+                .await
+                .unwrap();
+            assert!(type_reload_err.preview.is_none());
+            let reload_err = type_reload_err
+                .reload_error
+                .expect("reload_error must be populated when TYPE fails after LPUSH");
+            assert_eq!(reload_err.kind, ErrorKind::RedisCommand);
+            assert_eq!(reload_err.code.as_deref(), Some("NOPERM"));
+            assert!(!reload_err.disconnected);
+
+            // 2. LPUSH succeeds (:2), follow-up LRANGE returns -NOPERM -> Ok(outcome) with reload_error
+            let lrange_reload_err = session
+                .mutate_key_with_outcome(&RedisKeyMutationInput::ListPush {
+                    key: "noperm_lrange_list".into(),
+                    value: "v".into(),
+                    position: Some(RedisListPushPosition::Head),
+                })
+                .await
+                .unwrap();
+            assert!(lrange_reload_err.preview.is_none());
+            let reload_err = lrange_reload_err
+                .reload_error
+                .expect("reload_error must be populated when LRANGE fails after LPUSH");
+            assert_eq!(reload_err.kind, ErrorKind::RedisCommand);
+            assert_eq!(reload_err.code.as_deref(), Some("NOPERM"));
+            assert!(!reload_err.disconnected);
+
+            // Backward-compatible mutate_key surfaces reload_error as Err
+            let compat_err = session
+                .mutate_key(&RedisKeyMutationInput::ListPush {
+                    key: "noperm_lrange_list".into(),
+                    value: "v".into(),
+                    position: Some(RedisListPushPosition::Head),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(compat_err.code.as_deref(), Some("NOPERM"));
+
+            // 3. String SET succeeds (+OK), follow-up TTL returns -NOPERM -> Ok(outcome) with reload_error
+            let ttl_reload_err = session
+                .mutate_key_with_outcome(&RedisKeyMutationInput::StringSet {
+                    key: "noperm_ttl_str".into(),
+                    value: "updated".into(),
+                    ttl_seconds: None,
+                })
+                .await
+                .unwrap();
+            assert!(ttl_reload_err.preview.is_none());
+            assert_eq!(
+                ttl_reload_err
+                    .reload_error
+                    .as_ref()
+                    .and_then(|e| e.code.as_deref()),
+                Some("NOPERM")
+            );
+
+            // 4. Write failure itself (LPUSH -> -WRONGTYPE) returns Err
+            let write_err = session
+                .mutate_key_with_outcome(&RedisKeyMutationInput::ListPush {
+                    key: "write_fail_key".into(),
+                    value: "v".into(),
+                    position: Some(RedisListPushPosition::Head),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(write_err.kind, ErrorKind::RedisCommand);
+            assert_eq!(write_err.code.as_deref(), Some("WRONGTYPE"));
+
+            // 5. Write + reload both succeed -> Ok(outcome) with preview and reload_error = None
+            let ok_outcome = session
+                .mutate_key_with_outcome(&RedisKeyMutationInput::ListPush {
+                    key: "ok_list".into(),
+                    value: "new".into(),
+                    position: Some(RedisListPushPosition::Head),
+                })
+                .await
+                .unwrap();
+            assert!(ok_outcome.reload_error.is_none());
+            let preview = ok_outcome.preview.expect("preview should be present");
+            assert_eq!(preview.key_type, "list");
+            assert_eq!(preview.rows, vec![vec!["0", "new"], vec!["1", "old"]]);
+            assert!(!session.is_closed());
+
+            drop(session);
+        });
+        let _ = server.join();
     }
 
     #[test]

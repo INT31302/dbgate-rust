@@ -59,6 +59,16 @@ pub struct SqlInsertOptions {
     pub overriding_system_value: bool,
 }
 
+/// Tri-state cell representation for tabular exports that must distinguish an explicit
+/// string value, SQL `NULL`, and SQL `DEFAULT` (for example, staged table inserts or
+/// `GENERATED ALWAYS AS IDENTITY` columns).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SqlExportCell {
+    Value(String),
+    Null,
+    Default,
+}
+
 fn sql_insert_column_indices(table: &PgTableDataResponse) -> Vec<usize> {
     table
         .columns
@@ -572,6 +582,51 @@ pub fn format_sql_insert(
         .join("\n")
 }
 
+/// Formats tri-state [`SqlExportCell`] rows as PostgreSQL `INSERT INTO ... VALUES (...);`
+/// statements, preserving the distinction between literal values, `NULL`, and unquoted `DEFAULT`.
+pub fn format_sql_insert_cells(
+    columns: &[String],
+    rows: &[Vec<SqlExportCell>],
+    options: &SqlInsertOptions,
+) -> String {
+    if columns.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+
+    let target = resolve_sql_target(options);
+    let safe_cols = disambiguate_columns(columns);
+    let col_list = safe_cols
+        .iter()
+        .map(|c| quote_sql_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let overriding = if options.overriding_system_value {
+        " OVERRIDING SYSTEM VALUE"
+    } else {
+        ""
+    };
+
+    rows.iter()
+        .map(|row| {
+            let values = (0..safe_cols.len())
+                .map(|idx| {
+                    let col_type = options.column_types.get(idx).map(String::as_str);
+                    match row.get(idx) {
+                        Some(SqlExportCell::Value(s)) => {
+                            format_sql_str_value(Some(s.as_str()), col_type)
+                        }
+                        Some(SqlExportCell::Default) => "DEFAULT".to_owned(),
+                        Some(SqlExportCell::Null) | None => "NULL".to_owned(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {target} ({col_list}){overriding} VALUES ({values});")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Formats tabular `serde_json::Value` rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements,
 /// with duplicate column disambiguation.
 pub fn format_sql_insert_values(
@@ -782,6 +837,63 @@ pub fn export_pg_table_data(table: &PgTableDataResponse, format: ExportFormat) -
     let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
     let rows: Vec<Vec<Option<String>>> = table.rows.iter().map(|r| r.cells.clone()).collect();
     export_rows(&columns, &rows, format, None)
+}
+
+/// Exports tri-state [`SqlExportCell`] rows against a [`PgTableDataResponse`] schema into the
+/// requested [`ExportFormat`].
+///
+/// For [`ExportFormat::SqlInsert`], excludes PostgreSQL `GENERATED` columns (projecting column
+/// names, type hints, and row cells by the same kept indices), emits `OVERRIDING SYSTEM VALUE`
+/// when kept columns include an identity column, and renders [`SqlExportCell::Default`] as
+/// unquoted `DEFAULT`. For all-generated tables with non-empty rows, emits one
+/// `INSERT INTO ... DEFAULT VALUES;` statement per row.
+///
+/// Display formats (CSV, TSV, JSON, Markdown) retain all columns and map `Value(s) -> Some(s)`
+/// and `Null` / `Default` -> `None`.
+pub fn export_pg_table_cells(
+    table: &PgTableDataResponse,
+    rows: &[Vec<SqlExportCell>],
+    format: ExportFormat,
+) -> String {
+    if format == ExportFormat::SqlInsert {
+        let kept = sql_insert_column_indices(table);
+        let sql_opts = SqlInsertOptions::from_pg_table(table);
+        if kept.is_empty() {
+            if rows.is_empty() {
+                return String::new();
+            }
+            let target = resolve_sql_target(&sql_opts);
+            let stmt = format!("INSERT INTO {target} DEFAULT VALUES;");
+            return vec![stmt; rows.len()].join("\n");
+        }
+        let columns: Vec<String> = kept
+            .iter()
+            .map(|&idx| table.columns[idx].name.clone())
+            .collect();
+        let projected_rows: Vec<Vec<SqlExportCell>> = rows
+            .iter()
+            .map(|r| {
+                kept.iter()
+                    .map(|&idx| r.get(idx).cloned().unwrap_or(SqlExportCell::Null))
+                    .collect()
+            })
+            .collect();
+        return format_sql_insert_cells(&columns, &projected_rows, &sql_opts);
+    }
+
+    let columns: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+    let opt_rows: Vec<Vec<Option<String>>> = rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|cell| match cell {
+                    SqlExportCell::Value(s) => Some(s.clone()),
+                    SqlExportCell::Null | SqlExportCell::Default => None,
+                })
+                .collect()
+        })
+        .collect();
+    export_rows(&columns, &opt_rows, format, None)
 }
 
 /// Formats tabular rows and writes UTF-8 text to `path` via [`write_utf8_text_file`].
@@ -1366,5 +1478,185 @@ mod tests {
         }))
         .unwrap();
         assert!(!deserialized.overriding_system_value);
+    }
+
+    #[test]
+    fn format_sql_insert_cells_and_export_pg_table_cells_preserve_value_null_and_default() {
+        assert_eq!(
+            format_sql_insert_cells(
+                &[],
+                &[vec![SqlExportCell::Default]],
+                &SqlInsertOptions::default()
+            ),
+            ""
+        );
+        assert_eq!(
+            format_sql_insert_cells(&cols(&["id"]), &[], &SqlInsertOptions::default()),
+            ""
+        );
+
+        let direct_sql = format_sql_insert_cells(
+            &cols(&["id", "status", "note", "active"]),
+            &[
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Default,
+                    SqlExportCell::Null,
+                    SqlExportCell::Value("true".into()),
+                ],
+                vec![
+                    SqlExportCell::Value("42".into()),
+                    SqlExportCell::Value("DEFAULT".into()),
+                    SqlExportCell::Value("O'Hara 한글".into()),
+                    // Short row pads missing trailing cell as NULL
+                ],
+            ],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("orders".into()),
+                column_types: cols(&["integer", "text", "text", "boolean"]),
+                overriding_system_value: true,
+            },
+        );
+        assert_eq!(
+            direct_sql,
+            [
+                "INSERT INTO \"public\".\"orders\" (\"id\", \"status\", \"note\", \"active\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, DEFAULT, NULL, TRUE);",
+                "INSERT INTO \"public\".\"orders\" (\"id\", \"status\", \"note\", \"active\") OVERRIDING SYSTEM VALUE VALUES (42, 'DEFAULT', 'O''Hara 한글', NULL);",
+            ]
+            .join("\n")
+        );
+
+        let make_col = |name: &str,
+                        type_name: &str,
+                        nullable: bool,
+                        has_default: bool,
+                        is_generated: bool,
+                        is_identity: bool| PgColumnMeta {
+            name: name.into(),
+            type_name: type_name.into(),
+            type_oid: 25,
+            nullable,
+            has_default,
+            is_primary_key: name == "id",
+            is_foreign_key: false,
+            is_generated,
+            is_identity,
+            editable: !is_generated && !is_identity,
+        };
+
+        let table = PgTableDataResponse {
+            schema: "public".into(),
+            name: "staged items".into(),
+            kind: "table".into(),
+            editable: true,
+            identity_mode: PgIdentityMode::PrimaryKey,
+            primary_key_columns: vec!["id".into()],
+            read_only_reason: None,
+            columns: vec![
+                make_col("id", "integer", false, false, false, true),
+                make_col("sku", "text", false, false, false, false),
+                make_col("upper_sku", "text", true, false, true, false),
+                make_col("status", "text", false, true, false, false),
+                make_col("note", "text", true, false, false, false),
+            ],
+            foreign_keys: vec![],
+            limit: 100,
+            rows: vec![],
+            truncated: false,
+            truncation_reason: None,
+        };
+
+        let tri_rows = vec![
+            vec![
+                SqlExportCell::Value("10".into()),
+                SqlExportCell::Value("sku-a".into()),
+                SqlExportCell::Value("SKU-A".into()),
+                SqlExportCell::Value("active".into()),
+                SqlExportCell::Null,
+            ],
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("sku-b".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Default,
+                SqlExportCell::Value("DEFAULT".into()),
+            ],
+        ];
+
+        let sql = export_pg_table_cells(&table, &tri_rows, ExportFormat::SqlInsert);
+        assert_eq!(
+            sql,
+            [
+                "INSERT INTO \"public\".\"staged items\" (\"id\", \"sku\", \"status\", \"note\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-a', 'active', NULL);",
+                "INSERT INTO \"public\".\"staged items\" (\"id\", \"sku\", \"status\", \"note\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'sku-b', DEFAULT, 'DEFAULT');",
+            ]
+            .join("\n")
+        );
+        assert!(!sql.contains("upper_sku"));
+
+        // Non-SQL formats keep all columns and map Null/Default to empty/null
+        let csv = export_pg_table_cells(&table, &tri_rows, ExportFormat::Csv);
+        assert_eq!(
+            csv,
+            [
+                "id,sku,upper_sku,status,note",
+                "10,sku-a,SKU-A,active,",
+                ",sku-b,,,DEFAULT",
+            ]
+            .join("\r\n")
+        );
+
+        let tsv = export_pg_table_cells(&table, &tri_rows, ExportFormat::Tsv);
+        assert_eq!(
+            tsv,
+            [
+                "id\tsku\tupper_sku\tstatus\tnote",
+                "10\tsku-a\tSKU-A\tactive\t",
+                "\tsku-b\t\t\tDEFAULT",
+            ]
+            .join("\n")
+        );
+
+        let json_val: serde_json::Value =
+            serde_json::from_str(&export_pg_table_cells(&table, &tri_rows, ExportFormat::Json))
+                .unwrap();
+        assert_eq!(
+            json_val,
+            serde_json::json!([
+                { "id": "10", "sku": "sku-a", "upper_sku": "SKU-A", "status": "active", "note": null },
+                { "id": null, "sku": "sku-b", "upper_sku": null, "status": null, "note": "DEFAULT" },
+            ])
+        );
+
+        let md = export_pg_table_cells(&table, &tri_rows, ExportFormat::Markdown);
+        assert_eq!(
+            md,
+            [
+                "| id | sku | upper_sku | status | note |",
+                "| --- | --- | --- | --- | --- |",
+                "| 10 | sku-a | SKU-A | active | NULL |",
+                "| NULL | sku-b | NULL | NULL | DEFAULT |",
+            ]
+            .join("\n")
+        );
+
+        // All-generated table emits one DEFAULT VALUES statement per row
+        let mut all_gen = table.clone();
+        for col in &mut all_gen.columns {
+            col.is_generated = true;
+        }
+        assert_eq!(
+            export_pg_table_cells(&all_gen, &tri_rows, ExportFormat::SqlInsert),
+            [
+                "INSERT INTO \"public\".\"staged items\" DEFAULT VALUES;",
+                "INSERT INTO \"public\".\"staged items\" DEFAULT VALUES;",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            export_pg_table_cells(&all_gen, &[], ExportFormat::SqlInsert),
+            ""
+        );
     }
 }

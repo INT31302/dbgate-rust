@@ -7,14 +7,15 @@
 //! `node tests/run-functional-tests.mjs --live`
 
 use dbgate_core::{
-    export_pg_table_data, format_cell_display, validate_and_normalize_table_changes, CommandError,
-    ConnectInput, ConnectResponse, DbGateService, ErrorKind, ExportFormat, PgApplyChangesResult,
-    PgCellValue, PgDeleteRowInput, PgFilterOperator, PgIdentityMode, PgInsertRowInput,
-    PgRowIdentity, PgSortDirection, PgTableChangesInput, PgTableDataQueryOptions,
-    PgTableFilterInput, PgTableSortInput, PgUpdateRowInput, PostgresConnectInput,
-    ProfilePlacementInput, ProfileStore, RedisConnectInput, RedisKeyMutationInput,
-    RedisListPushPosition, ReorderConnectionsInput, SaveConnectionInput, SaveFolderInput,
-    SecretBundle, SecretStore, TruncationReason,
+    export_pg_table_cells, export_pg_table_data, format_cell_display,
+    validate_and_normalize_table_changes, CommandError, ConnectInput, ConnectResponse,
+    DbGateService, ErrorKind, ExportFormat, PgApplyChangesResult, PgCellValue, PgDeleteRowInput,
+    PgFilterOperator, PgIdentityMode, PgInsertRowInput, PgRowIdentity, PgSortDirection,
+    PgTableChangesInput, PgTableDataQueryOptions, PgTableFilterInput, PgTableSortInput,
+    PgUpdateRowInput, PostgresConnectInput, ProfilePlacementInput, ProfileStore,
+    RedisConnectInput, RedisKeyMutationInput, RedisListPushPosition, ReorderConnectionsInput,
+    SaveConnectionInput, SaveFolderInput, SecretBundle, SecretStore, SqlExportCell,
+    TruncationReason,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2294,5 +2295,147 @@ async fn live_service_redis_switch_db_bumps_generation_when_scan_fails_after_sel
     // After cleanup, switching back and forth between DB 0 and DB 1 succeeds cleanly.
     svc.switch_database(&conn_id, "0").await.unwrap();
     svc.switch_database(&conn_id, "1").await.unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_export_pg_table_cells_restores_identity_default_and_null_cleanly() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+
+    let env = IsolatedServiceEnv::new("pg_export_cells");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url,
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Postgres { connection_id, .. } => connection_id,
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+
+    let schema = format!("dbgate_export_cells_live_{}", std::process::id());
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+               CREATE SCHEMA "{schema}";
+               CREATE TABLE "{schema}".tri_state_src (
+                 id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                 sku text NOT NULL,
+                 upper_sku text GENERATED ALWAYS AS (upper(sku)) STORED,
+                 status text NOT NULL DEFAULT 'pending',
+                 priority integer NOT NULL DEFAULT 10,
+                 note text
+               );
+               INSERT INTO "{schema}".tri_state_src (id, sku, status, priority, note)
+               OVERRIDING SYSTEM VALUE
+               VALUES (100, 'existing-sku', 'confirmed', 5, NULL);
+               CREATE TABLE "{schema}".tri_state_dst (
+                 LIKE "{schema}".tri_state_src INCLUDING ALL
+               );"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    let src_data = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "tri_state_src",
+            &PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(src_data.rows.len(), 1);
+    assert!(src_data.columns[0].is_identity);
+    assert!(src_data.columns[2].is_generated);
+
+    // Combine an existing row (explicit identity id=100, explicit NULL note) and a staged
+    // insert row (DEFAULT identity id, DEFAULT NOT NULL columns, literal 'DEFAULT' text note).
+    let export_rows = vec![
+        vec![
+            SqlExportCell::Value("100".into()),
+            SqlExportCell::Value("existing-sku".into()),
+            SqlExportCell::Value("EXISTING-SKU".into()),
+            SqlExportCell::Value("confirmed".into()),
+            SqlExportCell::Value("5".into()),
+            SqlExportCell::Null,
+        ],
+        vec![
+            SqlExportCell::Default,
+            SqlExportCell::Value("new-sku".into()),
+            SqlExportCell::Default,
+            SqlExportCell::Default,
+            SqlExportCell::Default,
+            SqlExportCell::Value("DEFAULT".into()),
+        ],
+    ];
+
+    let sql = export_pg_table_cells(&src_data, &export_rows, ExportFormat::SqlInsert);
+    assert!(sql.contains("OVERRIDING SYSTEM VALUE"));
+    assert!(!sql.contains("upper_sku"));
+    assert!(sql.contains("VALUES (100, 'existing-sku', 'confirmed', 5, NULL);"));
+    assert!(sql.contains("VALUES (DEFAULT, 'new-sku', DEFAULT, DEFAULT, 'DEFAULT');"));
+
+    // Restore exported SQL into an identical empty PostgreSQL table.
+    let dst_sql = sql.replace(
+        &format!("\"{schema}\".\"tri_state_src\""),
+        &format!("\"{schema}\".\"tri_state_dst\""),
+    );
+    svc.execute(&conn_id, &dst_sql).await.unwrap();
+
+    let restored = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "tri_state_dst",
+            &PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.rows.len(), 2);
+
+    // New row used GENERATED ALWAYS AS IDENTITY DEFAULT (-> 1), NOT NULL DEFAULTs, literal 'DEFAULT'
+    assert_eq!(restored.rows[0].cells[0].as_deref(), Some("1"));
+    assert_eq!(restored.rows[0].cells[1].as_deref(), Some("new-sku"));
+    assert_eq!(restored.rows[0].cells[2].as_deref(), Some("NEW-SKU"));
+    assert_eq!(restored.rows[0].cells[3].as_deref(), Some("pending"));
+    assert_eq!(restored.rows[0].cells[4].as_deref(), Some("10"));
+    assert_eq!(restored.rows[0].cells[5].as_deref(), Some("DEFAULT"));
+
+    // Existing row preserved explicit id=100, explicit values, recomputed generated col, explicit NULL
+    assert_eq!(restored.rows[1].cells[0].as_deref(), Some("100"));
+    assert_eq!(restored.rows[1].cells[1].as_deref(), Some("existing-sku"));
+    assert_eq!(restored.rows[1].cells[2].as_deref(), Some("EXISTING-SKU"));
+    assert_eq!(restored.rows[1].cells[3].as_deref(), Some("confirmed"));
+    assert_eq!(restored.rows[1].cells[4].as_deref(), Some("5"));
+    assert_eq!(restored.rows[1].cells[5], None);
+
+    svc.execute(
+        &conn_id,
+        &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#),
+    )
+    .await
+    .unwrap();
     svc.disconnect(&conn_id).await.unwrap();
 }

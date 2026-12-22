@@ -10,7 +10,7 @@ use crate::profiles::{
 };
 use crate::redis_db::{
     self, RedisCommandResult, RedisConnectInput, RedisConnectionInfo, RedisKeyEntry,
-    RedisKeyMutationInput, RedisKeyPreview, RedisScanResponse, RedisSession,
+    RedisKeyMutationInput, RedisKeyPreview, RedisMutationOutcome, RedisScanResponse, RedisSession,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -191,6 +191,20 @@ impl SessionRegistry {
 
 fn should_drop_session<T>(result: &Result<T, CommandError>, is_closed: bool) -> bool {
     result.as_ref().is_err_and(|err| err.disconnected) || is_closed
+}
+
+fn should_drop_session_for_mutation_outcome(
+    result: &Result<RedisMutationOutcome, CommandError>,
+    is_closed: bool,
+) -> bool {
+    is_closed
+        || match result {
+            Err(err) => err.disconnected,
+            Ok(outcome) => outcome
+                .reload_error
+                .as_ref()
+                .is_some_and(|err| err.disconnected),
+        }
 }
 
 async fn open_connect_input(
@@ -968,19 +982,54 @@ impl DbGateService {
             .await
     }
 
+    /// Mutates a Redis key after verifying under the session lock that the active Redis DB index
+    /// still matches `expected_db` (when provided), preserving write success when a follow-up
+    /// `get_key` reload fails. Drops the session if the write error, reload error, or underlying
+    /// connection indicates disconnect.
+    pub async fn redis_mutate_key_outcome_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        input: RedisKeyMutationInput,
+    ) -> Result<RedisMutationOutcome, CommandError> {
+        self.redis_mutate_key_outcome_inner(connection_id, expected_db, &input)
+            .await
+    }
+
     async fn redis_mutate_key_inner(
         &self,
         connection_id: &str,
         expected_db: Option<i64>,
         input: &RedisKeyMutationInput,
     ) -> Result<RedisKeyPreview, CommandError> {
+        let outcome = self
+            .redis_mutate_key_outcome_inner(connection_id, expected_db, input)
+            .await?;
+        if let Some(preview) = outcome.preview {
+            Ok(preview)
+        } else if let Some(err) = outcome.reload_error {
+            Err(err)
+        } else {
+            Err(CommandError::redis_command(
+                None,
+                "키 변경 후 최신 값을 불러오지 못했습니다.",
+            ))
+        }
+    }
+
+    async fn redis_mutate_key_outcome_inner(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        input: &RedisKeyMutationInput,
+    ) -> Result<RedisMutationOutcome, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             let entry = entry_arc.read().await;
             let res = match &entry.kind {
                 SessionKind::Redis(r) => match validate_expected_redis_db(r.info().db, expected_db)
                 {
-                    Ok(()) => r.mutate_key(input).await,
+                    Ok(()) => r.mutate_key_with_outcome(input).await,
                     Err(err) => Err(err),
                 },
                 SessionKind::Postgres(_) => Err(CommandError::validation(
@@ -990,7 +1039,7 @@ impl DbGateService {
             };
             (res, entry.is_closed())
         };
-        if should_drop_session(&result, is_closed) {
+        if should_drop_session_for_mutation_outcome(&result, is_closed) {
             self.sessions.remove(connection_id).await;
         }
         result
@@ -1700,6 +1749,19 @@ mod tests {
                 .unwrap_err();
             assert_eq!(mut_missing.kind, ErrorKind::ConnectionClosed);
 
+            let outcome_missing = service
+                .redis_mutate_key_outcome_in_db(
+                    "conn-missing",
+                    Some(0),
+                    RedisKeyMutationInput::SetTtl {
+                        key: "k".into(),
+                        ttl_seconds: -1,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(outcome_missing.kind, ErrorKind::ConnectionClosed);
+
             let exec_missing = service
                 .redis_execute_in_db("conn-missing", Some(0), "PING".into())
                 .await
@@ -2036,6 +2098,163 @@ mod tests {
             assert_eq!(service.session_generation(&conn_id).await.unwrap(), 1);
 
             service.disconnect(&conn_id).await.unwrap();
+        });
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn redis_mutate_key_outcome_in_db_guards_db_and_drops_session_only_on_disconnect() {
+        use crate::redis_db::RedisListPushPosition;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+            let mut header = String::new();
+            if reader.read_line(&mut header).ok()? == 0 {
+                return None;
+            }
+            let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut len_line = String::new();
+                reader.read_line(&mut len_line).ok()?;
+                let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            Some(args)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+
+            while let Some(args) = read_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                let key = args.get(1).map(String::as_str).unwrap_or("");
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":0\r\n");
+                    }
+                    "LPUSH" => {
+                        let _ = writer.write_all(b":2\r\n");
+                        let _ = writer.flush();
+                        if key == "drop_after_write" {
+                            // Close socket right after write succeeds so follow-up get_key disconnects.
+                            drop(writer);
+                            break;
+                        }
+                        continue;
+                    }
+                    "TYPE" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM User has no permissions to run the 'type' command\r\n",
+                        );
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let service = DbGateService::with_profile_store(
+                None,
+                ProfileStore::with_secret_store(Arc::new(InMemorySecretStore::default())),
+            );
+            let connected = service
+                .connect(&ConnectInput::Redis(RedisConnectInput::Params {
+                    host: "127.0.0.1".into(),
+                    port: Some(port),
+                    db: Some(0),
+                    username: None,
+                    password: None,
+                    tls: Some(false),
+                    tls_verify: None,
+                    ssl_certs: None,
+                    ssh_tunnel: None,
+                }))
+                .await
+                .unwrap();
+            let conn_id = match connected {
+                ConnectResponse::Redis { connection_id, .. } => connection_id,
+                ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
+            };
+
+            // Stale expected_db is rejected before touching the server, keeping session alive
+            let stale = service
+                .redis_mutate_key_outcome_in_db(
+                    &conn_id,
+                    Some(2),
+                    RedisKeyMutationInput::ListPush {
+                        key: "noperm_list".into(),
+                        value: "x".into(),
+                        position: Some(RedisListPushPosition::Head),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(stale.kind, ErrorKind::Validation);
+            assert!(!stale.disconnected);
+            assert_eq!(service.active_connection_ids().await, vec![conn_id.clone()]);
+
+            // Non-disconnecting reload error preserves write success and keeps session open
+            let noperm = service
+                .redis_mutate_key_outcome_in_db(
+                    &conn_id,
+                    Some(0),
+                    RedisKeyMutationInput::ListPush {
+                        key: "noperm_list".into(),
+                        value: "x".into(),
+                        position: Some(RedisListPushPosition::Head),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(noperm.preview.is_none());
+            let reload_err = noperm.reload_error.expect("expected reload_error");
+            assert_eq!(reload_err.code.as_deref(), Some("NOPERM"));
+            assert!(!reload_err.disconnected);
+            assert_eq!(service.active_connection_ids().await, vec![conn_id.clone()]);
+
+            // Disconnecting reload error still preserves write success AND drops dead session
+            let dropped = service
+                .redis_mutate_key_outcome_in_db(
+                    &conn_id,
+                    Some(0),
+                    RedisKeyMutationInput::ListPush {
+                        key: "drop_after_write".into(),
+                        value: "x".into(),
+                        position: Some(RedisListPushPosition::Head),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(dropped.preview.is_none());
+            let disc_err = dropped
+                .reload_error
+                .expect("expected disconnected reload_error");
+            assert!(disc_err.disconnected);
+            assert!(service.active_connection_ids().await.is_empty());
         });
 
         let _ = server.join();

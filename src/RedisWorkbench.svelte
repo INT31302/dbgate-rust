@@ -458,7 +458,14 @@
   $: isStringReadOnly = keyTypeLower === 'string' && Boolean(keyPreview?.truncated || keyPreview?.isBinary);
   $: isStringDirty =
     keyTypeLower === 'string' && !isStringReadOnly && values.stringDraft !== (keyPreview?.stringValue ?? '');
-  $: keyMutateDisabled = Boolean(activeBusy) || sessionLost;
+  $: isStaleDbTab =
+    isKeyTab &&
+    tab.db !== undefined &&
+    tab.db !== null &&
+    session?.info?.db !== undefined &&
+    session?.info?.db !== null &&
+    tab.db !== session.info.db;
+  $: keyMutateDisabled = Boolean(activeBusy) || sessionLost || isStaleDbTab;
   $: canExportKey = Boolean(keyPreview?.exists && keyPreview?.columns?.length > 0 && !activeBusy);
   $: canExportCommand = Boolean(!error && commandResult?.columns?.length > 0 && !activeBusy);
   $: activeColumnNames = isKeyTab
@@ -659,7 +666,7 @@
       return;
     }
     const nextSourceMeta = selectedCmd ? { type: 'selection' } : { type: 'command' };
-    onExecuteCommand(tabId, command, nextSourceMeta);
+    onExecuteCommand(tabId, command, nextSourceMeta, session.info?.db);
   }
 
   function handleReconnect() {
@@ -917,7 +924,7 @@
         {#if tab.redisDraft && !isStringDirty}
           <button
             type="button"
-            disabled={keyMutateDisabled}
+            disabled={Boolean(activeBusy)}
             data-testid="RedisWorkbench_resetDraft"
             on:click={() => (values = initialRedisValues(keyPreview))}>{t(lang, 'pg.discardChanges')}</button
           >
@@ -1054,6 +1061,20 @@
             >
               ×
             </button>
+          </div>
+        {/if}
+        {#if isStaleDbTab}
+          <div class="stale-db-banner" role="alert" data-testid="RedisWorkbench_staleDbBanner">
+            <strong>
+              {lang === 'ko'
+                ? `이전 데이터베이스(db${tab.db})의 키 탭입니다.`
+                : `Key tab belongs to previous database (db${tab.db}).`}
+            </strong>
+            <span>
+              {lang === 'ko'
+                ? `현재 연결은 db${session.info.db}(으)로 전환되었습니다. 새 DB의 키를 덮어쓰지 않도록 저장 및 새로고침이 잠겼습니다.`
+                : `Active session DB is now db${session.info.db}. Saving and refreshing are disabled to prevent overwriting keys in the new DB.`}
+            </span>
           </div>
         {/if}
         {#if error}
@@ -1202,7 +1223,7 @@
                         type="button"
                         class="compact-btn"
                         data-testid="RedisWorkbench_stringReset"
-                        disabled={keyMutateDisabled}
+                        disabled={Boolean(activeBusy)}
                         on:click={() => (values.stringDraft = keyPreview.stringValue ?? '')}
                       >
                         {t(lang, 'redis.stringReset')}
@@ -2188,6 +2209,22 @@
     font-size: var(--ui);
   }
   .reconnect-copy strong {
+    color: #ffd791;
+    font-weight: 700;
+  }
+  .stale-db-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+    margin: 10px 14px 0;
+    padding: 9px 12px;
+    border-radius: 6px;
+    background: #2d2013;
+    border: 1px solid #754e20;
+    font-size: var(--ui);
+  }
+  .stale-db-banner strong {
     color: #ffd791;
     font-weight: 700;
   }

@@ -165,35 +165,97 @@ async fn execute(
     service.execute(&connection_id, &sql).await
 }
 
+async fn redis_scan_command(
+    service: &DbGateService,
+    connection_id: String,
+    pattern: Option<String>,
+    cursor: Option<u64>,
+    count: Option<usize>,
+    expected_db: Option<i64>,
+) -> Result<RedisScanResponse, CommandError> {
+    service
+        .redis_scan_in_db(&connection_id, expected_db, pattern, cursor, count)
+        .await
+}
+
+async fn redis_get_command(
+    service: &DbGateService,
+    connection_id: String,
+    key: String,
+    expected_db: Option<i64>,
+) -> Result<RedisKeyPreview, CommandError> {
+    service
+        .redis_get_in_db(&connection_id, expected_db, key)
+        .await
+}
+
+async fn redis_execute_command(
+    service: &DbGateService,
+    connection_id: String,
+    command: String,
+    expected_db: Option<i64>,
+) -> Result<RedisCommandResult, CommandError> {
+    service
+        .redis_execute_in_db(&connection_id, expected_db, command)
+        .await
+}
+
+async fn redis_mutate_key_command(
+    service: &DbGateService,
+    connection_id: String,
+    input: RedisKeyMutationInput,
+    expected_db: Option<i64>,
+) -> Result<RedisKeyPreview, CommandError> {
+    service
+        .redis_mutate_key_in_db(&connection_id, expected_db, input)
+        .await
+}
+
+async fn redis_current_db_command(
+    service: &DbGateService,
+    connection_id: String,
+) -> Result<i64, CommandError> {
+    service.redis_current_db(&connection_id).await
+}
+
 #[tauri::command]
 async fn redis_scan(
     connection_id: String,
     pattern: Option<String>,
     cursor: Option<u64>,
     count: Option<usize>,
+    expected_db: Option<i64>,
     service: State<'_, DbGateService>,
 ) -> Result<RedisScanResponse, CommandError> {
-    service
-        .redis_scan(&connection_id, pattern.as_deref(), cursor, count)
-        .await
+    redis_scan_command(&service, connection_id, pattern, cursor, count, expected_db).await
 }
 
 #[tauri::command]
 async fn redis_get(
     connection_id: String,
     key: String,
+    expected_db: Option<i64>,
     service: State<'_, DbGateService>,
 ) -> Result<RedisKeyPreview, CommandError> {
-    service.redis_get(&connection_id, &key).await
+    redis_get_command(&service, connection_id, key, expected_db).await
 }
 
 #[tauri::command]
 async fn redis_execute(
     connection_id: String,
     command: String,
+    expected_db: Option<i64>,
     service: State<'_, DbGateService>,
 ) -> Result<RedisCommandResult, CommandError> {
-    service.redis_execute(&connection_id, &command).await
+    redis_execute_command(&service, connection_id, command, expected_db).await
+}
+
+#[tauri::command]
+async fn redis_current_db(
+    connection_id: String,
+    service: State<'_, DbGateService>,
+) -> Result<i64, CommandError> {
+    redis_current_db_command(&service, connection_id).await
 }
 
 #[tauri::command]
@@ -242,9 +304,10 @@ async fn pg_apply_table_changes(
 async fn redis_mutate_key(
     connection_id: String,
     input: RedisKeyMutationInput,
+    expected_db: Option<i64>,
     service: State<'_, DbGateService>,
 ) -> Result<RedisKeyPreview, CommandError> {
-    service.redis_mutate_key(&connection_id, &input).await
+    redis_mutate_key_command(&service, connection_id, input, expected_db).await
 }
 
 #[tauri::command]
@@ -382,6 +445,7 @@ fn main() {
             redis_scan,
             redis_get,
             redis_execute,
+            redis_current_db,
             pick_ssh_private_key,
             pick_ssl_file,
             save_text_file,
@@ -443,5 +507,210 @@ mod tests {
         });
         assert_eq!(err.kind, ErrorKind::ConnectionClosed);
         assert!(err.disconnected);
+    }
+
+    #[test]
+    fn tauri_redis_commands_forward_expected_db_and_expose_current_db() {
+        use dbgate_core::redis_db::RedisConnectInput;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+            let mut header = String::new();
+            if reader.read_line(&mut header).ok()? == 0 {
+                return None;
+            }
+            let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut len_line = String::new();
+                reader.read_line(&mut len_line).ok()?;
+                let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            Some(args)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            while let Some(args) = read_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":0\r\n");
+                    }
+                    "SELECT" => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "PING" => {
+                        let _ = writer.write_all(b"+PONG\r\n");
+                    }
+                    "TYPE" => {
+                        let _ = writer.write_all(b"+string\r\n");
+                    }
+                    "TTL" => {
+                        let _ = writer.write_all(b":-1\r\n");
+                    }
+                    "STRLEN" => {
+                        let _ = writer.write_all(b":2\r\n");
+                    }
+                    "GET" | "GETRANGE" => {
+                        let _ = writer.write_all(b"$2\r\nok\r\n");
+                    }
+                    "SET" => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        tauri::async_runtime::block_on(async {
+            let service = DbGateService::new(None);
+            let connected = service
+                .connect(&ConnectInput::Redis(RedisConnectInput::Params {
+                    host: "127.0.0.1".into(),
+                    port: Some(port),
+                    db: Some(0),
+                    username: None,
+                    password: None,
+                    tls: Some(false),
+                    tls_verify: None,
+                    ssl_certs: None,
+                    ssh_tunnel: None,
+                }))
+                .await
+                .unwrap();
+            let conn_id = match connected {
+                ConnectResponse::Redis { connection_id, .. } => connection_id,
+                ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
+            };
+
+            assert_eq!(
+                redis_current_db_command(&service, conn_id.clone())
+                    .await
+                    .unwrap(),
+                0
+            );
+
+            // Execute SELECT 1 with matching expected_db = Some(0) updates server DB to 1
+            let switched = redis_execute_command(
+                &service,
+                conn_id.clone(),
+                "SELECT 1\nPING".into(),
+                Some(0),
+            )
+            .await
+            .unwrap();
+            assert_eq!(switched.current_db, 1);
+            assert_eq!(
+                redis_current_db_command(&service, conn_id.clone())
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // Stale expected_db = Some(0) is rejected across scan, get, mutate, and execute
+            let stale_scan = redis_scan_command(
+                &service,
+                conn_id.clone(),
+                Some("*".into()),
+                Some(0),
+                Some(50),
+                Some(0),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(stale_scan.kind, ErrorKind::Validation);
+            assert!(!stale_scan.disconnected);
+
+            let stale_get =
+                redis_get_command(&service, conn_id.clone(), "k".into(), Some(0))
+                    .await
+                    .unwrap_err();
+            assert_eq!(stale_get.kind, ErrorKind::Validation);
+            assert!(!stale_get.disconnected);
+
+            let stale_mutate = redis_mutate_key_command(
+                &service,
+                conn_id.clone(),
+                RedisKeyMutationInput::StringSet {
+                    key: "k".into(),
+                    value: "v".into(),
+                    ttl_seconds: None,
+                },
+                Some(0),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(stale_mutate.kind, ErrorKind::Validation);
+            assert!(!stale_mutate.disconnected);
+
+            let stale_exec =
+                redis_execute_command(&service, conn_id.clone(), "PING".into(), Some(0))
+                    .await
+                    .unwrap_err();
+            assert_eq!(stale_exec.kind, ErrorKind::Validation);
+            assert!(!stale_exec.disconnected);
+
+            // Backward-compatible omitted expected_db (None) and matching Some(1) both succeed
+            let scan_compat =
+                redis_scan_command(&service, conn_id.clone(), None, Some(0), Some(50), None)
+                    .await
+                    .unwrap();
+            assert!(!scan_compat.has_more);
+
+            let get_ok =
+                redis_get_command(&service, conn_id.clone(), "k".into(), Some(1))
+                    .await
+                    .unwrap();
+            assert_eq!(get_ok.string_value.as_deref(), Some("ok"));
+
+            let mutate_ok = redis_mutate_key_command(
+                &service,
+                conn_id.clone(),
+                RedisKeyMutationInput::StringSet {
+                    key: "k".into(),
+                    value: "v2".into(),
+                    ttl_seconds: None,
+                },
+                Some(1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mutate_ok.string_value.as_deref(), Some("v2"));
+
+            let exec_compat =
+                redis_execute_command(&service, conn_id.clone(), "PING".into(), None)
+                    .await
+                    .unwrap();
+            assert_eq!(exec_compat.formatted, "PONG");
+            assert_eq!(exec_compat.current_db, 1);
+
+            service.disconnect(&conn_id).await.unwrap();
+        });
+
+        let _ = server.join();
     }
 }

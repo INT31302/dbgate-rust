@@ -18,6 +18,13 @@
     isMacPlatform,
     normalizeError,
     quoteIdent,
+    reconcileRedisDbChange,
+    redisCurrentDb,
+    redisExecute,
+    redisGet,
+    redisMutateKey,
+    redisScan,
+    scriptMayChangeRedisDb,
     sortFolders,
     sortProfiles,
   } from './ipc.js';
@@ -223,8 +230,15 @@
         const owner = getSession(tab.connectionId);
         if (!owner || tab.busy) return false;
         const input = tab.type === 'redis-key' ? redisSaveInput(tab) : pgChanges(tab);
+        const staleRedisTab = tab.type === 'redis-key' && tab.db !== owner.info?.db;
         const action = await new Promise(resolve => {
-          guard = { resolve, tab, owner, canSave: Boolean(input) && !owner.sessionLost, saving: false };
+          guard = {
+            resolve,
+            tab,
+            owner,
+            canSave: Boolean(input) && !owner.sessionLost && !staleRedisTab,
+            saving: false,
+          };
         });
         if (action === 'cancel') return false;
         if (action === 'review') {
@@ -1377,6 +1391,7 @@
         typeFilter: sameTarget ? oldSession.typeFilter || 'all' : 'all',
         expanded: true,
         nextTabSeq: isReconnectSameEngine ? oldSession.nextTabSeq || 1 : 1,
+        scanSeq: 0,
         error: saveWarning || null,
         busy: '',
         sessionLost: false,
@@ -1898,6 +1913,7 @@
           databases: Array.isArray(data.databases) ? data.databases : [nextDb],
           pattern: '*',
           typeFilter: 'all',
+          scanSeq: (latest.scanSeq || 0) + 1,
           error: null,
         });
 
@@ -1939,24 +1955,98 @@
         error: err,
         ...(err.disconnected ? { sessionLost: true } : {}),
       });
+      if (current.engine === 'redis' && !err.disconnected) {
+        await reconcileRedisSessionDbFromServer(connectionId, { rescan: false, preserveError: err });
+      }
       return false;
     }
   }
 
-  async function scanRedis(connectionId, pattern, append) {
+  function makeStaleRedisDbError(tabDb, activeDb) {
+    const isKo = get(locale) === 'ko';
+    return {
+      kind: 'validation',
+      code: null,
+      message: isKo
+        ? `현재 Redis DB가 db${activeDb}(으)로 변경되어 이전 db${tabDb} 탭의 요청을 중단했습니다.`
+        : `Active Redis DB changed to db${activeDb}; blocked operation from stale db${tabDb} tab.`,
+      disconnected: false,
+    };
+  }
+
+  async function applyRedisSessionDbSync(
+    connectionId,
+    nextDb,
+    { originConsoleTabId = null, rescan = true, preserveError = null } = {}
+  ) {
     const current = getSession(connectionId);
-    if (!current || current.engine !== 'redis' || current.busy || current.sessionLost) return;
-    const cursor = append ? current.cursor || 0 : 0;
-    updateSession(connectionId, { busy: 'scan', error: null, pattern });
+    if (!current || current.engine !== 'redis') return false;
+    const reconciled = reconcileRedisDbChange(current, workTabs, nextDb, {
+      originConsoleTabId,
+      preserveError,
+      hasTabChanges: hasChanges,
+    });
+    if (!reconciled.changed) return false;
+
+    sessions = sessions.map(s => (s.id === connectionId ? reconciled.session : s));
+    workTabs = reconciled.workTabs;
+    if (activeWorkTabId && !reconciled.workTabs.some(tab => tab.id === activeWorkTabId)) {
+      activeWorkTabId = nextActiveTab(reconciled.workTabs, connectionId);
+    }
+
+    if (rescan) {
+      await scanRedis(connectionId, '*', false, { force: true });
+    }
+    return true;
+  }
+
+  async function reconcileRedisSessionDbFromServer(
+    connectionId,
+    { originConsoleTabId = null, rescan = true, preserveError = null } = {}
+  ) {
+    const current = getSession(connectionId);
+    if (!current || current.engine !== 'redis' || current.sessionLost) return false;
     try {
-      const data = await invokeTauri('redis_scan', {
-        connectionId,
+      const serverDb = await redisCurrentDb(connectionId);
+      return await applyRedisSessionDbSync(connectionId, serverDb, {
+        originConsoleTabId,
+        rescan,
+        preserveError,
+      });
+    } catch (syncErr) {
+      const err = normalizeError(syncErr, 'redis_current_db', 'redis', get(locale));
+      if (err.disconnected && getSession(connectionId)) {
+        updateSession(connectionId, { sessionLost: true });
+      }
+      return false;
+    }
+  }
+
+  async function scanRedis(connectionId, pattern, append, { force = false } = {}) {
+    const current = getSession(connectionId);
+    if (
+      !current ||
+      current.engine !== 'redis' ||
+      current.sessionLost ||
+      current.busy === 'switch_database' ||
+      current.busy === 'disconnect' ||
+      (!force && current.busy)
+    ) {
+      return;
+    }
+    const cursor = append ? current.cursor || 0 : 0;
+    const expectedDb = current.info?.db;
+    const scanSeq = (current.scanSeq || 0) + 1;
+    updateSession(connectionId, { busy: 'scan', error: null, pattern, scanSeq });
+    try {
+      const data = await redisScan(connectionId, {
         pattern,
         cursor,
         count: 200,
+        expectedDb,
       });
       const latest = getSession(connectionId);
-      if (!latest) return;
+      if (!latest || latest.info?.db !== expectedDb || latest.scanSeq !== scanSeq) return;
       const nextKeys = append ? dedupeKeys([...(latest.keys || []), ...(data.keys || [])]) : dedupeKeys(data.keys);
       updateSession(connectionId, {
         busy: '',
@@ -1966,13 +2056,25 @@
         info: { ...latest.info, dbSize: data.dbSize ?? latest.info.dbSize },
       });
     } catch (e) {
-      if (!getSession(connectionId)) return;
+      const latest = getSession(connectionId);
+      if (!latest) return;
       const err = normalizeError(e, 'redis_scan', 'redis', get(locale));
+      if (err.disconnected) {
+        updateSession(connectionId, {
+          ...(latest.scanSeq === scanSeq ? { busy: '' } : {}),
+          error: err,
+          sessionLost: true,
+        });
+        return;
+      }
+      if (latest.info?.db !== expectedDb || latest.scanSeq !== scanSeq) return;
       updateSession(connectionId, {
         busy: '',
         error: err,
-        ...(err.disconnected ? { sessionLost: true } : {}),
       });
+      if (err.kind === 'validation') {
+        await reconcileRedisSessionDbFromServer(connectionId, { rescan: true });
+      }
     }
   }
 
@@ -2313,7 +2415,7 @@
     runPgPreviewTab(tab.id, { quickFilter: '', filters: normalizedFilters, sort: [] });
   }
 
-  async function executeRedisConsoleTab(tabId, command, nextSourceMeta) {
+  async function executeRedisConsoleTab(tabId, command, nextSourceMeta, requestedExpectedDb = undefined) {
     const tab = getWorkTab(tabId);
     if (!tab || tab.type !== 'redis-console' || tab.busy) return;
     const connectionId = tab.connectionId;
@@ -2322,6 +2424,7 @@
       return;
     }
 
+    const expectedDb = requestedExpectedDb ?? session.info?.db;
     updateWorkTab(tabId, {
       busy: 'execute',
       error: null,
@@ -2330,14 +2433,21 @@
     });
     const start = performance.now();
     try {
-      const data = await invokeTauri('redis_execute', { connectionId, command });
+      const data = await redisExecute(connectionId, command, expectedDb);
       const latestTab = getWorkTab(tabId);
-      if (!latestTab || latestTab.connectionId !== connectionId) return;
-      updateWorkTab(tabId, {
-        busy: '',
-        elapsed: Math.round(performance.now() - start),
-        commandResult: data,
-      });
+      if (latestTab && latestTab.connectionId === connectionId) {
+        updateWorkTab(tabId, {
+          busy: '',
+          elapsed: Math.round(performance.now() - start),
+          commandResult: data,
+        });
+      }
+      if (data && data.currentDb !== undefined && data.currentDb !== null) {
+        await applyRedisSessionDbSync(connectionId, data.currentDb, {
+          originConsoleTabId: tabId,
+          rescan: true,
+        });
+      }
     } catch (e) {
       const err = normalizeError(e, 'redis_execute', 'redis', get(locale));
       const latestTab = getWorkTab(tabId);
@@ -2350,6 +2460,11 @@
       }
       if (err.disconnected && getSession(connectionId)) {
         updateSession(connectionId, { sessionLost: true });
+      } else if (!err.disconnected && (scriptMayChangeRedisDb(command) || err.kind === 'validation')) {
+        await reconcileRedisSessionDbFromServer(connectionId, {
+          originConsoleTabId: tabId,
+          rescan: true,
+        });
       }
     }
   }
@@ -2362,13 +2477,30 @@
     if (!session || session.sessionLost || session.busy === 'switch_database' || session.busy === 'disconnect') {
       return;
     }
+    const expectedDb = tab.db;
+    if (expectedDb !== session.info?.db) {
+      updateWorkTab(tabId, { error: makeStaleRedisDbError(expectedDb, session.info?.db) });
+      return;
+    }
 
     updateWorkTab(tabId, { busy: 'preview', error: null, saveMessage: null });
     const start = performance.now();
     try {
-      const data = await invokeTauri('redis_get', { connectionId, key: tab.key });
+      const data = await redisGet(connectionId, tab.key, expectedDb);
       const latestTab = getWorkTab(tabId);
-      if (!latestTab || latestTab.connectionId !== connectionId) return;
+      const latestSession = getSession(connectionId);
+      if (
+        !latestTab ||
+        latestTab.connectionId !== connectionId ||
+        latestTab.db !== expectedDb ||
+        !latestSession ||
+        latestSession.info?.db !== expectedDb
+      ) {
+        if (latestTab && latestTab.connectionId === connectionId) {
+          updateWorkTab(tabId, { busy: '' });
+        }
+        return;
+      }
       updateWorkTab(tabId, {
         busy: '',
         elapsed: Math.round(performance.now() - start),
@@ -2386,6 +2518,8 @@
       }
       if (err.disconnected && getSession(connectionId)) {
         updateSession(connectionId, { sessionLost: true });
+      } else if (!err.disconnected && err.kind === 'validation') {
+        await reconcileRedisSessionDbFromServer(connectionId, { rescan: true });
       }
     }
   }
@@ -2398,13 +2532,18 @@
     if (!session || session.sessionLost || session.busy === 'switch_database' || session.busy === 'disconnect') {
       return false;
     }
+    const expectedDb = tab.db;
+    if (expectedDb !== session.info?.db) {
+      updateWorkTab(tabId, { error: makeStaleRedisDbError(expectedDb, session.info?.db) });
+      return false;
+    }
 
     updateWorkTab(tabId, { busy: 'mutate', error: null, saveMessage: null });
     const start = performance.now();
     try {
       const mutation = { ...input };
       delete mutation.editing;
-      const data = await invokeTauri('redis_mutate_key', { connectionId, input: mutation });
+      const data = await redisMutateKey(connectionId, mutation, expectedDb);
       const latestTab = getWorkTab(tabId);
       if (!latestTab || latestTab.connectionId !== connectionId) return true;
       updateWorkTab(tabId, {
@@ -2417,7 +2556,12 @@
       });
 
       const latestSession = getSession(connectionId);
-      if (latestSession && latestSession.engine === 'redis' && Array.isArray(latestSession.keys)) {
+      if (
+        latestSession &&
+        latestSession.engine === 'redis' &&
+        latestSession.info?.db === expectedDb &&
+        Array.isArray(latestSession.keys)
+      ) {
         const nextKeys = data.exists
           ? latestSession.keys.map(item =>
               item.key === data.key
@@ -2439,6 +2583,8 @@
       }
       if (err.disconnected && getSession(connectionId)) {
         updateSession(connectionId, { sessionLost: true });
+      } else if (!err.disconnected && err.kind === 'validation') {
+        await reconcileRedisSessionDbFromServer(connectionId, { rescan: true });
       }
       return false;
     }
