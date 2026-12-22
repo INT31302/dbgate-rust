@@ -1,6 +1,6 @@
 use crate::error::{
-    CommandError, TruncationReason, CONNECT_TIMEOUT_SECS, MAX_PREVIEW_BYTES, MAX_PREVIEW_ROWS,
-    QUERY_TIMEOUT_SECS,
+    CommandError, ErrorKind, TruncationReason, CONNECT_TIMEOUT_SECS, MAX_PREVIEW_BYTES,
+    MAX_PREVIEW_ROWS, QUERY_TIMEOUT_SECS,
 };
 use crate::ssh::{SshTunnel, SshTunnelConfig, SshTunnelInfo};
 use crate::ssl::{
@@ -29,6 +29,21 @@ const MAX_SCAN_ROUNDTRIPS: usize = 20;
 const DEFAULT_SCAN_COUNT: usize = 200;
 const DEFAULT_REDIS_DATABASES: i64 = 16;
 const MAX_REDIS_DATABASES: i64 = 64;
+
+pub const REDIS_LIST_ITEM_CHANGED_CODE: &str = "REDIS_LIST_ITEM_CHANGED";
+
+const REDIS_LIST_SET_CAS_SCRIPT: &str = "\
+local t = redis.call('TYPE', KEYS[1])\n\
+if type(t) == 'table' then t = t.ok end\n\
+if t ~= 'list' then return 0 end\n\
+local cur = redis.call('LINDEX', KEYS[1], ARGV[1])\n\
+if cur == false or cur ~= ARGV[2] then return 0 end\n\
+redis.call('LSET', KEYS[1], ARGV[1], ARGV[3])\n\
+return 1";
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "camelCase")]
@@ -80,7 +95,7 @@ pub struct RedisConnectionInfo {
     pub ssl_certs: Option<SslCertSummary>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedisKeyEntry {
     pub key: String,
@@ -88,13 +103,15 @@ pub struct RedisKeyEntry {
     pub ttl_seconds: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedisScanResponse {
     pub keys: Vec<RedisKeyEntry>,
     pub cursor: u64,
     pub has_more: bool,
     pub db_size: u64,
+    #[serde(default = "default_true")]
+    pub db_size_known: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +183,8 @@ pub enum RedisKeyMutationInput {
         key: String,
         index: i64,
         value: String,
+        #[serde(default)]
+        expected_value: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     ListPush {
@@ -1188,17 +1207,23 @@ impl RedisSession {
 
         if raw_keys.is_empty() {
             let mut conn = self.conn.clone();
-            let db_size: u64 = self
+            let (db_size, db_size_known): (u64, bool) = self
                 .run_bounded(false, async move {
-                    Ok(redis::cmd("DBSIZE").query_async(&mut conn).await.unwrap_or(0))
+                    Ok(match redis::cmd("DBSIZE").query_async::<u64>(&mut conn).await {
+                        Ok(n) => (n, true),
+                        Err(_) => (0, false),
+                    })
                 })
                 .await?;
-            self.db_size.store(db_size, Ordering::Relaxed);
+            if db_size_known {
+                self.db_size.store(db_size, Ordering::Relaxed);
+            }
             return Ok(RedisScanResponse {
                 keys: Vec::new(),
                 cursor: next_cursor,
                 has_more: next_cursor != 0,
                 db_size,
+                db_size_known,
             });
         }
 
@@ -1211,7 +1236,7 @@ impl RedisSession {
         let mut conn_pipe = self.conn.clone();
         let mut conn_size = self.conn.clone();
         let fallback_size = raw_keys.len() as u64;
-        let (pipe_values, db_size): (Vec<Value>, u64) = self
+        let (pipe_values, db_size, db_size_known): (Vec<Value>, u64, bool) = self
             .run_bounded(false, async move {
                 let dbsize_cmd = redis::cmd("DBSIZE");
                 let (pipe_res, size_res): (Result<Vec<Value>, RedisError>, Result<u64, RedisError>) =
@@ -1219,11 +1244,17 @@ impl RedisSession {
                         pipe.query_async(&mut conn_pipe),
                         dbsize_cmd.query_async(&mut conn_size),
                     );
-                Ok((pipe_res?, size_res.unwrap_or(fallback_size)))
+                let (db_size, db_size_known) = match size_res {
+                    Ok(n) => (n, true),
+                    Err(_) => (fallback_size, false),
+                };
+                Ok((pipe_res?, db_size, db_size_known))
             })
             .await?;
 
-        self.db_size.store(db_size, Ordering::Relaxed);
+        if db_size_known {
+            self.db_size.store(db_size, Ordering::Relaxed);
+        }
 
         let mut entries = Vec::with_capacity(raw_keys.len());
         for (idx, key) in raw_keys.into_iter().enumerate() {
@@ -1252,6 +1283,7 @@ impl RedisSession {
             cursor: next_cursor,
             has_more: next_cursor != 0,
             db_size,
+            db_size_known,
         })
     }
 
@@ -1951,27 +1983,44 @@ impl RedisSession {
                     })
                     .await?;
             }
-            RedisKeyMutationInput::ListSet { key, index, value } => {
+            RedisKeyMutationInput::ListSet {
+                key,
+                index,
+                value,
+                expected_value,
+            } => {
                 if *index < 0 {
                     return Err(CommandError::validation(
                         "리스트 인덱스는 0 이상의 정수여야 합니다.",
                         false,
                     ));
                 }
-                let key_owned = key.clone();
-                let idx = *index;
-                let val_owned = value.clone();
-                let mut conn = self.conn.clone();
-                let _: Value = self
-                    .run_bounded(false, async move {
-                        redis::cmd("LSET")
-                            .arg(&key_owned)
-                            .arg(idx)
-                            .arg(&val_owned)
-                            .query_async(&mut conn)
-                            .await
-                    })
-                    .await?;
+                if let Some(expected) = expected_value.as_deref() {
+                    let updated = self.list_set_cas(key, *index, expected, value).await?;
+                    if !updated {
+                        return Err(CommandError {
+                            kind: ErrorKind::Validation,
+                            code: Some(REDIS_LIST_ITEM_CHANGED_CODE.to_owned()),
+                            message: "편집 중이던 List 항목의 원본 값이 변경되었거나 이동되어 저장을 취소했습니다. 최신 목록을 확인한 뒤 다시 반영하세요.".to_owned(),
+                            disconnected: false,
+                        });
+                    }
+                } else {
+                    let key_owned = key.clone();
+                    let idx = *index;
+                    let val_owned = value.clone();
+                    let mut conn = self.conn.clone();
+                    let _: Value = self
+                        .run_bounded(false, async move {
+                            redis::cmd("LSET")
+                                .arg(&key_owned)
+                                .arg(idx)
+                                .arg(&val_owned)
+                                .query_async(&mut conn)
+                                .await
+                        })
+                        .await?;
+                }
             }
             RedisKeyMutationInput::ListPush {
                 key,
@@ -2070,6 +2119,230 @@ impl RedisSession {
                 preview: None,
                 reload_error: Some(err),
             }),
+        }
+    }
+
+    async fn best_effort_unwatch(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let mut conn = self.conn.clone();
+        let _ = self
+            .run_bounded(false, async move {
+                redis::cmd("UNWATCH").query_async::<Value>(&mut conn).await
+            })
+            .await;
+    }
+
+    async fn list_set_cas(
+        &self,
+        key: &str,
+        index: i64,
+        expected: &str,
+        value: &str,
+    ) -> Result<bool, CommandError> {
+        let key_owned = key.to_owned();
+        let expected_owned = expected.to_owned();
+        let val_owned = value.to_owned();
+        let mut conn = self.conn.clone();
+        let eval_res: Result<i64, CommandError> = self
+            .run_bounded(false, async move {
+                redis::cmd("EVAL")
+                    .arg(REDIS_LIST_SET_CAS_SCRIPT)
+                    .arg(1)
+                    .arg(&key_owned)
+                    .arg(index)
+                    .arg(&expected_owned)
+                    .arg(&val_owned)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+
+        match eval_res {
+            Ok(updated) => Ok(updated != 0),
+            Err(err) if is_eval_disallowed_error(&err) => {
+                self.list_set_cas_watch(key, index, expected, value).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn list_set_cas_watch(
+        &self,
+        key: &str,
+        index: i64,
+        expected: &str,
+        value: &str,
+    ) -> Result<bool, CommandError> {
+        let key_owned = key.to_owned();
+        let mut conn = self.conn.clone();
+        let _: Value = self
+            .run_bounded(false, async move {
+                redis::cmd("WATCH")
+                    .arg(&key_owned)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await?;
+
+        let key_owned = key.to_owned();
+        let mut conn = self.conn.clone();
+        let key_type = match self
+            .run_bounded(false, async move {
+                redis::cmd("TYPE")
+                    .arg(&key_owned)
+                    .query_async::<String>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(kt) => kt,
+            Err(err) => {
+                if !err.disconnected {
+                    self.best_effort_unwatch().await;
+                }
+                return Err(err);
+            }
+        };
+
+        if key_type != "list" {
+            self.best_effort_unwatch().await;
+            return Ok(false);
+        }
+
+        let key_owned = key.to_owned();
+        let mut conn = self.conn.clone();
+        let lindex_val = match self
+            .run_bounded(false, async move {
+                redis::cmd("LINDEX")
+                    .arg(&key_owned)
+                    .arg(index)
+                    .query_async::<Value>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                if !err.disconnected {
+                    self.best_effort_unwatch().await;
+                }
+                if err.code.as_deref() == Some("WRONGTYPE") {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+        };
+
+        if !redis_value_matches_expected(&lindex_val, expected) {
+            self.best_effort_unwatch().await;
+            return Ok(false);
+        }
+
+        let mut conn = self.conn.clone();
+        if let Err(err) = self
+            .run_bounded(false, async move {
+                redis::cmd("MULTI").query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            if !err.disconnected {
+                self.best_effort_unwatch().await;
+            }
+            return Err(err);
+        }
+
+        let key_owned = key.to_owned();
+        let val_owned = value.to_owned();
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded(false, async move {
+                redis::cmd("LSET")
+                    .arg(&key_owned)
+                    .arg(index)
+                    .arg(&val_owned)
+                    .query_async::<Value>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if !self.is_closed() {
+                    let mut conn = self.conn.clone();
+                    if self
+                        .run_bounded(false, async move {
+                            redis::cmd("DISCARD").query_async::<Value>(&mut conn).await
+                        })
+                        .await
+                        .is_err()
+                    {
+                        self.closed.store(true, Ordering::Release);
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+            Ok(_) => {}
+            Err(mut err) => {
+                if !err.disconnected && !self.is_closed() {
+                    let mut conn = self.conn.clone();
+                    if self
+                        .run_bounded(false, async move {
+                            redis::cmd("DISCARD").query_async::<Value>(&mut conn).await
+                        })
+                        .await
+                        .is_err()
+                    {
+                        self.closed.store(true, Ordering::Release);
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        let mut conn = self.conn.clone();
+        let exec_val = match self
+            .run_bounded(false, async move {
+                redis::cmd("EXEC").query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                if !err.disconnected {
+                    self.best_effort_unwatch().await;
+                }
+                return Err(err);
+            }
+        };
+
+        match exec_val {
+            Value::Nil => Ok(false),
+            Value::Array(replies) => match replies.into_iter().next() {
+                Some(Value::ServerError(se)) => Err(CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                )),
+                Some(_) => Ok(true),
+                None => Ok(false),
+            },
+            Value::ServerError(se) => Err(CommandError::redis_command(
+                Some(se.code().to_owned()),
+                se.details()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| se.to_string()),
+            )),
+            _ => Ok(true),
         }
     }
 
@@ -2282,6 +2555,39 @@ impl RedisSession {
         }
 
         format_redis_value(last_value, command_count, self.info.db)
+    }
+}
+
+fn is_eval_disallowed_error(err: &CommandError) -> bool {
+    if err.disconnected || err.kind != ErrorKind::RedisCommand {
+        return false;
+    }
+    let msg_lower = err.message.to_ascii_lowercase();
+    if msg_lower.contains("user_script") || msg_lower.contains("error running script") {
+        return false;
+    }
+    let mentions_eval = msg_lower.contains("eval")
+        || msg_lower.contains("lua")
+        || msg_lower.contains("scripting");
+    if !mentions_eval {
+        return false;
+    }
+    let code_upper = err.code.as_deref().unwrap_or("").to_ascii_uppercase();
+    code_upper == "NOPERM"
+        || msg_lower.contains("unknown command")
+        || msg_lower.contains("disabled")
+        || msg_lower.contains("not allowed")
+        || msg_lower.contains("not permitted")
+        || msg_lower.contains("no permissions")
+}
+
+fn redis_value_matches_expected(val: &Value, expected: &str) -> bool {
+    match val {
+        Value::Attribute { data, .. } => redis_value_matches_expected(data, expected),
+        Value::BulkString(bytes) => bytes.as_slice() == expected.as_bytes(),
+        Value::SimpleString(s) => s.as_str() == expected,
+        Value::Nil => false,
+        _ => false,
     }
 }
 
@@ -3092,7 +3398,6 @@ pub fn script_may_change_redis_db(script: &str) -> bool {
 mod tests {
     use super::*;
     use crate::error::test_env::EnvVarGuard;
-    use crate::error::ErrorKind;
 
     #[test]
     fn redis_uri_and_params_parsing_hide_secrets() {
@@ -5256,6 +5561,7 @@ mod tests {
                     key: k_list.clone(),
                     index: 1,
                     value: "두 번째".into(),
+                    expected_value: None,
                 })
                 .await
                 .unwrap();
@@ -5266,10 +5572,153 @@ mod tests {
                     key: k_list.clone(),
                     index: -1,
                     value: "x".into(),
+                    expected_value: None,
                 })
                 .await
                 .unwrap_err();
             assert_eq!(bad_idx.kind, ErrorKind::Validation);
+
+            // 3b. Atomic List CAS (matching, concurrent LPOP shift, empty string, type replaced by String)
+            let k_list_cas = format!("{prefix}:list_cas");
+            let k_list_empty = format!("{prefix}:list_empty");
+            let k_list_type = format!("{prefix}:list_type");
+
+            let _ = session
+                .execute(&format!("DEL {k_list_cas} {k_list_empty} {k_list_type}"))
+                .await;
+            let _ = session
+                .mutate_key(&RedisKeyMutationInput::ListPush {
+                    key: k_list_cas.clone(),
+                    value: "A".into(),
+                    position: Some(RedisListPushPosition::Tail),
+                })
+                .await
+                .unwrap();
+            let _ = session
+                .mutate_key(&RedisKeyMutationInput::ListPush {
+                    key: k_list_cas.clone(),
+                    value: "B".into(),
+                    position: Some(RedisListPushPosition::Tail),
+                })
+                .await
+                .unwrap();
+
+            // [A, B] -> expected "A" succeeds and updates index 0 to "A-edited"
+            let cas_ok = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: k_list_cas.clone(),
+                    index: 0,
+                    value: "A-edited".into(),
+                    expected_value: Some("A".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(cas_ok.rows, vec![vec!["0", "A-edited"], vec!["1", "B"]]);
+
+            // Reset to [A, B], simulate concurrent LPOP -> [B], then CAS expecting "A" fails without touching "B"
+            let _ = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: k_list_cas.clone(),
+                    index: 0,
+                    value: "A".into(),
+                    expected_value: Some("A-edited".into()),
+                })
+                .await
+                .unwrap();
+            let _ = session.execute(&format!("LPOP {k_list_cas}")).await.unwrap();
+
+            let cas_shifted = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: k_list_cas.clone(),
+                    index: 0,
+                    value: "A-edited".into(),
+                    expected_value: Some("A".into()),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(cas_shifted.kind, ErrorKind::Validation);
+            assert_eq!(
+                cas_shifted.code.as_deref(),
+                Some(REDIS_LIST_ITEM_CHANGED_CODE)
+            );
+            assert!(!cas_shifted.disconnected);
+            let after_shift_preview = session.get_key(&k_list_cas).await.unwrap();
+            assert_eq!(after_shift_preview.rows, vec![vec!["0", "B"]]);
+
+            // Empty string element [""] -> mismatch fails, matching Some("") succeeds
+            let _ = session
+                .mutate_key(&RedisKeyMutationInput::ListPush {
+                    key: k_list_empty.clone(),
+                    value: "".into(),
+                    position: Some(RedisListPushPosition::Tail),
+                })
+                .await
+                .unwrap();
+            let empty_mismatch = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: k_list_empty.clone(),
+                    index: 0,
+                    value: "filled".into(),
+                    expected_value: Some("other".into()),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(empty_mismatch.kind, ErrorKind::Validation);
+            assert_eq!(
+                empty_mismatch.code.as_deref(),
+                Some(REDIS_LIST_ITEM_CHANGED_CODE)
+            );
+            let empty_ok = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: k_list_empty.clone(),
+                    index: 0,
+                    value: "filled".into(),
+                    expected_value: Some("".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(empty_ok.rows, vec![vec!["0", "filled"]]);
+
+            // Key replaced by String -> fails with REDIS_LIST_ITEM_CHANGED without modifying the String key
+            let _ = session
+                .mutate_key(&RedisKeyMutationInput::StringSet {
+                    key: k_list_type.clone(),
+                    value: "keep-string".into(),
+                    ttl_seconds: None,
+                })
+                .await
+                .unwrap();
+            let type_changed = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: k_list_type.clone(),
+                    index: 0,
+                    value: "overwrite".into(),
+                    expected_value: Some("keep-string".into()),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(type_changed.kind, ErrorKind::Validation);
+            assert_eq!(
+                type_changed.code.as_deref(),
+                Some(REDIS_LIST_ITEM_CHANGED_CODE)
+            );
+            let str_untouched = session.get_key(&k_list_type).await.unwrap();
+            assert_eq!(str_untouched.key_type, "string");
+            assert_eq!(str_untouched.string_value.as_deref(), Some("keep-string"));
+
+            // Also exercise WATCH/MULTI/EXEC fallback directly against live Redis
+            let watch_ok = session
+                .list_set_cas_watch(&k_list_cas, 0, "B", "B-via-watch")
+                .await
+                .unwrap();
+            assert!(watch_ok);
+            let watch_mismatch = session
+                .list_set_cas_watch(&k_list_cas, 0, "B", "B-stale")
+                .await
+                .unwrap();
+            assert!(!watch_mismatch);
+            let watch_after = session.get_key(&k_list_cas).await.unwrap();
+            assert_eq!(watch_after.rows, vec![vec!["0", "B-via-watch"]]);
 
             // 4. set_add & set_remove
             let s1 = session
@@ -5333,10 +5782,346 @@ mod tests {
             // Cleanup temporary keys
             let _ = session
                 .execute(&format!(
-                    "DEL {k_str} {k_hash} {k_list} {k_set} {k_zset}"
+                    "DEL {k_str} {k_hash} {k_list} {k_list_cas} {k_list_empty} {k_list_type} {k_set} {k_zset}"
                 ))
                 .await;
         });
+    }
+
+    #[test]
+    fn redis_list_set_input_deserializes_expected_value_optionally() {
+        let without_expected: RedisKeyMutationInput = serde_json::from_str(
+            r#"{"op":"list_set","key":"jobs:q","index":0,"value":"updated"}"#,
+        )
+        .unwrap();
+        match without_expected {
+            RedisKeyMutationInput::ListSet {
+                key,
+                index,
+                value,
+                expected_value,
+            } => {
+                assert_eq!(key, "jobs:q");
+                assert_eq!(index, 0);
+                assert_eq!(value, "updated");
+                assert_eq!(expected_value, None);
+            }
+            other => panic!("expected ListSet, got {other:?}"),
+        }
+
+        let with_expected: RedisKeyMutationInput = serde_json::from_str(
+            r#"{"op":"list_set","key":"jobs:q","index":2,"value":"updated","expectedValue":"orig"}"#,
+        )
+        .unwrap();
+        match with_expected {
+            RedisKeyMutationInput::ListSet {
+                key,
+                index,
+                value,
+                expected_value,
+            } => {
+                assert_eq!(key, "jobs:q");
+                assert_eq!(index, 2);
+                assert_eq!(value, "updated");
+                assert_eq!(expected_value.as_deref(), Some("orig"));
+            }
+            other => panic!("expected ListSet, got {other:?}"),
+        }
+
+        let with_empty_expected: RedisKeyMutationInput = serde_json::from_str(
+            r#"{"op":"list_set","key":"jobs:q","index":0,"value":"filled","expectedValue":""}"#,
+        )
+        .unwrap();
+        match with_empty_expected {
+            RedisKeyMutationInput::ListSet { expected_value, .. } => {
+                assert_eq!(expected_value.as_deref(), Some(""));
+            }
+            other => panic!("expected ListSet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn redis_scan_response_serializes_db_size_known_and_defaults_true() {
+        let resp = RedisScanResponse {
+            keys: vec![RedisKeyEntry {
+                key: "k1".into(),
+                key_type: "string".into(),
+                ttl_seconds: Some(30),
+            }],
+            cursor: 0,
+            has_more: false,
+            db_size: 12,
+            db_size_known: false,
+        };
+        let serialized = serde_json::to_value(&resp).unwrap();
+        assert_eq!(serialized["dbSize"], 12);
+        assert_eq!(serialized["dbSizeKnown"], false);
+
+        let without_field: RedisScanResponse = serde_json::from_str(
+            r#"{"keys":[],"cursor":0,"hasMore":false,"dbSize":5}"#,
+        )
+        .unwrap();
+        assert_eq!(without_field.db_size, 5);
+        assert!(without_field.db_size_known);
+    }
+
+    #[test]
+    fn is_eval_disallowed_error_matches_only_eval_disallowed_command_errors() {
+        assert!(is_eval_disallowed_error(&CommandError::redis_command(
+            Some("NOPERM".into()),
+            "this user has no permissions to run the 'eval' command",
+        )));
+        assert!(is_eval_disallowed_error(&CommandError::redis_command(
+            Some("ERR".into()),
+            "unknown command 'EVAL', with args beginning with: 'local'",
+        )));
+        assert!(is_eval_disallowed_error(&CommandError::redis_command(
+            Some("ERR".into()),
+            "Lua scripting is disabled",
+        )));
+        assert!(is_eval_disallowed_error(&CommandError::redis_command(
+            Some("ERR".into()),
+            "command 'eval' is not allowed",
+        )));
+
+        // Non-EVAL command errors and connection/timeout errors must NOT trigger fallback
+        assert!(!is_eval_disallowed_error(&CommandError::redis_command(
+            Some("NOPERM".into()),
+            "this user has no permissions to run the 'lset' command",
+        )));
+        assert!(!is_eval_disallowed_error(&CommandError::redis_command(
+            Some("NOPERM".into()),
+            "No permissions to access a key",
+        )));
+        assert!(!is_eval_disallowed_error(&CommandError::redis_command(
+            Some("ERR".into()),
+            "Error running script (call to f_123): @user_script:1: -NOPERM this user has no permissions to run the 'lset' command",
+        )));
+        assert!(!is_eval_disallowed_error(&CommandError::redis_command(
+            Some("WRONGTYPE".into()),
+            "Operation against a key holding the wrong kind of value",
+        )));
+        assert!(!is_eval_disallowed_error(&CommandError::timeout(
+            "eval timed out",
+        )));
+        assert!(!is_eval_disallowed_error(&CommandError::connection_closed(
+            None,
+            "eval connection closed",
+        )));
+    }
+
+    #[test]
+    fn redis_list_set_cas_watch_fallback_and_scan_dbsize_known_handling() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let count: usize = line.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                line.clear();
+                if reader.read_line(&mut line).ok()? == 0 {
+                    return None;
+                }
+                let len: usize = line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            Some(args)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut watched_key = String::new();
+            let mut in_multi = false;
+            let mut scan_calls = 0usize;
+
+            while let Some(args) = read_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                let key = args.get(1).map(String::as_str).unwrap_or("");
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        scan_calls += 1;
+                        if scan_calls == 1 {
+                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$5\r\nk:one\r\n");
+                        } else if scan_calls == 2 {
+                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$5\r\nk:one\r\n");
+                        } else {
+                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                        }
+                    }
+                    "DBSIZE" => {
+                        if scan_calls == 1 {
+                            let _ = writer.write_all(b":42\r\n");
+                        } else {
+                            let _ = writer.write_all(
+                                b"-NOPERM User has no permissions to run the 'dbsize' command\r\n",
+                            );
+                        }
+                    }
+                    "EVAL" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM this user has no permissions to run the 'eval' command\r\n",
+                        );
+                    }
+                    "WATCH" => {
+                        watched_key = key.to_owned();
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "UNWATCH" => {
+                        watched_key.clear();
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "TYPE" => {
+                        if key == "str_key" {
+                            let _ = writer.write_all(b"+string\r\n");
+                        } else {
+                            let _ = writer.write_all(b"+list\r\n");
+                        }
+                    }
+                    "TTL" => {
+                        let _ = writer.write_all(b":-1\r\n");
+                    }
+                    "LINDEX" => {
+                        if key == "empty_list" {
+                            let _ = writer.write_all(b"$0\r\n\r\n");
+                        } else if key == "abort_list" || key == "ok_list" {
+                            let _ = writer.write_all(b"$1\r\nA\r\n");
+                        } else {
+                            let _ = writer.write_all(b"$-1\r\n");
+                        }
+                    }
+                    "MULTI" => {
+                        in_multi = true;
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "LSET" if in_multi => {
+                        let _ = writer.write_all(b"+QUEUED\r\n");
+                    }
+                    "EXEC" => {
+                        in_multi = false;
+                        if watched_key == "abort_list" {
+                            let _ = writer.write_all(b"$-1\r\n");
+                        } else {
+                            let _ = writer.write_all(b"*1\r\n+OK\r\n");
+                        }
+                        watched_key.clear();
+                    }
+                    "LLEN" => {
+                        let _ = writer.write_all(b":1\r\n");
+                    }
+                    "LRANGE" => {
+                        let _ = writer.write_all(b"*1\r\n$7\r\nupdated\r\n");
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (session, initial_scan) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(initial_scan.db_size, 42);
+            assert!(initial_scan.db_size_known);
+            assert_eq!(session.info().db_size, 42);
+
+            // Second scan (non-empty keys) with DBSIZE NOPERM must NOT overwrite cached db_size 42
+            let filtered_non_empty = session.scan(Some("k:*"), Some(0), Some(10)).await.unwrap();
+            assert!(!filtered_non_empty.db_size_known);
+            assert_eq!(filtered_non_empty.db_size, 1);
+            assert_eq!(session.info().db_size, 42);
+
+            // Third scan (empty keys) with DBSIZE NOPERM must NOT overwrite cached db_size 42
+            let filtered_empty = session.scan(Some("none:*"), Some(0), Some(10)).await.unwrap();
+            assert!(!filtered_empty.db_size_known);
+            assert_eq!(filtered_empty.db_size, 0);
+            assert_eq!(session.info().db_size, 42);
+
+            // EVAL NOPERM falls back to WATCH/MULTI/EXEC and succeeds on matching value
+            let ok_preview = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: "ok_list".into(),
+                    index: 0,
+                    value: "updated".into(),
+                    expected_value: Some("A".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(ok_preview.rows, vec![vec!["0", "updated"]]);
+
+            // Empty string element matches expected_value = Some("") via WATCH fallback
+            let empty_ok = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: "empty_list".into(),
+                    index: 0,
+                    value: "updated".into(),
+                    expected_value: Some("".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(empty_ok.rows, vec![vec!["0", "updated"]]);
+
+            // Concurrent WATCH abort (EXEC returns Nil) maps to REDIS_LIST_ITEM_CHANGED
+            let abort_err = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: "abort_list".into(),
+                    index: 0,
+                    value: "updated".into(),
+                    expected_value: Some("A".into()),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(abort_err.kind, ErrorKind::Validation);
+            assert_eq!(abort_err.code.as_deref(), Some(REDIS_LIST_ITEM_CHANGED_CODE));
+
+            // Type changed to string maps to REDIS_LIST_ITEM_CHANGED via UNWATCH
+            let type_err = session
+                .mutate_key(&RedisKeyMutationInput::ListSet {
+                    key: "str_key".into(),
+                    index: 0,
+                    value: "updated".into(),
+                    expected_value: Some("A".into()),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(type_err.kind, ErrorKind::Validation);
+            assert_eq!(type_err.code.as_deref(), Some(REDIS_LIST_ITEM_CHANGED_CODE));
+
+            drop(session);
+        });
+        let _ = server.join();
     }
 
     #[test]

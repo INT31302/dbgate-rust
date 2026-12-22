@@ -140,6 +140,7 @@
 
   // Key-editor drafts
   let syncedPreviewRef = null;
+  let syncedDraftRef = tab.redisDraft ?? null;
   let values = hydrateRedisValues(tab.keyPreview ?? null, tab.redisDraft);
   let ttlOpen = tab.redisDraft?.ttlDraft !== undefined;
 
@@ -516,9 +517,15 @@
   let keyRowDisplayCache = [];
   $: if (keyPreview !== syncedPreviewRef) {
     syncedPreviewRef = keyPreview;
+    syncedDraftRef = tab.redisDraft ?? null;
     values = hydrateRedisValues(keyPreview, tab.redisDraft);
     keyRowDisplayCache = new Array((keyPreview?.rows || []).length);
     tableScrollTop = 0;
+  }
+
+  $: if (keyPreview === syncedPreviewRef && (tab.redisDraft ?? null) !== syncedDraftRef) {
+    syncedDraftRef = tab.redisDraft ?? null;
+    values = hydrateRedisValues(keyPreview, tab.redisDraft);
   }
 
   let prevCmdResultRef = null;
@@ -567,7 +574,11 @@
   function persistDraft(current, preview) {
     const next = redisChanges(current, preview);
     const prev = tab.redisDraft ?? null;
-    if (shallowEqualDraft(next, prev)) return;
+    if (shallowEqualDraft(next, prev)) {
+      syncedDraftRef = prev;
+      return;
+    }
+    syncedDraftRef = next;
     // Only trigger reactive workTabs update when the dirty badge transitions clean <-> dirty;
     // keep intermediate keystrokes (including 256 KiB strings) silent in O(1).
     if (Boolean(next) === Boolean(prev) && onUpdateTabSilent) {
@@ -725,6 +736,7 @@
 
   function clearPositionalEdits() {
     values.editingListIndex = null;
+    values.editingListOriginalValue = null;
     values.listEditValue = '';
     values.editingHashField = null;
     values.hashEditField = '';
@@ -737,6 +749,7 @@
     values = initialRedisValues(keyPreview);
     if (!keyPreview) {
       ttlOpen = false;
+      syncedDraftRef = null;
       onUpdateTab(tabId, { redisDraft: null });
     }
   }
@@ -842,6 +855,7 @@
     if (ok) {
       values.listNewValue = '';
       values.editingListIndex = null;
+      values.editingListOriginalValue = null;
       values.listEditValue = '';
       if (!keyPreview) clearPositionalEdits();
     }
@@ -849,21 +863,44 @@
 
   function startEditListRow(index, value) {
     values.editingListIndex = index;
+    values.editingListOriginalValue = value ?? '';
     values.listEditValue = value ?? '';
+  }
+
+  function cancelEditListRow() {
+    values.editingListIndex = null;
+    values.editingListOriginalValue = null;
+    values.listEditValue = '';
   }
 
   async function saveEditListRow() {
     if (!keyPreview?.exists || keyMutateDisabled || values.editingListIndex === null) return;
+    const expectedValue =
+      values.editingListOriginalValue !== null && values.editingListOriginalValue !== undefined
+        ? values.editingListOriginalValue
+        : undefined;
     const ok = await onMutateKey(tabId, {
       op: 'list_set',
       key: keyPreview.key,
       index: values.editingListIndex,
       value: values.listEditValue,
+      ...(expectedValue !== undefined ? { expectedValue } : {}),
     });
     if (ok) {
       values.editingListIndex = null;
+      values.editingListOriginalValue = null;
       values.listEditValue = '';
       if (!keyPreview) clearPositionalEdits();
+    } else if (
+      tab?.redisDraft?.editingListIndex === null ||
+      tab?.redisDraft?.editingListIndex === undefined
+    ) {
+      values.editingListIndex = null;
+      values.editingListOriginalValue = null;
+      values.listEditValue = '';
+      values.detachedEdits = Array.isArray(tab?.redisDraft?.detachedEdits)
+        ? tab.redisDraft.detachedEdits.map(item => (item && typeof item === 'object' ? { ...item } : item))
+        : [];
     }
   }
 
@@ -1645,7 +1682,7 @@
                                 class="row-btn"
                                 data-testid="RedisWorkbench_listEditCancel"
                                 disabled={keyMutateDisabled}
-                                on:click={() => (values.editingListIndex = null)}
+                                on:click={cancelEditListRow}
                               >
                                 {t(lang, 'redis.cancelBtn')}
                               </button>

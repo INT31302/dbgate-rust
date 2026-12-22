@@ -9,6 +9,7 @@
   import UpdateModal from './UpdateModal.svelte';
   import { locale, t, toggleLocale } from './i18n.js';
   import {
+    applyRedisMutationError,
     applyRedisMutationOutcome,
     buildTreeGroups,
     canSaveGuardedTab,
@@ -24,6 +25,7 @@
     normalizeError,
     quoteIdent,
     reconcileRedisDbChange,
+    REDIS_LIST_ITEM_CHANGED_CODE,
     redisCurrentDb,
     redisExecute,
     redisGet,
@@ -2010,7 +2012,10 @@
         keys: nextKeys,
         cursor: data.cursor || 0,
         hasMore: Boolean(data.hasMore),
-        info: { ...latest.info, dbSize: data.dbSize ?? latest.info.dbSize },
+        info: {
+          ...latest.info,
+          dbSize: data.dbSizeKnown !== false ? (data.dbSize ?? latest.info.dbSize) : latest.info.dbSize,
+        },
       });
     } catch (e) {
       const latest = getSession(connectionId);
@@ -2541,14 +2546,12 @@
       const err = normalizeError(e, 'redis_mutate_key', 'redis', get(locale));
       const latestTab = getWorkTab(tabId);
       if (latestTab && latestTab.connectionId === connectionId) {
-        updateWorkTab(tabId, {
-          busy: '',
-          error: err,
-        });
+        const applied = applyRedisMutationError(latestTab, input, err);
+        updateWorkTab(tabId, applied.tabPatch);
       }
       if (err.disconnected && getSession(connectionId)) {
         updateSession(connectionId, { sessionLost: true });
-      } else if (!err.disconnected && err.kind === 'validation') {
+      } else if (!err.disconnected && err.kind === 'validation' && err.code !== REDIS_LIST_ITEM_CHANGED_CODE) {
         await reconcileRedisSessionDbFromServer(connectionId, { rescan: true });
       }
       return false;

@@ -24,6 +24,7 @@ export function initialRedisValues(preview) {
     listNewValue: '',
     listPushPosition: 'tail',
     editingListIndex: null,
+    editingListOriginalValue: null,
     listEditValue: '',
     setNewMember: '',
     zsetNewMember: '',
@@ -89,6 +90,13 @@ export function redisChanges(values, preview) {
       changes[key] = values[key] === undefined || values[key] === null ? '' : String(values[key]);
       continue;
     }
+    if (key === 'editingListOriginalValue') {
+      if (!editingList) continue;
+      if (values.editingListOriginalValue !== null && values.editingListOriginalValue !== undefined) {
+        changes.editingListOriginalValue = String(values.editingListOriginalValue);
+      }
+      continue;
+    }
     if (key === 'listEditValue') {
       if (!editingList) continue;
       changes.listEditValue =
@@ -110,6 +118,7 @@ export function redisChanges(values, preview) {
 
 const STALE_REDIS_POSITIONAL_KEYS = [
   'editingListIndex',
+  'editingListOriginalValue',
   'listEditValue',
   'editingHashField',
   'hashEditField',
@@ -146,12 +155,28 @@ function detachListEdit(draft) {
   const hasActiveTarget = draft.editingListIndex !== null && draft.editingListIndex !== undefined;
   const value = draft.listEditValue;
   delete draft.editingListIndex;
+  delete draft.editingListOriginalValue;
   delete draft.listEditValue;
   if (!hasActiveTarget) return;
   appendDetachedEdit(draft, {
     kind: 'list',
     value: value === undefined || value === null ? '' : String(value),
   });
+}
+
+export function detachRedisListDraft(draft) {
+  if (!draft || typeof draft !== 'object') return null;
+  const next = { ...draft };
+  if ('detachedEdits' in next) {
+    const cloned = cloneDetachedEdits(next.detachedEdits);
+    if (cloned.length > 0) {
+      next.detachedEdits = cloned;
+    } else {
+      delete next.detachedEdits;
+    }
+  }
+  detachListEdit(next);
+  return Object.keys(next).length ? next : null;
 }
 
 function detachZsetEdit(draft) {
@@ -213,10 +238,6 @@ function findListRowValue(index, preview) {
   };
 }
 
-function isListTargetInPreview(editingListIndex, preview) {
-  return findListRowValue(editingListIndex, preview).found;
-}
-
 export function hasActiveInlineEditTargetInPreview(draft, preview) {
   if (!draft || typeof draft !== 'object') return true;
   const hasHash = draft.editingHashField !== null && draft.editingHashField !== undefined;
@@ -226,7 +247,17 @@ export function hasActiveInlineEditTargetInPreview(draft, preview) {
   if (!preview?.exists || !Array.isArray(preview.rows)) return false;
   if (hasHash && !isHashTargetInPreview(draft.editingHashField, preview)) return false;
   if (hasZset && !isZsetTargetInPreview(draft.editingZsetMember, preview)) return false;
-  if (hasList && !isListTargetInPreview(draft.editingListIndex, preview)) return false;
+  if (hasList) {
+    const row = findListRowValue(draft.editingListIndex, preview);
+    if (!row.found) return false;
+    if (
+      draft.editingListOriginalValue !== null &&
+      draft.editingListOriginalValue !== undefined &&
+      row.value !== String(draft.editingListOriginalValue)
+    ) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -247,7 +278,7 @@ export function remainingRedisDraft(tab, input, preview) {
     hash_set: input?.editing
       ? ['editingHashField', 'hashEditField', 'hashEditValue']
       : ['hashNewField', 'hashNewValue'],
-    list_set: ['editingListIndex', 'listEditValue'],
+    list_set: ['editingListIndex', 'editingListOriginalValue', 'listEditValue'],
     list_push: ['listNewValue', 'listPushPosition'],
     set_add: ['setNewMember'],
     zset_add: input?.editing
@@ -288,10 +319,14 @@ export function remainingRedisDraft(tab, input, preview) {
     }
     if (draft.editingListIndex !== null && draft.editingListIndex !== undefined) {
       const reloadedListRow = findListRowValue(draft.editingListIndex, preview);
-      const previousListRow = findListRowValue(draft.editingListIndex, tab?.keyPreview);
+      const hasRecordedOriginal =
+        draft.editingListOriginalValue !== null && draft.editingListOriginalValue !== undefined;
+      const expectedOriginal = hasRecordedOriginal
+        ? { found: true, value: String(draft.editingListOriginalValue) }
+        : findListRowValue(draft.editingListIndex, tab?.keyPreview);
       if (
         !reloadedListRow.found ||
-        (previousListRow.found && previousListRow.value !== reloadedListRow.value)
+        (expectedOriginal.found && expectedOriginal.value !== reloadedListRow.value)
       ) {
         detachListEdit(draft);
       }
@@ -437,7 +472,21 @@ export function redisSaveInput(tab) {
     });
   }
   if (d.listNewValue) ops.push({ op: 'list_push', value: d.listNewValue, position: d.listPushPosition || 'tail' });
-  if ('editingListIndex' in d) ops.push({ op: 'list_set', index: d.editingListIndex, value: d.listEditValue ?? '' });
+  if ('editingListIndex' in d) {
+    let expectedValue;
+    if (d.editingListOriginalValue !== null && d.editingListOriginalValue !== undefined) {
+      expectedValue = String(d.editingListOriginalValue);
+    } else {
+      const row = findListRowValue(d.editingListIndex, tab.keyPreview);
+      if (row.found) expectedValue = row.value;
+    }
+    ops.push({
+      op: 'list_set',
+      index: d.editingListIndex,
+      value: d.listEditValue ?? '',
+      ...(expectedValue !== undefined ? { expectedValue } : {}),
+    });
+  }
   if (d.setNewMember) ops.push({ op: 'set_add', member: d.setNewMember });
   if (d.zsetNewMember || d.zsetNewScore) {
     if (!d.zsetNewMember || !String(d.zsetNewScore ?? '').trim() || !Number.isFinite(Number(d.zsetNewScore)))

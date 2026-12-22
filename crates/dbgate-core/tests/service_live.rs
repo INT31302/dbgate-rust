@@ -1076,6 +1076,7 @@ async fn live_service_redis_end_to_end() {
                 key: k_list.clone(),
                 index: 1,
                 value: "두번째".into(),
+                expected_value: None,
             },
         )
         .await

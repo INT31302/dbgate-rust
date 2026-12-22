@@ -53,7 +53,7 @@ pub use redis_db::{
     parse_redis_commands, sanitize_redis_script_for_history, script_may_change_redis_db,
     RedisCommandResult, RedisConnectInput, RedisConnectionInfo, RedisKeyEntry,
     RedisKeyMutationInput, RedisKeyPreview, RedisListPushPosition, RedisMutationOutcome,
-    RedisScanResponse, RedisSession, RedisValueKind,
+    RedisScanResponse, RedisSession, RedisValueKind, REDIS_LIST_ITEM_CHANGED_CODE,
 };
 pub use service::{
     normalize_export_extension, resolve_save_dialog_title, run_test_connection,

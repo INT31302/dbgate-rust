@@ -4,6 +4,8 @@ import {
   DEFAULT_PG_SQL,
   DEFAULT_REDIS_CMD,
   ERROR_KINDS,
+  REDIS_LIST_ITEM_CHANGED_CODE,
+  applyRedisMutationError,
   applyRedisMutationOutcome,
   buildPgTableChangesInput,
   buildTreeGroups,
@@ -1565,11 +1567,134 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
       op: 'list_set',
       index: 0,
       value: 'A_edited',
+      expectedValue: 'A',
       key: 'jobs:lpop',
     });
     assert.equal(
       canSaveGuardedTab(updatedSameValTab, owner, redisSaveInput(updatedSameValTab)),
       true,
+    );
+  });
+
+  test('applyRedisMutationError detaches active list edit on REDIS_LIST_ITEM_CHANGED while preserving other drafts', () => {
+    assert.equal(REDIS_LIST_ITEM_CHANGED_CODE, 'REDIS_LIST_ITEM_CHANGED');
+
+    const owner = {
+      id: 'r-1',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 0 },
+      sessionLost: false,
+    };
+    const casErr = {
+      kind: 'validation',
+      code: REDIS_LIST_ITEM_CHANGED_CODE,
+      message: '편집 중이던 List 항목의 원본 값이 변경되었거나 이동되어 저장을 취소했습니다.',
+      disconnected: false,
+    };
+
+    // 1. Concurrent LPOP during list_set detaches edited value, preserves ttlDraft, and blocks close-dialog save
+    const listTab = {
+      id: 't-list',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 0,
+      key: 'jobs:q',
+      keyPreview: {
+        key: 'jobs:q',
+        exists: true,
+        keyType: 'list',
+        ttlSeconds: -1,
+        rows: [
+          ['0', 'A'],
+          ['1', 'B'],
+        ],
+      },
+      redisDraft: {
+        ttlDraft: '60',
+        editingListIndex: 0,
+        editingListOriginalValue: 'A',
+        listEditValue: 'A_edited',
+      },
+    };
+    const applied = applyRedisMutationError(
+      listTab,
+      { op: 'list_set', key: 'jobs:q', index: 0, value: 'A_edited', expectedValue: 'A' },
+      casErr,
+    );
+    assert.equal(applied.detached, true);
+    assert.equal(applied.tabPatch.busy, '');
+    assert.equal(applied.tabPatch.error, casErr);
+    assert.deepEqual(applied.tabPatch.redisDraft, {
+      ttlDraft: '60',
+      detachedEdits: [{ kind: 'list', value: 'A_edited' }],
+    });
+    const nextTab = { ...listTab, ...applied.tabPatch };
+    assert.equal(hasChanges(nextTab), true);
+    assert.equal(redisSaveInput(nextTab), null);
+    assert.equal(canSaveGuardedTab(nextTab, owner, redisSaveInput(nextTab)), false);
+    assert.deepEqual(detachedRedisDraftEntries(nextTab.redisDraft), [
+      {
+        key: 'detached_0_list_value',
+        labelKey: 'redis.preservedDraftField.detachedListEditValue',
+        value: 'A_edited',
+        multiline: false,
+      },
+    ]);
+
+    // 2. Intentional empty string '' edit is also preserved in detachedEdits and blocks close-dialog save
+    const emptyEditTab = {
+      ...listTab,
+      redisDraft: {
+        editingListIndex: 0,
+        editingListOriginalValue: 'A',
+        listEditValue: '',
+      },
+    };
+    const emptyApplied = applyRedisMutationError(
+      emptyEditTab,
+      { op: 'list_set', key: 'jobs:q', index: 0, value: '', expectedValue: 'A' },
+      casErr,
+    );
+    assert.equal(emptyApplied.detached, true);
+    assert.deepEqual(emptyApplied.tabPatch.redisDraft, {
+      detachedEdits: [{ kind: 'list', value: '' }],
+    });
+    const nextEmptyTab = { ...emptyEditTab, ...emptyApplied.tabPatch };
+    assert.equal(hasChanges(nextEmptyTab), true);
+    assert.equal(redisSaveInput(nextEmptyTab), null);
+    assert.equal(canSaveGuardedTab(nextEmptyTab, owner, redisSaveInput(nextEmptyTab)), false);
+
+    // 3. Other errors or non-list_set ops do NOT detach the active list edit
+    const otherErr = {
+      kind: 'redis_command',
+      code: 'NOPERM',
+      message: 'NOPERM lset denied',
+      disconnected: false,
+    };
+    const nonCas = applyRedisMutationError(
+      listTab,
+      { op: 'list_set', key: 'jobs:q', index: 0, value: 'A_edited', expectedValue: 'A' },
+      otherErr,
+    );
+    assert.equal(nonCas.detached, false);
+    assert.deepEqual(nonCas.tabPatch, { busy: '', error: otherErr });
+    assert.equal('redisDraft' in nonCas.tabPatch, false);
+
+    const otherOp = applyRedisMutationError(
+      listTab,
+      { op: 'set_ttl', key: 'jobs:q', ttlSeconds: 60 },
+      casErr,
+    );
+    assert.equal(otherOp.detached, false);
+    assert.deepEqual(otherOp.tabPatch, { busy: '', error: casErr });
+
+    // 4. editingListOriginalValue marks draft incompatible with non-list reloaded preview
+    assert.equal(
+      isRedisDraftCompatibleWithPreview(
+        { editingListOriginalValue: 'A' },
+        { exists: true, keyType: 'string', stringValue: 'x' },
+      ),
+      false,
     );
   });
 

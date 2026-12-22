@@ -1,9 +1,14 @@
 import { get } from 'svelte/store';
 import { locale, t } from './i18n.js';
-import { hasActiveInlineEditTargetInPreview, remainingRedisDraft } from './workspaceChanges.js';
+import {
+  detachRedisListDraft,
+  hasActiveInlineEditTargetInPreview,
+  remainingRedisDraft,
+} from './workspaceChanges.js';
 
 export const DEFAULT_PG_SQL = 'SELECT current_database(), current_user, version();';
 export const DEFAULT_REDIS_CMD = 'PING';
+export const REDIS_LIST_ITEM_CHANGED_CODE = 'REDIS_LIST_ITEM_CHANGED';
 
 export const ERROR_KINDS = new Set([
   'validation',
@@ -359,6 +364,7 @@ export function isRedisDraftCompatibleWithPreview(draft, preview) {
     ('listNewValue' in draft ||
       'listPushPosition' in draft ||
       'editingListIndex' in draft ||
+      'editingListOriginalValue' in draft ||
       'listEditValue' in draft) &&
     keyType !== 'list'
   ) {
@@ -493,6 +499,34 @@ export function applyRedisMutationOutcome(
     reloadError,
     sessionLost,
     shouldReconcileDb: !sessionLost && reloadError.kind === 'validation',
+  };
+}
+
+export function applyRedisMutationError(tab, input, err) {
+  if (input?.op === 'list_set' && err?.code === REDIS_LIST_ITEM_CHANGED_CODE) {
+    const currentDraft = tab?.redisDraft;
+    const hasActiveListEdit =
+      currentDraft &&
+      currentDraft.editingListIndex !== null &&
+      currentDraft.editingListIndex !== undefined;
+    const sourceDraft = hasActiveListEdit
+      ? currentDraft
+      : input && 'value' in input
+        ? {
+            ...(currentDraft && typeof currentDraft === 'object' ? currentDraft : {}),
+            editingListIndex: input.index ?? 0,
+            listEditValue: input.value ?? '',
+          }
+        : currentDraft;
+    const nextDraft = detachRedisListDraft(sourceDraft);
+    return {
+      tabPatch: { busy: '', error: err, redisDraft: nextDraft },
+      detached: true,
+    };
+  }
+  return {
+    tabPatch: { busy: '', error: err },
+    detached: false,
   };
 }
 
