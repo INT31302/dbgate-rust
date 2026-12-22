@@ -1,13 +1,27 @@
-name: macOS
+name: CI & Release
 
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE*'
+      - 'assets/screenshot-*.png'
+      - 'assets/en/**'
   push:
     tags: ['v*.*.*']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
 
 jobs:
   test:
@@ -29,6 +43,9 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             test "$GITHUB_REF_NAME" = "v$version"
           fi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: 'src-tauri -> target'
       - run: npm ci
       - run: npm run build:web
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -48,6 +65,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: 'src-tauri -> target'
       - run: npm ci
       - name: Build Apple Silicon DMG and sign updater package
         env:
