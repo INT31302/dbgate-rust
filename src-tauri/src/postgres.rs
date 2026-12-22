@@ -383,7 +383,7 @@ fn parse_uri(
         config.hostaddr(IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
     if config.get_application_name().is_none() {
-        config.application_name("DbGate");
+        config.application_name("DbGate.rs");
     }
 
     let user = config
@@ -454,7 +454,7 @@ fn build_params(
         .user(user)
         .ssl_mode(tls.pg_ssl_mode())
         .connect_timeout(connect_timeout)
-        .application_name("DbGate");
+        .application_name("DbGate.rs");
     if let Some(ref db) = explicit_database {
         config.dbname(db);
     }
@@ -1709,7 +1709,7 @@ mod tests {
         assert_eq!(default_spec.tls, TlsPolicy::Prefer);
         assert_eq!(default_spec.config.get_ssl_mode(), SslMode::Prefer);
         assert_eq!(default_spec.config.get_password(), Some(&b"p@ss"[..]));
-        assert_eq!(default_spec.config.get_application_name(), Some("DbGate"));
+        assert_eq!(default_spec.config.get_application_name(), Some("DbGate.rs"));
         assert_eq!(default_spec.host, "localhost");
         assert_eq!(default_spec.port, 5432);
         assert_eq!(

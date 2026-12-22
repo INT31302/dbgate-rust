@@ -1,8 +1,8 @@
-# DbGate Tauri (PostgreSQL & Redis)
+# DbGate.rs (PostgreSQL & Redis)
 
-DbGate Tauri는 [DbGate](https://github.com/dbgate/dbgate)를 Rust, Tauri 2, Svelte 4로 포팅한 비공식 macOS 클라이언트입니다. PostgreSQL과 Redis를 하나의 앱에서 관리할 수 있습니다.
+DbGate.rs는 [DbGate](https://github.com/dbgate/dbgate)를 Rust, Tauri 2, Svelte 4로 포팅한 비공식 macOS 클라이언트입니다. PostgreSQL과 Redis를 하나의 앱에서 관리할 수 있습니다.
 
-> DbGate Tauri is an unofficial, independent Rust and Tauri port of DbGate. It is not affiliated with or endorsed by the original DbGate project.
+> DbGate.rs is an unofficial, independent Rust and Tauri port of DbGate. It is not affiliated with or endorsed by the original DbGate project.
 
 ## 주요 기능 (Features)
 
@@ -44,7 +44,14 @@ npm ci
 | `npm run start` | 프런트엔드(`dist/`) 빌드 후 Tauri 앱 실행 (`npm run start:tauri` 동일) |
 | `npm run build:web` | `rolldown` + Svelte 4로 프런트엔드 번들(`dist/`)만 빌드 |
 | `npm run build` | 프런트엔드 빌드 + Rust 릴리스 바이너리 빌드 (`--release`) |
+| `npm run build:dmg` | 현재 Mac의 아키텍처에 맞는 DMG 설치 이미지 생성 |
 | `npm run test:rust` | Rust 단위 테스트 실행 (`cargo test --manifest-path src-tauri/Cargo.toml`) |
+
+### macOS 설치 이미지 만들기
+
+DMG를 빌드할 때는 OpenSSL을 앱에 정적으로 링크합니다. 빌드할 Mac에 OpenSSL이 없다면 `brew install openssl`로 설치합니다.
+
+`npm run build:dmg`를 실행하면 `src-tauri/target/release/bundle/dmg/`에 DMG 파일이 생성됩니다. 이 명령은 로컬 테스트용으로 앱에 임시 서명하며 Apple 공증은 진행하지 않습니다.
 
 ## 테스트
 

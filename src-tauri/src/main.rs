@@ -863,7 +863,7 @@ fn main() {
             mac_shortcuts::finish_quit,
         ])
         .build(tauri::generate_context!())
-        .expect("Could not start DbGate");
+        .expect("Could not start DbGate.rs");
     #[cfg(target_os = "macos")]
     app.run(mac_shortcuts::on_event);
     #[cfg(not(target_os = "macos"))]

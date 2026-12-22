@@ -150,7 +150,7 @@ export function normalizeError(err, command, engine = 'postgres', lang = get(loc
         ? 'redis_command'
         : 'sql';
   let disconnected = isConnectCmd;
-  if (lower.includes('open this screen in the dbgate') || message.includes('데스크톱 앱에서')) {
+  if (message === t('en', 'app.desktopOnly') || message === t('ko', 'app.desktopOnly')) {
     kind = 'validation';
     disconnected = false;
   } else if (lower.includes('host key') || message.includes('호스트 키')) {

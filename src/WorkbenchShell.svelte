@@ -2385,7 +2385,10 @@
           <rect x="1" y="2" width="14" height="12" rx="2" /><path d="M6 2v12" />
         </svg>
       </button>
-      <span class="shell-brand">{t(lang, 'app.brand')}</span>
+      <span class="shell-brand">
+        <img src="./logo.png" alt="" width="23" height="23" draggable="false" />
+        <span>DbGate<span class="brand-suffix">.rs</span></span>
+      </span>
     </div>
 
     {#if sessions.length}
@@ -3052,9 +3055,15 @@
     justify-self: end;
   }
   .shell-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
     font-size: 13px;
     font-weight: 650;
     letter-spacing: -0.25px;
+  }
+  .brand-suffix {
+    color: #ff8647;
   }
   .add-conn,
   .lang-toggle,

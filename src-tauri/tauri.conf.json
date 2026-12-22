@@ -1,5 +1,5 @@
 {
-  "productName": "DbGate PostgreSQL",
+  "productName": "DbGate.rs",
   "identifier": "org.dbgate.postgres",
   "build": {
     "beforeBuildCommand": "npm run build:web",
@@ -9,7 +9,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "DbGate · PostgreSQL & Redis",
+        "title": "DbGate.rs · PostgreSQL & Redis",
         "width": 1160,
         "height": 780,
         "minWidth": 780,
@@ -21,6 +21,6 @@
     }
   },
   "bundle": {
-    "icon": ["icons/icon512-mac.png"]
+    "icon": ["icons/icon.icns", "icons/icon512-mac.png"]
   }
 }

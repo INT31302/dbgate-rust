@@ -11,6 +11,7 @@
     "start": "npm run build:web && cargo run --manifest-path src-tauri/Cargo.toml",
     "start:tauri": "npm run start",
     "build": "npm run build:web && cargo build --manifest-path src-tauri/Cargo.toml --release",
+    "build:dmg": "CI=true OPENSSL_STATIC=1 APPLE_SIGNING_IDENTITY=- tauri build --bundles dmg",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {
@@ -18,6 +19,7 @@
     "svelte": "^4.2.20"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "rolldown": "^1.2.13",
     "rollup-plugin-svelte": "^7.2.3"
   }
