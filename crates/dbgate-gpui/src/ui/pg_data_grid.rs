@@ -936,6 +936,7 @@ impl TableDelegate for PgGridDelegate {
 pub struct PgDataGridView {
     backend: Arc<dyn DbGateBackend>,
     connection_id: String,
+    expected_database: Option<String>,
     schema: String,
     table_name: String,
     kind: String,
@@ -992,6 +993,7 @@ impl PgDataGridView {
         Self::new_with_session_state(
             backend,
             connection_id,
+            None,
             schema,
             table_name,
             kind,
@@ -1007,6 +1009,7 @@ impl PgDataGridView {
     pub fn new_with_session_state(
         backend: Arc<dyn DbGateBackend>,
         connection_id: String,
+        expected_database: Option<String>,
         schema: String,
         table_name: String,
         kind: String,
@@ -1111,6 +1114,7 @@ impl PgDataGridView {
         let mut view = Self {
             backend,
             connection_id,
+            expected_database,
             schema,
             table_name,
             kind,
@@ -1404,6 +1408,7 @@ impl PgDataGridView {
         self.error_message = None;
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
+        let expected_db = self.expected_database.clone();
         let schema = self.schema.clone();
         let table = self.table_name.clone();
         let quick_filter = self.filter_input.read(cx).value().to_string();
@@ -1421,7 +1426,13 @@ impl PgDataGridView {
 
         let task = TokioBridge::spawn(cx, async move {
             backend
-                .pg_load_table_data(&conn_id, &schema, &table, opts)
+                .pg_load_table_data_in_database(
+                    &conn_id,
+                    expected_db.as_deref(),
+                    &schema,
+                    &table,
+                    opts,
+                )
                 .await
         });
 
@@ -1496,10 +1507,13 @@ impl PgDataGridView {
 
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
+        let expected_db = self.expected_database.clone();
         let schema = self.schema.clone();
         let table = self.table_name.clone();
         let task = TokioBridge::spawn(cx, async move {
-            backend.pg_get_ddl(&conn_id, &schema, &table).await
+            backend
+                .pg_get_ddl_in_database(&conn_id, expected_db.as_deref(), &schema, &table)
+                .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
@@ -2109,8 +2123,11 @@ impl PgDataGridView {
         let expected_gen = self.session_generation;
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
+        let expected_db = self.expected_database.clone();
         let task = TokioBridge::spawn(cx, async move {
-            backend.pg_apply_table_changes(&conn_id, changes).await
+            backend
+                .pg_apply_table_changes_in_database(&conn_id, expected_db.as_deref(), changes)
+                .await
         });
 
         cx.spawn_in(window, async move |this, cx| {

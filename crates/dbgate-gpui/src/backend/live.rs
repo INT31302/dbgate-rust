@@ -20,8 +20,6 @@ pub(crate) struct SessionMeta {
     pub profile_name: String,
     pub is_production: bool,
     pub accent_hex: u32,
-    pub expected_pg_database: Option<String>,
-    pub expected_redis_db: Option<i64>,
 }
 
 /// Production live backend wrapping [`dbgate_core::DbGateService`].
@@ -112,88 +110,105 @@ impl CoreBackend {
         }
     }
 
-    // Clean service-call boundaries for per-session expected DB enforcement.
+    // Service-call boundaries forwarding expected DB directly to DbGateService's
+    // lock-protected server-side database checks.
     async fn execute_in_service(
         &self,
         connection_id: &str,
-        _expected_database: Option<&str>,
+        expected_database: Option<&str>,
         sql: &str,
     ) -> BackendResult<QueryResult> {
-        self.service.execute(connection_id, sql).await
+        self.service
+            .execute_in_database(connection_id, expected_database, sql)
+            .await
     }
 
     async fn pg_get_ddl_in_service(
         &self,
         connection_id: &str,
-        _expected_database: Option<&str>,
+        expected_database: Option<&str>,
         schema: &str,
         table: &str,
     ) -> BackendResult<dbgate_core::PgDdlResponse> {
-        self.service.pg_get_ddl(connection_id, schema, table).await
+        self.service
+            .pg_get_ddl_in_database(connection_id, expected_database, schema, table)
+            .await
     }
 
     async fn pg_load_table_data_in_service(
         &self,
         connection_id: &str,
-        _expected_database: Option<&str>,
+        expected_database: Option<&str>,
         schema: &str,
         table: &str,
-        opts: &PgTableDataQueryOptions,
+        opts: PgTableDataQueryOptions,
     ) -> BackendResult<PgTableDataResponse> {
         self.service
-            .pg_load_table_data(connection_id, schema, table, opts)
+            .pg_load_table_data_in_database(connection_id, expected_database, schema, table, opts)
             .await
     }
 
     async fn pg_apply_table_changes_in_service(
         &self,
         connection_id: &str,
-        _expected_database: Option<&str>,
-        changes: &PgTableChangesInput,
+        expected_database: Option<&str>,
+        changes: PgTableChangesInput,
     ) -> BackendResult<PgApplyChangesResult> {
         self.service
-            .pg_apply_table_changes(connection_id, changes)
+            .pg_apply_table_changes_in_database(connection_id, expected_database, changes)
             .await
     }
 
     async fn redis_scan_in_service(
         &self,
         connection_id: &str,
-        _expected_db: Option<i64>,
+        expected_db: Option<i64>,
         pattern: Option<&str>,
         cursor: Option<u64>,
         count: Option<usize>,
     ) -> BackendResult<dbgate_core::RedisScanResponse> {
         self.service
-            .redis_scan(connection_id, pattern, cursor, count)
+            .redis_scan_in_db(
+                connection_id,
+                expected_db,
+                pattern.map(str::to_owned),
+                cursor,
+                count,
+            )
             .await
     }
 
     async fn redis_get_in_service(
         &self,
         connection_id: &str,
-        _expected_db: Option<i64>,
+        expected_db: Option<i64>,
         key: &str,
     ) -> BackendResult<RedisKeyPreview> {
-        self.service.redis_get(connection_id, key).await
+        self.service
+            .redis_get_in_db(connection_id, expected_db, key.to_owned())
+            .await
     }
 
     async fn redis_mutate_key_in_service(
         &self,
         connection_id: &str,
-        _expected_db: Option<i64>,
-        mutation: &RedisKeyMutationInput,
+        expected_db: Option<i64>,
+        mutation: RedisKeyMutationInput,
     ) -> BackendResult<RedisKeyPreview> {
-        self.service.redis_mutate_key(connection_id, mutation).await
+        self.service
+            .redis_mutate_key_in_db(connection_id, expected_db, mutation)
+            .await
     }
 
     async fn redis_execute_in_service(
         &self,
         connection_id: &str,
-        _expected_db: Option<i64>,
+        expected_db: Option<i64>,
         command: &str,
     ) -> BackendResult<RedisCommandResult> {
-        self.service.redis_execute(connection_id, command).await
+        self.service
+            .redis_execute_in_db(connection_id, expected_db, command.to_owned())
+            .await
     }
 }
 
@@ -475,7 +490,7 @@ pub(crate) fn convert_redis_command_result(
         truncated: result.truncated,
         truncation_reason: result.truncation_reason,
         command_count: result.command_count,
-        current_db: detect_redis_select_db(command),
+        current_db: Some(result.current_db),
         elapsed_ms,
     }
 }
@@ -606,17 +621,11 @@ impl DbGateBackend for CoreBackend {
         };
         let resp = self.service.connect(&input).await?;
         let app = appearance.unwrap_or_else(|| ProfileAppearance::default_for(engine));
-        let (expected_pg_database, expected_redis_db) = match &resp {
-            ConnectResponse::Postgres { info, .. } => (Some(info.database.clone()), None),
-            ConnectResponse::Redis { info, .. } => (None, Some(info.db)),
-        };
         let meta = SessionMeta {
             profile_id: None,
             profile_name: derive_connect_label(&resp, label.as_deref()),
             is_production: app.is_production,
             accent_hex: app.accent_hex,
-            expected_pg_database,
-            expected_redis_db,
         };
         let session = convert_connect_response(resp, &meta);
         self.session_meta
@@ -663,18 +672,12 @@ impl DbGateBackend for CoreBackend {
             .as_ref()
             .map(|p| p.name.clone())
             .unwrap_or_else(|| derive_connect_label(&resp, None));
-        let (expected_pg_database, expected_redis_db) = match &resp {
-            ConnectResponse::Postgres { info, .. } => (Some(info.database.clone()), None),
-            ConnectResponse::Redis { info, .. } => (None, Some(info.db)),
-        };
 
         let meta = SessionMeta {
             profile_id: Some(profile_id.to_owned()),
             profile_name,
             is_production: app.is_production,
             accent_hex: app.accent_hex,
-            expected_pg_database,
-            expected_redis_db,
         };
         let session = convert_connect_response(resp, &meta);
         self.session_meta
@@ -713,11 +716,7 @@ impl DbGateBackend for CoreBackend {
             ConnectResponse::Postgres { .. } => EngineKind::Postgres,
             ConnectResponse::Redis { .. } => EngineKind::Redis,
         };
-        let (expected_pg_database, expected_redis_db) = match &resp {
-            ConnectResponse::Postgres { info, .. } => (Some(info.database.clone()), None),
-            ConnectResponse::Redis { info, .. } => (None, Some(info.db)),
-        };
-        let mut meta = self
+        let meta = self
             .session_meta
             .read()
             .await
@@ -730,29 +729,24 @@ impl DbGateBackend for CoreBackend {
                     profile_name: derive_connect_label(&resp, None),
                     is_production: app.is_production,
                     accent_hex: app.accent_hex,
-                    expected_pg_database: None,
-                    expected_redis_db: None,
                 }
             });
-        meta.expected_pg_database = expected_pg_database;
-        meta.expected_redis_db = expected_redis_db;
-        self.session_meta
-            .write()
-            .await
-            .insert(connection_id.to_owned(), meta.clone());
         Ok(convert_connect_response(resp, &meta))
     }
 
     async fn execute(&self, connection_id: &str, sql: &str) -> BackendResult<PgQueryResult> {
+        self.execute_in_database(connection_id, None, sql).await
+    }
+
+    async fn execute_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+    ) -> BackendResult<PgQueryResult> {
         let started = Instant::now();
-        let expected_db = self
-            .session_meta
-            .read()
-            .await
-            .get(connection_id)
-            .and_then(|m| m.expected_pg_database.clone());
         let res = self
-            .execute_in_service(connection_id, expected_db.as_deref(), sql)
+            .execute_in_service(connection_id, expected_database, sql)
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let qr = res?;
@@ -765,15 +759,20 @@ impl DbGateBackend for CoreBackend {
         schema: &str,
         table: &str,
     ) -> BackendResult<PgDdl> {
-        let started = Instant::now();
-        let expected_db = self
-            .session_meta
-            .read()
+        self.pg_get_ddl_in_database(connection_id, None, schema, table)
             .await
-            .get(connection_id)
-            .and_then(|m| m.expected_pg_database.clone());
+    }
+
+    async fn pg_get_ddl_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> BackendResult<PgDdl> {
+        let started = Instant::now();
         let res = self
-            .pg_get_ddl_in_service(connection_id, expected_db.as_deref(), schema, table)
+            .pg_get_ddl_in_service(connection_id, expected_database, schema, table)
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let ddl = res?;
@@ -794,6 +793,18 @@ impl DbGateBackend for CoreBackend {
         table: &str,
         options: PgTableQueryOptions,
     ) -> BackendResult<PgTableData> {
+        self.pg_load_table_data_in_database(connection_id, None, schema, table, options)
+            .await
+    }
+
+    async fn pg_load_table_data_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        schema: &str,
+        table: &str,
+        options: PgTableQueryOptions,
+    ) -> BackendResult<PgTableData> {
         let started = Instant::now();
         let page_size = options.limit.unwrap_or(100).clamp(1, MAX_CORE_TABLE_LIMIT);
         let offset = options.offset.min(MAX_CORE_TABLE_LIMIT.saturating_sub(1));
@@ -805,19 +816,13 @@ impl DbGateBackend for CoreBackend {
             filters: options.filters,
             sort: options.sort,
         };
-        let expected_db = self
-            .session_meta
-            .read()
-            .await
-            .get(connection_id)
-            .and_then(|m| m.expected_pg_database.clone());
         let res = self
             .pg_load_table_data_in_service(
                 connection_id,
-                expected_db.as_deref(),
+                expected_database,
                 schema,
                 table,
-                &core_opts,
+                core_opts,
             )
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
@@ -835,15 +840,19 @@ impl DbGateBackend for CoreBackend {
         connection_id: &str,
         changes: PgTableChangesInput,
     ) -> BackendResult<PgApplyResult> {
-        let started = Instant::now();
-        let expected_db = self
-            .session_meta
-            .read()
+        self.pg_apply_table_changes_in_database(connection_id, None, changes)
             .await
-            .get(connection_id)
-            .and_then(|m| m.expected_pg_database.clone());
+    }
+
+    async fn pg_apply_table_changes_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        changes: PgTableChangesInput,
+    ) -> BackendResult<PgApplyResult> {
+        let started = Instant::now();
         let res = self
-            .pg_apply_table_changes_in_service(connection_id, expected_db.as_deref(), &changes)
+            .pg_apply_table_changes_in_service(connection_id, expected_database, changes)
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let applied = res?;
@@ -862,13 +871,19 @@ impl DbGateBackend for CoreBackend {
         cursor: Option<u64>,
         count: Option<usize>,
     ) -> BackendResult<RedisScanPage> {
-        let started = Instant::now();
-        let expected_db = self
-            .session_meta
-            .read()
+        self.redis_scan_in_db(connection_id, None, pattern, cursor, count)
             .await
-            .get(connection_id)
-            .and_then(|m| m.expected_redis_db);
+    }
+
+    async fn redis_scan_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        pattern: Option<&str>,
+        cursor: Option<u64>,
+        count: Option<usize>,
+    ) -> BackendResult<RedisScanPage> {
+        let started = Instant::now();
         let res = self
             .redis_scan_in_service(connection_id, expected_db, pattern, cursor, count)
             .await;
@@ -892,13 +907,16 @@ impl DbGateBackend for CoreBackend {
     }
 
     async fn redis_get(&self, connection_id: &str, key: &str) -> BackendResult<RedisKeyDetail> {
+        self.redis_get_in_db(connection_id, None, key).await
+    }
+
+    async fn redis_get_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        key: &str,
+    ) -> BackendResult<RedisKeyDetail> {
         let started = Instant::now();
-        let expected_db = self
-            .session_meta
-            .read()
-            .await
-            .get(connection_id)
-            .and_then(|m| m.expected_redis_db);
         let res = self
             .redis_get_in_service(connection_id, expected_db, key)
             .await;
@@ -915,15 +933,19 @@ impl DbGateBackend for CoreBackend {
         connection_id: &str,
         mutation: RedisKeyMutationInput,
     ) -> BackendResult<RedisKeyDetail> {
-        let started = Instant::now();
-        let expected_db = self
-            .session_meta
-            .read()
+        self.redis_mutate_key_in_db(connection_id, None, mutation)
             .await
-            .get(connection_id)
-            .and_then(|m| m.expected_redis_db);
+    }
+
+    async fn redis_mutate_key_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        mutation: RedisKeyMutationInput,
+    ) -> BackendResult<RedisKeyDetail> {
+        let started = Instant::now();
         let res = self
-            .redis_mutate_key_in_service(connection_id, expected_db, &mutation)
+            .redis_mutate_key_in_service(connection_id, expected_db, mutation)
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let preview = res?;
@@ -938,26 +960,26 @@ impl DbGateBackend for CoreBackend {
         connection_id: &str,
         command: &str,
     ) -> BackendResult<RedisCommandOutput> {
+        self.redis_execute_in_db(connection_id, None, command).await
+    }
+
+    async fn redis_execute_in_db(
+        &self,
+        connection_id: &str,
+        expected_db: Option<i64>,
+        command: &str,
+    ) -> BackendResult<RedisCommandOutput> {
         let started = Instant::now();
-        let expected_db = self
-            .session_meta
-            .read()
-            .await
-            .get(connection_id)
-            .and_then(|m| m.expected_redis_db);
         let res = self
             .redis_execute_in_service(connection_id, expected_db, command)
             .await;
         self.prune_if_disconnected(connection_id, &res).await;
         let output = res?;
-        let converted =
-            convert_redis_command_result(command, output, started.elapsed().as_millis() as u64);
-        if let Some(next_db) = converted.current_db
-            && let Some(meta) = self.session_meta.write().await.get_mut(connection_id)
-        {
-            meta.expected_redis_db = Some(next_db);
-        }
-        Ok(converted)
+        Ok(convert_redis_command_result(
+            command,
+            output,
+            started.elapsed().as_millis() as u64,
+        ))
     }
 }
 
@@ -1142,12 +1164,14 @@ mod tests {
                 truncated: false,
                 truncation_reason: None,
                 command_count: 1,
+                current_db: 0,
             },
             2,
         );
         assert_eq!(cmd.command, "PING");
         assert_eq!(cmd.kind, RedisValueKind::Simple);
         assert_eq!(cmd.text, "PONG");
+        assert_eq!(cmd.current_db, Some(0));
 
         let auth_cmd = convert_redis_command_result(
             "AUTH default s3cr3t\nSELECT 4",
@@ -1160,6 +1184,7 @@ mod tests {
                 truncated: false,
                 truncation_reason: None,
                 command_count: 2,
+                current_db: 4,
             },
             3,
         );

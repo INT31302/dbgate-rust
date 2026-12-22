@@ -897,6 +897,10 @@ impl WorkbenchApp {
         let cid = session.connection_id().to_string();
         let engine = session.engine();
         let profile_id = session.profile_id().map(str::to_owned);
+        let pg_database = match &session {
+            ConnectSession::Postgres { info, .. } => Some(info.database.clone()),
+            ConnectSession::Redis { .. } => None,
+        };
         let target_label = format!("{} / {}", session.profile_name(), session.db_label());
         let is_prod = session.is_production();
         let session_gen = self.bump_session_generation(&cid);
@@ -913,9 +917,17 @@ impl WorkbenchApp {
                 {
                     tab.connection_id = cid.clone();
                     let next_cid = cid.clone();
+                    let next_db = pg_database.clone();
                     let next_label = target_label.clone();
                     editor.update(cx, |ed, cx| {
-                        ed.reconnect_to_session(next_cid, next_label, is_prod, session_gen, cx);
+                        ed.reconnect_to_session(
+                            next_cid,
+                            next_db,
+                            next_label,
+                            is_prod,
+                            session_gen,
+                            cx,
+                        );
                     });
                 }
             }
@@ -965,14 +977,17 @@ impl WorkbenchApp {
                             format!("{} / {}", session.profile_name(), session.db_label());
                         let is_prod = session.is_production();
                         match &session {
-                            ConnectSession::Postgres { .. } => {
+                            ConnectSession::Postgres { info, .. } => {
+                                let next_database = Some(info.database.clone());
                                 for tab in &app.tabs {
                                     if tab.connection_id == connection_id
                                         && let WorkTabContent::PgSql(ref editor) = tab.content
                                     {
                                         let next_label = label.clone();
+                                        let next_db = next_database.clone();
                                         editor.update(cx, |ed, cx| {
                                             ed.on_database_switched(
+                                                next_db,
                                                 next_label,
                                                 is_prod,
                                                 settled_gen,
@@ -1306,11 +1321,18 @@ impl WorkbenchApp {
             return existing.id.clone();
         }
         let id = self.next_id("pg-data");
-        let profile_id = self
+        let (profile_id, expected_database) = self
             .sessions
             .iter()
             .find(|s| s.connection_id() == connection_id)
-            .and_then(|s| s.profile_id().map(str::to_owned));
+            .map(|s| {
+                let db = match s {
+                    ConnectSession::Postgres { info, .. } => Some(info.database.clone()),
+                    ConnectSession::Redis { .. } => None,
+                };
+                (s.profile_id().map(str::to_owned), db)
+            })
+            .unwrap_or((None, None));
         let backend = self.backend.clone();
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
@@ -1318,6 +1340,7 @@ impl WorkbenchApp {
             PgDataGridView::new_with_session_state(
                 backend,
                 connection_id.to_string(),
+                expected_database,
                 schema.to_string(),
                 table.to_string(),
                 kind.to_string(),
@@ -1366,18 +1389,23 @@ impl WorkbenchApp {
             .count()
             + 1;
         let id = self.next_id("pg-sql");
-        let (profile_id, target_label, is_prod) = self
+        let (profile_id, expected_database, target_label, is_prod) = self
             .sessions
             .iter()
             .find(|s| s.connection_id() == connection_id)
             .map(|s| {
+                let db = match s {
+                    ConnectSession::Postgres { info, .. } => Some(info.database.clone()),
+                    ConnectSession::Redis { .. } => None,
+                };
                 (
                     s.profile_id().map(str::to_owned),
+                    db,
                     format!("{} / {}", s.profile_name(), s.db_label()),
                     s.is_production(),
                 )
             })
-            .unwrap_or_else(|| (None, "Postgres".into(), false));
+            .unwrap_or_else(|| (None, None, "Postgres".into(), false));
 
         let backend = self.backend.clone();
         let switching = self.switching_connections.contains(connection_id);
@@ -1386,6 +1414,7 @@ impl WorkbenchApp {
             PgSqlEditorView::new_with_session_state(
                 backend,
                 connection_id.to_string(),
+                expected_database,
                 target_label,
                 is_prod,
                 switching,
@@ -1543,7 +1572,9 @@ impl WorkbenchApp {
                     let backend = this.backend.clone();
                     let cid_bg = connection_id.clone();
                     let task = TokioBridge::spawn(cx, async move {
-                        backend.redis_scan(&cid_bg, None, Some(0), Some(200)).await
+                        backend
+                            .redis_scan_in_db(&cid_bg, Some(db), None, Some(0), Some(200))
+                            .await
                     });
                     cx.spawn_in(window, async move |this, cx| {
                         if let Ok(page) = task.await {

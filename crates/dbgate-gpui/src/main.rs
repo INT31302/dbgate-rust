@@ -589,6 +589,7 @@ mod tests {
                 truncated: false,
                 truncation_reason: None,
                 command_count: 1,
+                current_db: 0,
             },
             PgTableChangesInput {
                 schema: "s".into(),

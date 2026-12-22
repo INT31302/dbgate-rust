@@ -466,12 +466,29 @@ pub trait DbGateBackend: Send + Sync + 'static {
 
     // --- PostgreSQL ---
     async fn execute(&self, connection_id: &str, sql: &str) -> BackendResult<PgQueryResult>;
+    async fn execute_in_database(
+        &self,
+        connection_id: &str,
+        _expected_database: Option<&str>,
+        sql: &str,
+    ) -> BackendResult<PgQueryResult> {
+        self.execute(connection_id, sql).await
+    }
     async fn pg_get_ddl(
         &self,
         connection_id: &str,
         schema: &str,
         table: &str,
     ) -> BackendResult<PgDdl>;
+    async fn pg_get_ddl_in_database(
+        &self,
+        connection_id: &str,
+        _expected_database: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> BackendResult<PgDdl> {
+        self.pg_get_ddl(connection_id, schema, table).await
+    }
     async fn pg_load_table_data(
         &self,
         connection_id: &str,
@@ -479,11 +496,30 @@ pub trait DbGateBackend: Send + Sync + 'static {
         table: &str,
         options: PgTableQueryOptions,
     ) -> BackendResult<PgTableData>;
+    async fn pg_load_table_data_in_database(
+        &self,
+        connection_id: &str,
+        _expected_database: Option<&str>,
+        schema: &str,
+        table: &str,
+        options: PgTableQueryOptions,
+    ) -> BackendResult<PgTableData> {
+        self.pg_load_table_data(connection_id, schema, table, options)
+            .await
+    }
     async fn pg_apply_table_changes(
         &self,
         connection_id: &str,
         changes: PgTableChangesInput,
     ) -> BackendResult<PgApplyResult>;
+    async fn pg_apply_table_changes_in_database(
+        &self,
+        connection_id: &str,
+        _expected_database: Option<&str>,
+        changes: PgTableChangesInput,
+    ) -> BackendResult<PgApplyResult> {
+        self.pg_apply_table_changes(connection_id, changes).await
+    }
 
     // --- Redis ---
     async fn redis_scan(
@@ -493,17 +529,51 @@ pub trait DbGateBackend: Send + Sync + 'static {
         cursor: Option<u64>,
         count: Option<usize>,
     ) -> BackendResult<RedisScanPage>;
+    async fn redis_scan_in_db(
+        &self,
+        connection_id: &str,
+        _expected_db: Option<i64>,
+        pattern: Option<&str>,
+        cursor: Option<u64>,
+        count: Option<usize>,
+    ) -> BackendResult<RedisScanPage> {
+        self.redis_scan(connection_id, pattern, cursor, count).await
+    }
     async fn redis_get(&self, connection_id: &str, key: &str) -> BackendResult<RedisKeyDetail>;
+    async fn redis_get_in_db(
+        &self,
+        connection_id: &str,
+        _expected_db: Option<i64>,
+        key: &str,
+    ) -> BackendResult<RedisKeyDetail> {
+        self.redis_get(connection_id, key).await
+    }
     async fn redis_mutate_key(
         &self,
         connection_id: &str,
         mutation: RedisKeyMutationInput,
     ) -> BackendResult<RedisKeyDetail>;
+    async fn redis_mutate_key_in_db(
+        &self,
+        connection_id: &str,
+        _expected_db: Option<i64>,
+        mutation: RedisKeyMutationInput,
+    ) -> BackendResult<RedisKeyDetail> {
+        self.redis_mutate_key(connection_id, mutation).await
+    }
     async fn redis_execute(
         &self,
         connection_id: &str,
         command: &str,
     ) -> BackendResult<RedisCommandOutput>;
+    async fn redis_execute_in_db(
+        &self,
+        connection_id: &str,
+        _expected_db: Option<i64>,
+        command: &str,
+    ) -> BackendResult<RedisCommandOutput> {
+        self.redis_execute(connection_id, command).await
+    }
 }
 
 pub fn format_ttl_short(ttl: Option<i64>) -> String {

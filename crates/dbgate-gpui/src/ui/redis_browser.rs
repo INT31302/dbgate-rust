@@ -444,7 +444,9 @@ impl RedisBrowserView {
 
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
-        let task = TokioBridge::spawn(cx, async move { backend.redis_get(&conn_id, &key).await });
+        let task = TokioBridge::spawn(cx, async move {
+            backend.redis_get_in_db(&conn_id, Some(expected_db), &key).await
+        });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
@@ -545,7 +547,7 @@ impl RedisBrowserView {
 
         let task = TokioBridge::spawn(cx, async move {
             backend
-                .redis_scan(&conn_id, pattern.as_deref(), cursor, count)
+                .redis_scan_in_db(&conn_id, Some(expected_db), pattern.as_deref(), cursor, count)
                 .await
         });
 
@@ -728,7 +730,9 @@ impl RedisBrowserView {
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
         let task = TokioBridge::spawn(cx, async move {
-            backend.redis_mutate_key(&conn_id, mutation).await
+            backend
+                .redis_mutate_key_in_db(&conn_id, Some(expected_db), mutation)
+                .await
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -777,11 +781,15 @@ impl RedisBrowserView {
         self.console_seq = self.console_seq.wrapping_add(1);
         let req_seq = self.console_seq;
         let expected_gen = self.session_generation;
+        let expected_db = self.current_db;
         let executed_cmd = cmd.clone();
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
-        let task =
-            TokioBridge::spawn(cx, async move { backend.redis_execute(&conn_id, &cmd).await });
+        let task = TokioBridge::spawn(cx, async move {
+            backend
+                .redis_execute_in_db(&conn_id, Some(expected_db), &cmd)
+                .await
+        });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;

@@ -589,6 +589,179 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(reloaded.rows[3].cells[2].as_deref(), Some("기본 메모"));
     assert_eq!(reloaded.rows[3].cells[4].as_deref(), Some("true"));
 
+    // 7b. Stable PK edit key across reverse sort: edit row A -> reverse sort -> delete row B
+    // must update A's PK and delete B's PK (never colliding on positional index).
+    let asc_view = backend
+        .pg_load_table_data_in_database(
+            &conn_id,
+            Some(&pg.database),
+            &schema,
+            "orders live",
+            PgTableQueryOptions {
+                limit: Some(20),
+                offset: 0,
+                quick_filter: None,
+                filters: vec![],
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let row_a = asc_view.rows[0].clone(); // PK id=1
+    let row_a_key = stable_row_edit_key(&row_a);
+    assert_eq!(row_a.row_id, "pk:1:1");
+
+    let mut rev_snapshots = HashMap::new();
+    rev_snapshots.insert(row_a_key.clone(), row_a.clone());
+    let mut rev_updates: BTreeMap<String, BTreeMap<String, PgCellValue>> = BTreeMap::new();
+    rev_updates.entry(row_a_key.clone()).or_default().insert(
+        "memo".into(),
+        PgCellValue::Value {
+            value: "역정렬 후 PK A 보존 수정".into(),
+        },
+    );
+
+    let desc_view = backend
+        .pg_load_table_data_in_database(
+            &conn_id,
+            Some(&pg.database),
+            &schema,
+            "orders live",
+            PgTableQueryOptions {
+                limit: Some(20),
+                offset: 0,
+                quick_filter: None,
+                filters: vec![],
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Desc,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let row_b = desc_view.rows[0].clone(); // PK id=5 at index 0 after reverse sort
+    let row_b_key = stable_row_edit_key(&row_b);
+    assert_ne!(row_a_key, row_b_key);
+    assert_eq!(row_b.row_id, "pk:1:5");
+
+    rev_snapshots.insert(row_b_key.clone(), row_b.clone());
+    let mut rev_deletes = HashSet::new();
+    rev_deletes.insert(row_b_key);
+
+    let rev_raw = build_pg_table_changes_input(
+        &schema,
+        "orders live",
+        desc_view.identity_mode,
+        &desc_view.columns,
+        &desc_view.rows,
+        &rev_snapshots,
+        &rev_updates,
+        &rev_deletes,
+        &[],
+    );
+    let rev_norm = validate_and_normalize_table_changes(&desc_view.columns, &rev_raw).unwrap();
+    let rev_applied = backend
+        .pg_apply_table_changes_in_database(&conn_id, Some(&pg.database), rev_norm)
+        .await
+        .unwrap();
+    assert_eq!(rev_applied.updated, 1);
+    assert_eq!(rev_applied.deleted, 1);
+
+    let after_rev = backend
+        .pg_load_table_data_in_database(
+            &conn_id,
+            Some(&pg.database),
+            &schema,
+            "orders live",
+            PgTableQueryOptions {
+                limit: Some(20),
+                offset: 0,
+                quick_filter: None,
+                filters: vec![],
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let remaining_ids: Vec<&str> = after_rev
+        .rows
+        .iter()
+        .filter_map(|r| r.cells[0].as_deref())
+        .collect();
+    assert_eq!(remaining_ids, vec!["1", "3", "4"]);
+    assert_eq!(
+        after_rev.rows[0].cells[2].as_deref(),
+        Some("역정렬 후 PK A 보존 수정")
+    );
+
+    // 7c. Server-side stale expected_database guards reject mismatched PG calls without disconnecting
+    let stale_db = "__stale_other_database__";
+    let stale_exec = backend
+        .execute_in_database(&conn_id, Some(stale_db), "SELECT 1")
+        .await
+        .unwrap_err();
+    assert_eq!(stale_exec.kind, ErrorKind::Validation);
+    assert!(!stale_exec.disconnected);
+
+    let stale_ddl = backend
+        .pg_get_ddl_in_database(&conn_id, Some(stale_db), &schema, "orders live")
+        .await
+        .unwrap_err();
+    assert_eq!(stale_ddl.kind, ErrorKind::Validation);
+    assert!(!stale_ddl.disconnected);
+
+    let stale_load = backend
+        .pg_load_table_data_in_database(
+            &conn_id,
+            Some(stale_db),
+            &schema,
+            "orders live",
+            PgTableQueryOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_load.kind, ErrorKind::Validation);
+    assert!(!stale_load.disconnected);
+
+    let stale_apply = backend
+        .pg_apply_table_changes_in_database(
+            &conn_id,
+            Some(stale_db),
+            PgTableChangesInput {
+                schema: schema.clone(),
+                name: "orders live".into(),
+                identity_mode: PgIdentityMode::PrimaryKey,
+                inserts: vec![],
+                updates: vec![],
+                deletes: vec![PgDeleteRowInput {
+                    identity: after_rev.rows[0].identity.clone(),
+                    expected_cells: HashMap::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_apply.kind, ErrorKind::Validation);
+    assert!(!stale_apply.disconnected);
+
+    // Confirm session is still healthy and row id=1 was NOT deleted by the rejected stale apply
+    let verify_still_intact = backend
+        .execute_in_database(
+            &conn_id,
+            Some(&pg.database),
+            &format!("SELECT COUNT(*) FROM \"{schema}\".\"orders live\""),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_still_intact.result.rows[0][0].as_deref(), Some("3"));
+
     // 8. Optimistic concurrency conflict rejection on ctid table
     let no_pk = backend
         .pg_load_table_data(
@@ -1011,11 +1184,70 @@ async fn live_core_backend_redis_end_to_end() {
         .unwrap();
     assert!(!z_rm.exists);
 
-    // switch_database DB 0 -> DB 1 -> DB 0
+    // switch_database DB 0 -> DB 1 + stale expected_db rejection + console SELECT authoritative current_db
     let db1 = backend.switch_database(&conn_id, "1").await.unwrap();
     assert_eq!(db1.db_label(), "db1");
+
+    // Stale expected_db=Some(0) while active DB is 1 must be rejected server-side without disconnecting
+    let stale_scan = backend
+        .redis_scan_in_db(&conn_id, Some(0), None, Some(0), Some(10))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_scan.kind, ErrorKind::Validation);
+    assert!(!stale_scan.disconnected);
+
+    let stale_get = backend
+        .redis_get_in_db(&conn_id, Some(0), &k_str)
+        .await
+        .unwrap_err();
+    assert_eq!(stale_get.kind, ErrorKind::Validation);
+    assert!(!stale_get.disconnected);
+
+    let stale_mut = backend
+        .redis_mutate_key_in_db(
+            &conn_id,
+            Some(0),
+            RedisKeyMutationInput::StringSet {
+                key: format!("{prefix}:stale_should_not_write"),
+                value: "blocked".into(),
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_mut.kind, ErrorKind::Validation);
+    assert!(!stale_mut.disconnected);
+
+    let stale_exec = backend
+        .redis_execute_in_db(&conn_id, Some(0), "PING")
+        .await
+        .unwrap_err();
+    assert_eq!(stale_exec.kind, ErrorKind::Validation);
+    assert!(!stale_exec.disconnected);
+
     let db0 = backend.switch_database(&conn_id, "0").await.unwrap();
     assert_eq!(db0.db_label(), "db0");
+
+    // Console SELECT 1 reports authoritative current_db: Some(1)
+    let select1 = backend
+        .redis_execute_in_db(&conn_id, Some(0), "SELECT 1")
+        .await
+        .unwrap();
+    assert_eq!(select1.current_db, Some(1));
+
+    // Discarded MULTI/SELECT 2/DISCARD must NOT change authoritative current_db
+    let discarded = backend
+        .redis_execute_in_db(&conn_id, Some(1), "MULTI\nSELECT 2\nDISCARD")
+        .await
+        .unwrap();
+    assert_eq!(discarded.current_db, Some(1));
+
+    // Switch back to DB 0 via console SELECT 0
+    let select0 = backend
+        .redis_execute_in_db(&conn_id, Some(1), "SELECT 0")
+        .await
+        .unwrap();
+    assert_eq!(select0.current_db, Some(0));
 
     // 5. Cleanup keys, delete profile, disconnect
     let mut del_cmd = format!("DEL {k_str} {k_hash} {k_list} {k_set} {k_zset}");

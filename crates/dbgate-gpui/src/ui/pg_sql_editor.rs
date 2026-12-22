@@ -253,6 +253,7 @@ pub fn run_korean_ime_sequence(
 pub struct PgSqlEditorView {
     backend: Arc<dyn DbGateBackend>,
     connection_id: String,
+    expected_database: Option<String>,
     target_label: String,
     is_production: bool,
     sql_input: Entity<EditorState>,
@@ -287,6 +288,7 @@ impl PgSqlEditorView {
         Self::new_with_session_state(
             backend,
             connection_id,
+            None,
             target_label,
             is_production,
             false,
@@ -300,6 +302,7 @@ impl PgSqlEditorView {
     pub fn new_with_session_state(
         backend: Arc<dyn DbGateBackend>,
         connection_id: String,
+        expected_database: Option<String>,
         target_label: String,
         is_production: bool,
         initial_db_switching: bool,
@@ -334,6 +337,7 @@ impl PgSqlEditorView {
         let mut view = Self {
             backend,
             connection_id,
+            expected_database,
             target_label,
             is_production,
             sql_input,
@@ -421,11 +425,13 @@ impl PgSqlEditorView {
 
     pub fn on_database_switched(
         &mut self,
+        expected_database: Option<String>,
         target_label: String,
         is_production: bool,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
+        self.expected_database = expected_database;
         self.target_label = target_label;
         self.is_production = is_production;
         self.session_generation = generation;
@@ -444,7 +450,8 @@ impl PgSqlEditorView {
         cx: &mut Context<Self>,
     ) {
         let next_gen = self.session_generation.wrapping_add(1);
-        self.on_database_switched(target_label, is_production, next_gen, cx);
+        let current_expected = self.expected_database.clone();
+        self.on_database_switched(current_expected, target_label, is_production, next_gen, cx);
     }
 
     /// Marks the editor disconnected without destroying the user's SQL buffer.
@@ -460,12 +467,14 @@ impl PgSqlEditorView {
     pub fn reconnect_to_session(
         &mut self,
         connection_id: String,
+        expected_database: Option<String>,
         target_label: String,
         is_production: bool,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
         self.connection_id = connection_id;
+        self.expected_database = expected_database;
         self.target_label = target_label;
         self.is_production = is_production;
         self.disconnected = false;
@@ -508,7 +517,12 @@ impl PgSqlEditorView {
 
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
-        let task = TokioBridge::spawn(cx, async move { backend.execute(&conn_id, &sql).await });
+        let expected_db = self.expected_database.clone();
+        let task = TokioBridge::spawn(cx, async move {
+            backend
+                .execute_in_database(&conn_id, expected_db.as_deref(), &sql)
+                .await
+        });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
