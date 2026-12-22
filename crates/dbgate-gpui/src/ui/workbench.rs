@@ -3360,6 +3360,50 @@ impl WorkbenchApp {
                         }
                     }
                 }
+                RedisBrowserEvent::KeyMutated {
+                    connection_id,
+                    db,
+                    key,
+                    exists,
+                    key_type,
+                    ttl_seconds,
+                    generation,
+                } => {
+                    if this.current_session_generation(&connection_id) == generation {
+                        let mut updated = false;
+                        if let Some(ConnectSession::Redis {
+                            info,
+                            keys: sess_keys,
+                            ..
+                        }) = this
+                            .sessions
+                            .iter_mut()
+                            .find(|s| s.connection_id() == connection_id)
+                            && info.db == db
+                        {
+                            if !exists {
+                                let prev_len = sess_keys.len();
+                                sess_keys.retain(|entry| entry.key != key);
+                                let removed = prev_len.saturating_sub(sess_keys.len()) as u64;
+                                if removed > 0 {
+                                    info.db_size = info.db_size.saturating_sub(removed);
+                                    updated = true;
+                                }
+                            } else if let Some(entry) =
+                                sess_keys.iter_mut().find(|entry| entry.key == key)
+                                && (entry.key_type != key_type || entry.ttl_seconds != ttl_seconds)
+                            {
+                                entry.key_type = key_type;
+                                entry.ttl_seconds = ttl_seconds;
+                                updated = true;
+                            }
+                        }
+                        if updated {
+                            this.sync_sidebar_sessions(cx);
+                            cx.notify();
+                        }
+                    }
+                }
             },
         ));
         self.tabs.push(WorkTab {

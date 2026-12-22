@@ -78,6 +78,15 @@ pub enum RedisBrowserEvent {
         db: i64,
         generation: u64,
     },
+    KeyMutated {
+        connection_id: String,
+        db: i64,
+        key: String,
+        exists: bool,
+        key_type: RedisKeyType,
+        ttl_seconds: Option<i64>,
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -490,6 +499,23 @@ impl RedisBrowserView {
 
     pub fn keys(&self) -> &[RedisKeyEntry] {
         &self.keys
+    }
+
+    pub fn total_db_keys(&self) -> u64 {
+        self.total_db_keys
+    }
+
+    pub fn shows_non_string_draft_recovery(&self, cx: &App) -> bool {
+        if self.key_detail.is_some() || self.loading_detail {
+            return false;
+        }
+        let has_string_draft = self.has_unsaved_string_draft(cx);
+        let shows_string_recovery =
+            has_string_draft || (!self.disconnected && self.loaded_string_value.is_some());
+        if shows_string_recovery {
+            return false;
+        }
+        self.has_unsaved_ttl_draft(cx) || self.has_unsaved_collection_draft(cx)
     }
 
     pub fn selected_key(&self) -> Option<&str> {
@@ -1788,6 +1814,15 @@ impl RedisBrowserView {
                         }
                         match (outcome.preview, outcome.reload_error) {
                             (Some(detail), None) => {
+                                cx.emit(RedisBrowserEvent::KeyMutated {
+                                    connection_id: view.connection_id.clone(),
+                                    db: view.current_db,
+                                    key: detail.key.clone(),
+                                    exists: detail.exists,
+                                    key_type: detail.key_type.clone(),
+                                    ttl_seconds: detail.ttl_seconds,
+                                    generation: view.session_generation,
+                                });
                                 view.status_notice = Some(notice.to_string());
                                 view.error_message = None;
                                 view.apply_loaded_detail(
@@ -2265,6 +2300,7 @@ impl RedisBrowserView {
         let Some(detail) = self.key_detail.clone() else {
             let has_string_draft = self.has_unsaved_string_draft(cx);
             let has_ttl_draft = self.has_unsaved_ttl_draft(cx);
+            let has_collection_draft = self.has_unsaved_collection_draft(cx);
             if !self.loading_detail
                 && (has_string_draft
                     || (!self.disconnected && self.loaded_string_value.is_some()))
@@ -2415,7 +2451,7 @@ impl RedisBrowserView {
                     )
                     .into_any_element();
             }
-            if !self.loading_detail && has_ttl_draft {
+            if !self.loading_detail && (has_ttl_draft || has_collection_draft) {
                 let key_label = self
                     .selected_key
                     .clone()
@@ -2434,19 +2470,32 @@ impl RedisBrowserView {
                     .filter(|v| !v.is_empty())
                     .map(|v| format!("{v}초"))
                     .unwrap_or_else(|| "만료 없음".to_string());
+                let badge_label = match (has_ttl_draft, has_collection_draft) {
+                    (true, false) => "미저장 TTL 초안",
+                    (false, true) => "미저장 컬렉션 초안",
+                    _ => "미저장 초안",
+                };
+                let draft_subject = match (has_ttl_draft, has_collection_draft) {
+                    (true, false) => "TTL 초안",
+                    (false, true) => "컬렉션 입력 초안",
+                    _ => "TTL 및 컬렉션 입력 초안",
+                };
                 let notice_text = if self.disconnected {
-                    "상세 재조회 중 연결이 끊어졌습니다. 서버 저장은 차단되어 있으며, 입력 중이던 TTL 초안을 확인하거나 폐기할 수 있습니다."
-                        .to_string()
+                    format!(
+                        "상세 재조회 중 연결이 끊어졌습니다. 서버 저장은 차단되어 있으며, 입력 중이던 {draft_subject}을 확인하거나 폐기할 수 있습니다."
+                    )
                 } else {
                     self.string_draft_recovery_notice
                         .clone()
                         .unwrap_or_else(|| {
-                            "상세 재조회에 실패하여 서버 저장(SET/TTL)이 차단되어 있습니다. 입력 중이던 TTL 초안을 확인한 뒤 새로고침하거나 초안을 폐기하세요."
-                                .to_string()
+                            format!(
+                                "상세 재조회에 실패하여 서버 저장이 차단되어 있습니다. 입력 중이던 {draft_subject}을 확인한 뒤 새로고침하거나 초안을 폐기하세요."
+                            )
                         })
                 };
-                let has_collection_draft = self.has_unsaved_collection_draft(cx);
                 let (draft_field, draft_value) = self.collection_draft_inputs(cx);
+                let editing_hash = self.editing_hash_field.clone();
+                let editing_list = self.editing_list_index;
 
                 return v_flex()
                     .size_full()
@@ -2484,7 +2533,7 @@ impl RedisBrowserView {
                                             .text_color(palette.dirty_fg)
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("미저장 TTL 초안"),
+                                            .child(badge_label),
                                     ),
                             )
                             .child(
@@ -2492,7 +2541,7 @@ impl RedisBrowserView {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        Button::new("redis-ttl-recovery-discard-draft")
+                                        Button::new("redis-draft-recovery-discard-draft")
                                             .label("초안 폐기")
                                             .xsmall()
                                             .ghost()
@@ -2502,7 +2551,7 @@ impl RedisBrowserView {
                                             })),
                                     )
                                     .child(
-                                        Button::new("refresh-redis-ttl-recovery")
+                                        Button::new("refresh-redis-draft-recovery")
                                             .label("새로고침")
                                             .xsmall()
                                             .disabled(
@@ -2531,36 +2580,38 @@ impl RedisBrowserView {
                         v_flex()
                             .p_4()
                             .gap_2()
-                            .child(
-                                v_flex()
-                                    .w(px(440.))
-                                    .p_3()
-                                    .gap_1p5()
-                                    .rounded(px(8.))
-                                    .bg(palette.panel)
-                                    .border_1()
-                                    .border_color(palette.dirty_border)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.dirty_fg)
-                                            .child("보존된 TTL 입력값"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_sm()
-                                            .text_color(palette.text)
-                                            .child(format!("입력 TTL: {ttl_display}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child(format!("기존 TTL: {loaded_ttl_display}")),
-                                    ),
-                            )
+                            .when(has_ttl_draft, |wrap| {
+                                wrap.child(
+                                    v_flex()
+                                        .w(px(440.))
+                                        .p_3()
+                                        .gap_1p5()
+                                        .rounded(px(8.))
+                                        .bg(palette.panel)
+                                        .border_1()
+                                        .border_color(palette.dirty_border)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.dirty_fg)
+                                                .child("보존된 TTL 입력값"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_sm()
+                                                .text_color(palette.text)
+                                                .child(format!("입력 TTL: {ttl_display}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(format!("기존 TTL: {loaded_ttl_display}")),
+                                        ),
+                                )
+                            })
                             .when(has_collection_draft, |wrap| {
                                 wrap.child(
                                     v_flex()
@@ -2578,6 +2629,26 @@ impl RedisBrowserView {
                                                 .text_color(palette.dirty_fg)
                                                 .child("보존된 컬렉션 입력 초안"),
                                         )
+                                        .when_some(editing_hash, |card, field| {
+                                            card.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_secondary)
+                                                    .child(format!(
+                                                        "편집 중이던 Hash 필드: {field}"
+                                                    )),
+                                            )
+                                        })
+                                        .when_some(editing_list, |card, ix| {
+                                            card.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_secondary)
+                                                    .child(format!(
+                                                        "편집 중이던 List 인덱스: [{ix}]"
+                                                    )),
+                                            )
+                                        })
                                         .when(!draft_field.is_empty(), |card| {
                                             card.child(
                                                 div()

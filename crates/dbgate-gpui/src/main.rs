@@ -10148,4 +10148,512 @@ mod tests {
         assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
         assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
     }
+
+    #[gpui::test]
+    fn redis_mutation_while_search_filter_active_updates_sidebar_and_object_finder_immediately(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::{
+            ConnectSession, RedisKeyDetail, RedisKeyType, RedisValuePayload,
+        };
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().is_empty()
+                || wb.read(cx).redis_views()[0].read(cx).is_loading()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Seed a single-member Set matching "session:*" and sync healthy unfiltered Sidebar keys.
+        vcx.update(|_, cx| {
+            TokioBridge::global(cx).handle().block_on(async {
+                harness
+                    .inner
+                    .seed_redis_set("session:ephemeral:set", vec!["only_member".into()])
+                    .await;
+            });
+        });
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.scan_keys(true, window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading()
+                || !wb
+                    .read(cx)
+                    .collect_finder_items("session:ephemeral:set")
+                    .iter()
+                    .any(|item| item.connection_id == "conn-prof-cache-redis")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let (db_size_before, sidebar_has_set_before, sidebar_stale_before) = vcx.update(|_, cx| {
+            wb.read(cx)
+                .sidebar_sessions(cx)
+                .into_iter()
+                .find_map(|s| match s {
+                    ConnectSession::Redis {
+                        connection_id,
+                        info,
+                        keys,
+                        keys_stale,
+                        ..
+                    } if connection_id == "conn-prof-cache-redis" => Some((
+                        info.db_size,
+                        keys.iter().any(|k| k.key == "session:ephemeral:set"),
+                        keys_stale,
+                    )),
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert!(sidebar_has_set_before);
+        assert!(!sidebar_stale_before);
+        assert!(db_size_before > 1);
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).total_db_keys()),
+            db_size_before
+        );
+
+        // Activate a narrow search filter ("session:*") while shared Sidebar/Object Finder keys stay healthy.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_pattern("session:*", window, cx);
+                v.scan_keys(true, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| {
+            let keys = view.read(cx).keys();
+            !keys.is_empty() && keys.iter().all(|k| k.key.starts_with("session:"))
+        }));
+
+        // Select "session:ephemeral:set" and delete its last member (SREM -> exists == false).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_key("session:ephemeral:set".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "session:ephemeral:set")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.submit_set_remove("only_member".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating() || view.read(cx).is_loading())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_some_and(|d| !d.exists)));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).total_db_keys()),
+            db_size_before - 1
+        );
+        // Browser tab stays filtered to "session:*".
+        assert!(vcx.update(|_, cx| {
+            let keys = view.read(cx).keys();
+            !keys.is_empty()
+                && keys.iter().all(|k| k.key.starts_with("session:"))
+                && keys.iter().all(|k| k.key != "session:ephemeral:set")
+        }));
+
+        // Sidebar and Workbench session IMMEDIATELY drop the deleted key and decrement db_size,
+        // while preserving all other unfiltered keys (such as "rate:api:checkout").
+        let (wb_db_size, wb_has_deleted, wb_has_other, wb_stale) = vcx.update(|_, cx| {
+            wb.read(cx)
+                .sessions()
+                .iter()
+                .find_map(|s| match s {
+                    ConnectSession::Redis {
+                        connection_id,
+                        info,
+                        keys,
+                        keys_stale,
+                        ..
+                    } if connection_id == "conn-prof-cache-redis" => Some((
+                        info.db_size,
+                        keys.iter().any(|k| k.key == "session:ephemeral:set"),
+                        keys.iter().any(|k| k.key == "rate:api:checkout"),
+                        *keys_stale,
+                    )),
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert_eq!(wb_db_size, db_size_before - 1);
+        assert!(!wb_has_deleted);
+        assert!(wb_has_other);
+        assert!(!wb_stale);
+
+        let (sb_db_size, sb_has_deleted, sb_has_other, sb_stale) = vcx.update(|_, cx| {
+            wb.read(cx)
+                .sidebar_sessions(cx)
+                .into_iter()
+                .find_map(|s| match s {
+                    ConnectSession::Redis {
+                        connection_id,
+                        info,
+                        keys,
+                        keys_stale,
+                        ..
+                    } if connection_id == "conn-prof-cache-redis" => Some((
+                        info.db_size,
+                        keys.iter().any(|k| k.key == "session:ephemeral:set"),
+                        keys.iter().any(|k| k.key == "rate:api:checkout"),
+                        keys_stale,
+                    )),
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert_eq!(sb_db_size, db_size_before - 1);
+        assert!(!sb_has_deleted);
+        assert!(sb_has_other);
+        assert!(!sb_stale);
+
+        // Object Finder immediately excludes the deleted key while keeping other keys.
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .collect_finder_items("session:ephemeral:set")
+                .is_empty()
+        }));
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .collect_finder_items("rate:api:checkout")
+                .iter()
+                .any(|item| item.connection_id == "conn-prof-cache-redis")
+        }));
+
+        // In-place TTL and key_type updates on an existing key also sync to Sidebar & Object Finder
+        // while the search filter stays active.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_key("session:user:1042".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "session:user:1042")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        *harness.redis_mutate_preview_override_next.lock().unwrap() = Some(RedisKeyDetail {
+            key: "session:user:1042".into(),
+            exists: true,
+            key_type: RedisKeyType::Set,
+            ttl_seconds: Some(777),
+            total_length: 1,
+            truncated: false,
+            truncation_reason: None,
+            payload: RedisValuePayload::Set(vec!["updated_member".into()]),
+            elapsed_ms: 1,
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("session:user:1042".into(), 777, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating() || view.read(cx).is_loading())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let sb_entry = vcx.update(|_, cx| {
+            wb.read(cx)
+                .sidebar_sessions(cx)
+                .into_iter()
+                .find_map(|s| match s {
+                    ConnectSession::Redis {
+                        connection_id,
+                        keys,
+                        ..
+                    } if connection_id == "conn-prof-cache-redis" => {
+                        keys.into_iter().find(|k| k.key == "session:user:1042")
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        });
+        assert_eq!(sb_entry.key_type, RedisKeyType::Set);
+        assert_eq!(sb_entry.ttl_seconds, Some(777));
+
+        let finder_entry = vcx.update(|_, cx| {
+            wb.read(cx)
+                .collect_finder_items("session:user:1042")
+                .into_iter()
+                .find(|item| item.connection_id == "conn-prof-cache-redis")
+                .unwrap()
+        });
+        assert_eq!(finder_entry.badge, "SET");
+    }
+
+    #[gpui::test]
+    fn redis_collection_only_draft_recovery_renders_headlessly_and_discards_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::RedisValuePayload;
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::PendingRedisLocalAction;
+        use dbgate_gpui::ui::workbench::PendingGuardAction;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let redis_tab_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_browser_tab_for_connection(
+                    "conn-prof-cache-redis",
+                    Some("session:user:1042".into()),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "session:user:1042")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let first_hash_field = vcx.update(|_, cx| match &view.read(cx).key_detail().unwrap().payload {
+            RedisValuePayload::Hash(entries) => entries[0].0.clone(),
+            other => panic!("expected Hash key detail, got {other:?}"),
+        });
+
+        // 1. Non-disconnecting reload failure with ONLY collection inputs present (no TTL/string draft).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(Some("draft_field"), Some("draft_value"), window, cx);
+            });
+        });
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_collection_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).shows_non_string_draft_recovery(cx)));
+
+        *harness.redis_mutate_reload_error_next.lock().unwrap() = Some(CommandError::redis_command(
+            Some("NOPERM".into()),
+            "NOPERM hgetall denied after hdel",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.submit_hash_delete(first_hash_field, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(!vcx.update(|_, cx| view.read(cx).is_disconnected()));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_collection_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+        assert!(vcx.update(|_, cx| view.read(cx).shows_non_string_draft_recovery(cx)));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            ("draft_field".into(), "draft_value".into())
+        );
+
+        // Refresh and close guards protect the collection-only recovery draft until discarded.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.request_refresh(window, cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).pending_local_action().cloned()),
+            Some(PendingRedisLocalAction::Refresh)
+        );
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| v.cancel_pending_local_action(cx));
+        });
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(app.request_close_tab(&redis_tab_id, cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::CloseTab {
+                        tab_id: redis_tab_id.clone()
+                    })
+                );
+                app.cancel_pending_guard(cx);
+            });
+        });
+
+        // Discarding clears the collection draft and exits recovery cleanly.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.discard_draft(window, cx));
+            window.refresh();
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            (String::new(), String::new())
+        );
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_collection_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).shows_non_string_draft_recovery(cx)));
+
+        // Refresh now restores the Hash key detail cleanly.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.request_refresh(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail() || view.read(cx).key_detail().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 2. Disconnecting reload failure with ONLY collection inputs present keeps the tab open,
+        //    renders the collection-only recovery UI headlessly, and discards cleanly.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(
+                    Some("offline_field"),
+                    Some("offline_value"),
+                    window,
+                    cx,
+                );
+            });
+        });
+        *harness.redis_mutate_reload_error_next.lock().unwrap() = Some(
+            CommandError::connection_closed(None, "connection dropped during detail reload"),
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_ttl("session:user:1042".into(), 300, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating() || !view.read(cx).is_disconnected())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+
+        assert!(vcx.update(|_, cx| wb.read(cx).open_tab_ids().contains(&redis_tab_id)));
+        assert!(vcx.update(|_, cx| view.read(cx).is_disconnected()));
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_collection_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).shows_non_string_draft_recovery(cx)));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            ("offline_field".into(), "offline_value".into())
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.discard_draft(window, cx));
+            window.refresh();
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            (String::new(), String::new())
+        );
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_collection_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).shows_non_string_draft_recovery(cx)));
+
+        // Closing the disconnected tab now succeeds immediately without confirmation.
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(!app.request_close_tab(&redis_tab_id, cx));
+            });
+        });
+        assert!(vcx.update(|_, cx| !wb.read(cx).open_tab_ids().contains(&redis_tab_id)));
+    }
 }
