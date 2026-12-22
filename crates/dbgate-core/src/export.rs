@@ -747,9 +747,9 @@ fn format_identity_setval_sql(
         "WITH __dbgate_seq AS (SELECT seqrelid, seqstart, seqincrement, seqmin, seqmax, seqcycle FROM pg_catalog.pg_sequence WHERE seqrelid = pg_get_serial_sequence('{target_lit}', '{col_lit}')::regclass), \
 __dbgate_occ AS (SELECT DISTINCT __dbgate_src.x FROM __dbgate_seq CROSS JOIN LATERAL (SELECT {table_bigint} AS x FROM {target} AS __dbgate_tbl WHERE __dbgate_tbl.{quoted_col} IS NOT NULL AND {table_pred}{batch_union}) AS __dbgate_src), \
 __dbgate_tail AS (SELECT CASE WHEN __dbgate_seq.seqincrement > 0 THEN MAX(__dbgate_occ.x) ELSE MIN(__dbgate_occ.x) END AS tail_val FROM __dbgate_seq JOIN __dbgate_occ ON TRUE GROUP BY __dbgate_seq.seqincrement), \
-__dbgate_cands AS (SELECT __dbgate_raw.prio, __dbgate_raw.g AS g FROM __dbgate_seq CROSS JOIN (SELECT 1 AS prio, (__dbgate_tail.tail_val::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE UNION ALL SELECT 2 AS prio, __dbgate_seq.seqstart::numeric AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE UNION ALL SELECT 2 AS prio, (CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqmax END)::numeric AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE WHERE __dbgate_seq.seqcycle UNION ALL SELECT 2 AS prio, (__dbgate_occ.x::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq CROSS JOIN __dbgate_occ) AS __dbgate_raw WHERE __dbgate_raw.g BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_seq.seqmax::numeric), \
+__dbgate_cands AS (SELECT __dbgate_raw.prio, __dbgate_raw.g AS g FROM __dbgate_seq CROSS JOIN (SELECT 1 AS prio, (__dbgate_tail.tail_val::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE UNION ALL SELECT 2 AS prio, __dbgate_seq.seqstart::numeric AS g FROM __dbgate_seq UNION ALL SELECT 3 AS prio, (CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqmax END)::numeric AS g FROM __dbgate_seq WHERE __dbgate_seq.seqcycle UNION ALL SELECT 3 AS prio, (__dbgate_occ.x::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq CROSS JOIN __dbgate_occ) AS __dbgate_raw WHERE __dbgate_raw.g BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_seq.seqmax::numeric), \
 __dbgate_pick AS (SELECT CASE WHEN __dbgate_cands.g BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_seq.seqmax::numeric THEN __dbgate_cands.g::bigint END AS next_val FROM __dbgate_seq CROSS JOIN __dbgate_cands WHERE NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_eq WHERE __dbgate_eq.x::numeric = __dbgate_cands.g) ORDER BY __dbgate_cands.prio ASC, CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_cands.g ELSE -__dbgate_cands.g END ASC LIMIT 1) \
-SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), COALESCE((SELECT next_val FROM __dbgate_pick), __dbgate_tail.tail_val), (SELECT next_val FROM __dbgate_pick) IS NULL) FROM __dbgate_tail;"
+SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), COALESCE((SELECT next_val FROM __dbgate_pick), (SELECT tail_val FROM __dbgate_tail), __dbgate_seq.seqstart), (SELECT next_val FROM __dbgate_pick) IS NULL) FROM __dbgate_seq;"
     )
 }
 
@@ -2247,7 +2247,7 @@ mod tests {
         assert!(asc_zero.contains("CROSS JOIN LATERAL"));
         assert!(asc_zero.contains("__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqstart AND __dbgate_seq.seqmax"));
         assert!(asc_zero.contains("MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0"));
-        assert!(asc_zero.contains("COALESCE((SELECT next_val FROM __dbgate_pick), __dbgate_tail.tail_val), (SELECT next_val FROM __dbgate_pick) IS NULL"));
+        assert!(asc_zero.contains("COALESCE((SELECT next_val FROM __dbgate_pick), (SELECT tail_val FROM __dbgate_tail), __dbgate_seq.seqstart), (SELECT next_val FROM __dbgate_pick) IS NULL) FROM __dbgate_seq;"));
         assert!(!asc_zero.contains("LEAST("));
         assert!(!asc_zero.contains("GREATEST("));
 
@@ -2813,12 +2813,18 @@ mod tests {
         // Terminal values are retained in __dbgate_occ (never dropped by val + inc <= seqmax filter)
         assert!(!sql_single.contains("__dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric <= __dbgate_seq.seqmax::numeric"));
         assert!(!sql_single.contains("__dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric >= __dbgate_seq.seqmin::numeric"));
-        // Exact single-slot selection (no multi-slot window scan) and fallback to tail_val with is_called = true
+        // Candidate priorities: prio 1 = tail + inc, prio 2 = seqstart (driven from __dbgate_seq),
+        // prio 3 = cycle wrap / occ + inc
+        assert!(sql_single.contains(
+            "SELECT 1 AS prio, (__dbgate_tail.tail_val::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE UNION ALL SELECT 2 AS prio, __dbgate_seq.seqstart::numeric AS g FROM __dbgate_seq UNION ALL SELECT 3 AS prio, (CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqmax END)::numeric AS g FROM __dbgate_seq WHERE __dbgate_seq.seqcycle UNION ALL SELECT 3 AS prio, (__dbgate_occ.x::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq CROSS JOIN __dbgate_occ"
+        ));
+        // Exact single-slot selection (no multi-slot window scan), driven from __dbgate_seq so empty __dbgate_occ
+        // resets exhausted sequences to seqstart while exhausted tables fall back to tail_val with is_called = true
         assert!(sql_single.contains(
             "WHERE NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_eq WHERE __dbgate_eq.x::numeric = __dbgate_cands.g) ORDER BY __dbgate_cands.prio ASC, CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_cands.g ELSE -__dbgate_cands.g END ASC LIMIT 1"
         ));
         assert!(sql_single.contains(
-            "SELECT setval(pg_get_serial_sequence('\"public\".\"stepped\"', 'id'), COALESCE((SELECT next_val FROM __dbgate_pick), __dbgate_tail.tail_val), (SELECT next_val FROM __dbgate_pick) IS NULL) FROM __dbgate_tail;"
+            "SELECT setval(pg_get_serial_sequence('\"public\".\"stepped\"', 'id'), COALESCE((SELECT next_val FROM __dbgate_pick), (SELECT tail_val FROM __dbgate_tail), __dbgate_seq.seqstart), (SELECT next_val FROM __dbgate_pick) IS NULL) FROM __dbgate_seq;"
         ));
         assert!(!sql_single.contains("DIV("));
 

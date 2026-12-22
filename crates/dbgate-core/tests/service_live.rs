@@ -3689,6 +3689,7 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
                CREATE TABLE "{schema}".win_asc_dst3 (LIKE "{schema}".win_asc_src INCLUDING ALL);
                CREATE TABLE "{schema}".win_asc_dst4 (LIKE "{schema}".win_asc_src INCLUDING ALL);
                CREATE TABLE "{schema}".win_asc_dst5 (LIKE "{schema}".win_asc_src INCLUDING ALL);
+               CREATE TABLE "{schema}".win_asc_dst6 (LIKE "{schema}".win_asc_src INCLUDING ALL);
 
                CREATE TABLE "{schema}".win_desc_src (
                  id integer GENERATED ALWAYS AS IDENTITY (START WITH -1 INCREMENT BY -2 MINVALUE -10 MAXVALUE -1 NO CYCLE) PRIMARY KEY,
@@ -3698,6 +3699,7 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
                CREATE TABLE "{schema}".win_desc_dst2 (LIKE "{schema}".win_desc_src INCLUDING ALL);
                CREATE TABLE "{schema}".win_desc_dst3 (LIKE "{schema}".win_desc_src INCLUDING ALL);
                CREATE TABLE "{schema}".win_desc_dst4 (LIKE "{schema}".win_desc_src INCLUDING ALL);
+               CREATE TABLE "{schema}".win_desc_dst5 (LIKE "{schema}".win_desc_src INCLUDING ALL);
 
                CREATE TABLE "{schema}".cycle_asc_src (
                  id integer GENERATED ALWAYS AS IDENTITY (CYCLE START WITH 6 MINVALUE 1 MAXVALUE 10 INCREMENT BY 2) PRIMARY KEY,
@@ -3961,6 +3963,66 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
+    // 1f. Exhausted sequence after TRUNCATE without RESTART IDENTITY, then restore unreachable explicit 2
+    //     + DEFAULT + subsequent plain INSERT -> resets cleanly to seqstart and yields [1, 2, 3]
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"INSERT INTO "{schema}".win_asc_dst6 (label) VALUES ('s1'), ('s2'), ('s3'), ('s4'), ('s5');"#
+        ),
+    )
+    .await
+    .unwrap();
+    let asc_trunc_exhausted = svc
+        .execute(
+            &conn_id,
+            &format!(r#"INSERT INTO "{schema}".win_asc_dst6 (label) VALUES ('overflow');"#),
+        )
+        .await
+        .expect_err("ascending sequence must be exhausted before TRUNCATE");
+    assert_eq!(asc_trunc_exhausted.kind, ErrorKind::Sql);
+    assert_eq!(asc_trunc_exhausted.code.as_deref(), Some("2200H"));
+    svc.execute(
+        &conn_id,
+        &format!(r#"TRUNCATE TABLE "{schema}".win_asc_dst6;"#),
+    )
+    .await
+    .unwrap();
+    let asc_trunc_unreach_sql = export_pg_table_cells(
+        &win_asc_meta,
+        &[
+            vec![SqlExportCell::Value("2".into()), SqlExportCell::Value("u2".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"win_asc_src\""),
+        &format!("\"{schema}\".\"win_asc_dst6\""),
+    );
+    svc.execute(&conn_id, &asc_trunc_unreach_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".win_asc_dst6 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let asc_trunc_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".win_asc_dst6 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_trunc_rows.rows,
+        vec![
+            vec![Some("1".into()), Some("def".into())],
+            vec![Some("2".into()), Some("u2".into())],
+            vec![Some("3".into()), Some("post".into())],
+        ]
+    );
+
     // ------------------------------------------------------------------
     // 2. Descending START -1 INCREMENT -2 MINVALUE -10 MAXVALUE -1 NO CYCLE
     // ------------------------------------------------------------------
@@ -4145,6 +4207,68 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
             vec![Some("-9".into()), Some("e9".into())],
             vec![Some("-5".into()), Some("post".into())],
             vec![Some("-3".into()), Some("e3".into())],
+            vec![Some("-1".into()), Some("def".into())],
+        ]
+    );
+
+    // 2e. Exhausted descending sequence after TRUNCATE without RESTART IDENTITY, then restore unreachable
+    //     explicit -2 + DEFAULT + subsequent plain INSERT -> resets cleanly to seqstart and yields [-3, -2, -1]
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"INSERT INTO "{schema}".win_desc_dst5 (label) VALUES ('s1'), ('s2'), ('s3'), ('s4'), ('s5');"#
+        ),
+    )
+    .await
+    .unwrap();
+    let desc_trunc_exhausted = svc
+        .execute(
+            &conn_id,
+            &format!(r#"INSERT INTO "{schema}".win_desc_dst5 (label) VALUES ('overflow');"#),
+        )
+        .await
+        .expect_err("descending sequence must be exhausted before TRUNCATE");
+    assert_eq!(desc_trunc_exhausted.kind, ErrorKind::Sql);
+    assert_eq!(desc_trunc_exhausted.code.as_deref(), Some("2200H"));
+    svc.execute(
+        &conn_id,
+        &format!(r#"TRUNCATE TABLE "{schema}".win_desc_dst5;"#),
+    )
+    .await
+    .unwrap();
+    let desc_trunc_unreach_sql = export_pg_table_cells(
+        &win_desc_meta,
+        &[
+            vec![SqlExportCell::Value("-2".into()), SqlExportCell::Value("u2".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"win_desc_src\""),
+        &format!("\"{schema}\".\"win_desc_dst5\""),
+    );
+    svc.execute(&conn_id, &desc_trunc_unreach_sql)
+        .await
+        .unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".win_desc_dst5 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let desc_trunc_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".win_desc_dst5 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_trunc_rows.rows,
+        vec![
+            vec![Some("-3".into()), Some("post".into())],
+            vec![Some("-2".into()), Some("u2".into())],
             vec![Some("-1".into()), Some("def".into())],
         ]
     );
