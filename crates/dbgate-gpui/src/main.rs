@@ -9843,7 +9843,9 @@ mod tests {
     fn redis_ttl_draft_tracking_across_mutation_reload_failures_and_non_ttl_writes(
         cx: &mut gpui::TestAppContext,
     ) {
+        use dbgate_gpui::backend::{RedisKeyDetail, RedisKeyType, RedisValuePayload};
         use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::PendingRedisLocalAction;
         use dbgate_gpui::ui::workbench::PendingGuardAction;
 
         cx.executor().allow_parking();
@@ -9984,7 +9986,120 @@ mod tests {
         assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
         assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "888");
 
-        // 4. Unsubmitted TTL edit ALSO survives a non-TTL mutation whose detail reload disconnects!
+        // 4. StringSet returning `exists == false` with a residual TTL draft enters TTL recovery
+        //    mode instead of silently wiping the TTL draft, blocking writes until discard/refresh.
+        *harness.redis_mutate_preview_override_next.lock().unwrap() = Some(RedisKeyDetail {
+            key: "rate:api:checkout".into(),
+            exists: false,
+            key_type: RedisKeyType::Other("none".into()),
+            ttl_seconds: None,
+            total_length: 0,
+            truncated: false,
+            truncation_reason: None,
+            payload: RedisValuePayload::String {
+                value: String::new(),
+                is_binary: false,
+            },
+            elapsed_ms: 1,
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_string_editor_text("string-saved-before-key-expired", window, cx);
+                v.submit_string_save(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating() || view.read(cx).is_loading())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_string_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "888");
+        assert!(vcx.update(|_, cx| {
+            view.read(cx)
+                .string_draft_recovery_notice()
+                .is_some_and(|n| n.contains("만료되었거나 존재하지 않습니다"))
+        }));
+        assert!(vcx.update(|_, cx| {
+            view.read(cx)
+                .error_message()
+                .is_some_and(|m| m.contains("만료되었거나 존재하지 않습니다"))
+        }));
+
+        // Server writes remain blocked while TTL draft recovery mode is active.
+        let mutate_calls_before = harness
+            .redis_mutate_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.submit_string_save(window, cx);
+                v.apply_ttl("rate:api:checkout".into(), 888, window, cx);
+            });
+        });
+        assert!(!vcx.update(|_, cx| view.read(cx).is_mutating()));
+        vcx.run_until_parked();
+        assert_eq!(
+            harness
+                .redis_mutate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            mutate_calls_before
+        );
+
+        // Refresh and close-tab guards protect the preserved TTL draft until discarded.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.request_refresh(window, cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).pending_local_action().cloned()),
+            Some(PendingRedisLocalAction::Refresh)
+        );
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| v.cancel_pending_local_action(cx));
+        });
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(app.request_close_tab(&redis_tab_id, cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&PendingGuardAction::CloseTab {
+                        tab_id: redis_tab_id.clone()
+                    })
+                );
+                app.cancel_pending_guard(cx);
+            });
+        });
+
+        // Discarding clears the TTL draft, recovery notice, and error banner, allowing refresh.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.discard_draft(window, cx));
+        });
+        assert_eq!(vcx.update(|_, cx| view.read(cx).ttl_input_text(cx)), "");
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_ttl_draft(cx)));
+        assert!(!vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+        assert!(vcx.update(|_, cx| view.read(cx).string_draft_recovery_notice().is_none()));
+        assert!(vcx.update(|_, cx| view.read(cx).error_message().is_none()));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.request_refresh(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail() || view.read(cx).key_detail().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 5. Unsubmitted TTL edit ALSO survives a non-TTL mutation whose detail reload disconnects!
         *harness.redis_mutate_reload_error_next.lock().unwrap() = Some(
             CommandError::connection_closed(None, "connection dropped after StringSet"),
         );

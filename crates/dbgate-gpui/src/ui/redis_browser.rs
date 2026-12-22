@@ -1246,6 +1246,7 @@ impl RedisBrowserView {
         cx: &mut Context<Self>,
     ) {
         let keep_string_draft = preserve_string_draft && self.has_unsaved_string_draft(cx);
+        let keep_ttl_draft = preserve_ttl_draft && self.has_unsaved_ttl_draft(cx);
         let is_editable_string = detail.exists
             && !detail.truncated
             && matches!(
@@ -1295,6 +1296,17 @@ impl RedisBrowserView {
             self.error_message = Some(recovery_notice);
             return;
         }
+        if keep_ttl_draft && !detail.exists {
+            let recovery_notice = "변경 후 재조회한 키가 만료되었거나 존재하지 않습니다. 입력 중이던 미저장 TTL 초안은 안전하게 보존되었으며, 새로고침하거나 초안을 폐기하기 전까지 서버 저장(SET/TTL)이 차단됩니다.".to_string();
+            self.key_detail = None;
+            self.loaded_string_value = None;
+            self.editing_hash_field = None;
+            self.editing_list_index = None;
+            self.status_notice = None;
+            self.string_draft_recovery_notice = Some(recovery_notice.clone());
+            self.error_message = Some(recovery_notice);
+            return;
+        }
         self.string_draft_recovery_notice = None;
         if detail.exists {
             let ttl_str = detail
@@ -1302,7 +1314,6 @@ impl RedisBrowserView {
                 .filter(|t| *t > 0)
                 .map(|t| t.to_string())
                 .unwrap_or_default();
-            let keep_ttl_draft = preserve_ttl_draft && self.has_unsaved_ttl_draft(cx);
             self.loaded_ttl_value = Some(ttl_str.clone());
             if !keep_ttl_draft {
                 self.ttl_input.update(cx, |input, cx| {
@@ -2425,9 +2436,17 @@ impl RedisBrowserView {
                     .unwrap_or_else(|| "만료 없음".to_string());
                 let notice_text = if self.disconnected {
                     "상세 재조회 중 연결이 끊어졌습니다. 서버 저장은 차단되어 있으며, 입력 중이던 TTL 초안을 확인하거나 폐기할 수 있습니다."
+                        .to_string()
                 } else {
-                    "상세 재조회에 실패하여 서버 저장(SET/TTL)이 차단되어 있습니다. 입력 중이던 TTL 초안을 확인한 뒤 새로고침하거나 초안을 폐기하세요."
+                    self.string_draft_recovery_notice
+                        .clone()
+                        .unwrap_or_else(|| {
+                            "상세 재조회에 실패하여 서버 저장(SET/TTL)이 차단되어 있습니다. 입력 중이던 TTL 초안을 확인한 뒤 새로고침하거나 초안을 폐기하세요."
+                                .to_string()
+                        })
                 };
+                let has_collection_draft = self.has_unsaved_collection_draft(cx);
+                let (draft_field, draft_value) = self.collection_draft_inputs(cx);
 
                 return v_flex()
                     .size_full()
@@ -2541,7 +2560,48 @@ impl RedisBrowserView {
                                             .text_color(palette.text_muted)
                                             .child(format!("기존 TTL: {loaded_ttl_display}")),
                                     ),
-                            ),
+                            )
+                            .when(has_collection_draft, |wrap| {
+                                wrap.child(
+                                    v_flex()
+                                        .w(px(440.))
+                                        .p_3()
+                                        .gap_1p5()
+                                        .rounded(px(8.))
+                                        .bg(palette.panel)
+                                        .border_1()
+                                        .border_color(palette.dirty_border)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.dirty_fg)
+                                                .child("보존된 컬렉션 입력 초안"),
+                                        )
+                                        .when(!draft_field.is_empty(), |card| {
+                                            card.child(
+                                                div()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_xs()
+                                                    .text_color(palette.text)
+                                                    .child(format!("필드/점수: {draft_field}")),
+                                            )
+                                        })
+                                        .when(!draft_value.is_empty(), |card| {
+                                            card.child(
+                                                div()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_xs()
+                                                    .text_color(palette.text)
+                                                    .child(format!("값/멤버: {draft_value}")),
+                                            )
+                                        }),
+                                )
+                            }),
                     )
                     .into_any_element();
             }
