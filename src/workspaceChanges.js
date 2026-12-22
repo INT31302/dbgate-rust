@@ -12,6 +12,16 @@ export function pgChanges(tab) {
   return buildPgTableChangesInput(tab.tableData, tab.stagedUpdates, tab.stagedDeletes, tab.stagedInserts);
 }
 
+export const DETACHED_REDIS_DRAFT_KEYS = [
+  'detachedHashEditField',
+  'detachedHashEditValue',
+  'detachedListEditValue',
+  'detachedZsetEditMember',
+  'detachedZsetEditScore',
+];
+
+const DETACHED_REDIS_DRAFT_KEY_SET = new Set(DETACHED_REDIS_DRAFT_KEYS);
+
 export function initialRedisValues(preview) {
   return {
     ttlDraft: preview?.ttlSeconds > 0 ? String(preview.ttlSeconds) : '',
@@ -21,15 +31,20 @@ export function initialRedisValues(preview) {
     editingHashField: null,
     hashEditField: '',
     hashEditValue: '',
+    detachedHashEditField: '',
+    detachedHashEditValue: '',
     listNewValue: '',
     listPushPosition: 'tail',
     editingListIndex: null,
     listEditValue: '',
+    detachedListEditValue: '',
     setNewMember: '',
     zsetNewMember: '',
     zsetNewScore: '',
     editingZsetMember: null,
     zsetEditScore: '',
+    detachedZsetEditMember: '',
+    detachedZsetEditScore: '',
   };
 }
 
@@ -58,6 +73,56 @@ const STALE_REDIS_POSITIONAL_KEYS = [
   'zsetEditScore',
 ];
 
+function hasNonEmptyDraftText(value) {
+  return value !== undefined && value !== null && String(value) !== '';
+}
+
+function detachHashEdit(draft) {
+  const hasActiveTarget = draft.editingHashField !== null && draft.editingHashField !== undefined;
+  const field = hasActiveTarget
+    ? draft.hashEditField !== undefined
+      ? draft.hashEditField
+      : draft.editingHashField
+    : undefined;
+  const value = draft.hashEditValue;
+  delete draft.editingHashField;
+  delete draft.hashEditField;
+  delete draft.hashEditValue;
+  if (!hasActiveTarget) return;
+  if (hasNonEmptyDraftText(field) || hasNonEmptyDraftText(value)) {
+    delete draft.detachedHashEditField;
+    delete draft.detachedHashEditValue;
+    if (hasNonEmptyDraftText(field)) draft.detachedHashEditField = String(field);
+    if (hasNonEmptyDraftText(value)) draft.detachedHashEditValue = String(value);
+  }
+}
+
+function detachListEdit(draft) {
+  const hasActiveTarget = draft.editingListIndex !== null && draft.editingListIndex !== undefined;
+  const value = draft.listEditValue;
+  delete draft.editingListIndex;
+  delete draft.listEditValue;
+  if (!hasActiveTarget) return;
+  if (hasNonEmptyDraftText(value)) {
+    draft.detachedListEditValue = String(value);
+  }
+}
+
+function detachZsetEdit(draft) {
+  const hasActiveTarget = draft.editingZsetMember !== null && draft.editingZsetMember !== undefined;
+  const member = draft.editingZsetMember;
+  const score = draft.zsetEditScore;
+  delete draft.editingZsetMember;
+  delete draft.zsetEditScore;
+  if (!hasActiveTarget) return;
+  if (hasNonEmptyDraftText(member) || hasNonEmptyDraftText(score)) {
+    delete draft.detachedZsetEditMember;
+    delete draft.detachedZsetEditScore;
+    if (hasNonEmptyDraftText(member)) draft.detachedZsetEditMember = String(member);
+    if (hasNonEmptyDraftText(score)) draft.detachedZsetEditScore = String(score);
+  }
+}
+
 export function remainingRedisDraft(tab, input, preview) {
   if (!tab?.redisDraft) return null;
   const draft = { ...tab.redisDraft };
@@ -68,23 +133,26 @@ export function remainingRedisDraft(tab, input, preview) {
       ? ['editingHashField', 'hashEditField', 'hashEditValue']
       : ['hashNewField', 'hashNewValue'],
     list_set: ['editingListIndex', 'listEditValue'],
-    list_push: ['listNewValue', 'listPushPosition', 'editingListIndex', 'listEditValue'],
+    list_push: ['listNewValue', 'listPushPosition'],
     set_add: ['setNewMember'],
     zset_add: input?.editing
       ? ['editingZsetMember', 'zsetEditScore']
       : ['zsetNewMember', 'zsetNewScore'],
   };
   for (const key of clear[input?.op] || []) delete draft[key];
+  if (input?.op === 'list_push' && draft.editingListIndex !== null && draft.editingListIndex !== undefined) {
+    detachListEdit(draft);
+  }
   if (input?.op === 'hash_delete' && draft.editingHashField === input.field) {
-    delete draft.editingHashField;
-    delete draft.hashEditField;
-    delete draft.hashEditValue;
+    detachHashEdit(draft);
   }
   if (input?.op === 'zset_remove' && draft.editingZsetMember === input.member) {
-    delete draft.editingZsetMember;
-    delete draft.zsetEditScore;
+    detachZsetEdit(draft);
   }
   if (preview === null || preview === undefined) {
+    detachListEdit(draft);
+    detachHashEdit(draft);
+    detachZsetEdit(draft);
     for (const key of STALE_REDIS_POSITIONAL_KEYS) delete draft[key];
     return Object.keys(draft).length ? draft : null;
   }
@@ -101,11 +169,16 @@ const PRESERVED_REDIS_DRAFT_FIELDS = [
   { key: 'ttlDraft', labelKey: 'redis.preservedDraftField.ttlDraft' },
   { key: 'hashNewField', labelKey: 'redis.preservedDraftField.hashNewField' },
   { key: 'hashNewValue', labelKey: 'redis.preservedDraftField.hashNewValue' },
+  { key: 'detachedHashEditField', labelKey: 'redis.preservedDraftField.detachedHashEditField' },
+  { key: 'detachedHashEditValue', labelKey: 'redis.preservedDraftField.detachedHashEditValue' },
   { key: 'listNewValue', labelKey: 'redis.preservedDraftField.listNewValue' },
   { key: 'listPushPosition', labelKey: 'redis.preservedDraftField.listPushPosition' },
+  { key: 'detachedListEditValue', labelKey: 'redis.preservedDraftField.detachedListEditValue' },
   { key: 'setNewMember', labelKey: 'redis.preservedDraftField.setNewMember' },
   { key: 'zsetNewMember', labelKey: 'redis.preservedDraftField.zsetNewMember' },
   { key: 'zsetNewScore', labelKey: 'redis.preservedDraftField.zsetNewScore' },
+  { key: 'detachedZsetEditMember', labelKey: 'redis.preservedDraftField.detachedZsetEditMember' },
+  { key: 'detachedZsetEditScore', labelKey: 'redis.preservedDraftField.detachedZsetEditScore' },
 ];
 
 export function preservedRedisDraftEntries(draft) {
@@ -145,11 +218,16 @@ export function preservedRedisDraftEntries(draft) {
   return entries;
 }
 
+export function detachedRedisDraftEntries(draft) {
+  return preservedRedisDraftEntries(draft).filter(entry => DETACHED_REDIS_DRAFT_KEY_SET.has(entry.key));
+}
+
 // A single complete edit can be saved from the close dialog. For ambiguous or incomplete
-// forms, return to the tab so that the user chooses which operation to submit.
+// forms (or when detached recovery edits exist), return to the tab so the user reviews them.
 export function redisSaveInput(tab) {
   const d = tab.redisDraft;
   if (!d) return null;
+  if (DETACHED_REDIS_DRAFT_KEYS.some(key => key in d)) return null;
   const ops = [];
   if ('stringDraft' in d) ops.push({ op: 'string_set', value: d.stringDraft });
   if ('ttlDraft' in d) {

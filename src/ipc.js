@@ -334,19 +334,72 @@ export function isEditableRedisStringPreview(preview) {
   );
 }
 
-function formatIncompatibleStringReloadMessage(preview, lang) {
+export function isRedisDraftCompatibleWithPreview(draft, preview) {
+  if (!draft || typeof draft !== 'object' || Object.keys(draft).length === 0) {
+    return true;
+  }
   if (!preview?.exists) {
-    return t(lang, 'redis.ttlReloadKeyMissing');
+    return false;
   }
-  if (String(preview.keyType || '').toLowerCase() !== 'string') {
-    return t(lang, 'redis.ttlReloadKeyTypeChanged', {
-      keyType: preview.keyType || 'unknown',
-    });
+  const keyType = String(preview.keyType || '').toLowerCase();
+  if ('stringDraft' in draft && !isEditableRedisStringPreview(preview)) {
+    return false;
   }
-  if (preview.isBinary) {
-    return t(lang, 'redis.ttlReloadKeyBinary');
+  if (
+    ('hashNewField' in draft ||
+      'hashNewValue' in draft ||
+      'editingHashField' in draft ||
+      'hashEditField' in draft ||
+      'hashEditValue' in draft ||
+      'detachedHashEditField' in draft ||
+      'detachedHashEditValue' in draft) &&
+    keyType !== 'hash'
+  ) {
+    return false;
   }
-  return t(lang, 'redis.ttlReloadKeyTruncated');
+  if (
+    ('listNewValue' in draft ||
+      'listPushPosition' in draft ||
+      'editingListIndex' in draft ||
+      'listEditValue' in draft ||
+      'detachedListEditValue' in draft) &&
+    keyType !== 'list'
+  ) {
+    return false;
+  }
+  if ('setNewMember' in draft && keyType !== 'set') {
+    return false;
+  }
+  if (
+    ('zsetNewMember' in draft ||
+      'zsetNewScore' in draft ||
+      'editingZsetMember' in draft ||
+      'zsetEditScore' in draft ||
+      'detachedZsetEditMember' in draft ||
+      'detachedZsetEditScore' in draft) &&
+    keyType !== 'zset'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function formatIncompatibleReloadMessage(draft, preview, lang) {
+  if (!preview?.exists) {
+    return t(lang, 'redis.reloadDraftKeyMissing');
+  }
+  const keyType = String(preview.keyType || '').toLowerCase();
+  if (draft && 'stringDraft' in draft && keyType === 'string') {
+    if (preview.isBinary) {
+      return t(lang, 'redis.reloadDraftKeyBinary');
+    }
+    if (preview.truncated) {
+      return t(lang, 'redis.reloadDraftKeyTruncated');
+    }
+  }
+  return t(lang, 'redis.reloadDraftKeyTypeChanged', {
+    keyType: preview.keyType || 'unknown',
+  });
 }
 
 export function applyRedisMutationOutcome(
@@ -363,16 +416,12 @@ export function applyRedisMutationOutcome(
   const preview = outcome?.preview ?? null;
   const rawReloadError = outcome?.reloadError ?? null;
   if (preview && !rawReloadError) {
-    if (
-      input?.op === 'set_ttl' &&
-      tab?.redisDraft &&
-      'stringDraft' in tab.redisDraft &&
-      !isEditableRedisStringPreview(preview)
-    ) {
+    const rawRemaining = remainingRedisDraft(tab, input, null);
+    if (rawRemaining && !isRedisDraftCompatibleWithPreview(rawRemaining, preview)) {
       const recoveryError = {
         kind: 'redis_command',
         code: null,
-        message: formatIncompatibleStringReloadMessage(preview, lang),
+        message: formatIncompatibleReloadMessage(rawRemaining, preview, lang),
         disconnected: false,
       };
       return {
@@ -384,7 +433,7 @@ export function applyRedisMutationOutcome(
           elapsed,
           keyPreview: null,
           error: recoveryError,
-          redisDraft: remainingRedisDraft(tab, input, null),
+          redisDraft: rawRemaining,
           saveMessage: null,
         },
         reloadError: null,
@@ -576,7 +625,12 @@ export function canSaveGuardedTab(tab, owner, hasSaveInput) {
   return (
     Boolean(hasSaveInput) &&
     !owner.sessionLost &&
-    !(tab.type === 'redis-key' && (tab.db !== owner.info?.db || !tab.keyPreview)) &&
+    !(
+      tab.type === 'redis-key' &&
+      (tab.db !== owner.info?.db ||
+        !tab.keyPreview?.exists ||
+        !isRedisDraftCompatibleWithPreview(tab.redisDraft, tab.keyPreview))
+    ) &&
     !(tab.type === 'pg-preview' && tab.database !== owner.info?.database)
   );
 }

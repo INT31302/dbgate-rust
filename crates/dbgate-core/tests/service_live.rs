@@ -2737,3 +2737,383 @@ async fn live_service_export_pg_identity_zero_descending_and_multi_identity_rest
     .unwrap();
     svc.disconnect(&conn_id).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_restores() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+
+    let env = IsolatedServiceEnv::new("pg_export_bounded_seq");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url,
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Postgres { connection_id, .. } => connection_id,
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+
+    let schema = format!("dbgate_export_bounded_live_{}", std::process::id());
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+               CREATE SCHEMA "{schema}";
+
+               CREATE TABLE "{schema}".bounded_asc_src (
+                 id integer GENERATED ALWAYS AS IDENTITY (MINVALUE 1 MAXVALUE 10 START WITH 1) PRIMARY KEY,
+                 label text NOT NULL
+               );
+               CREATE TABLE "{schema}".bounded_asc_dst1 (
+                 LIKE "{schema}".bounded_asc_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".bounded_asc_dst2 (
+                 LIKE "{schema}".bounded_asc_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".bounded_desc_src (
+                 id integer GENERATED ALWAYS AS IDENTITY (INCREMENT BY -1 MINVALUE -10 MAXVALUE -1 START WITH -1) PRIMARY KEY,
+                 label text NOT NULL
+               );
+               CREATE TABLE "{schema}".bounded_desc_dst1 (
+                 LIKE "{schema}".bounded_desc_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".bounded_desc_dst2 (
+                 LIKE "{schema}".bounded_desc_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".multi_lit_src (
+                 a integer GENERATED ALWAYS AS IDENTITY UNIQUE,
+                 b integer GENERATED ALWAYS AS IDENTITY UNIQUE,
+                 label text NOT NULL,
+                 PRIMARY KEY (a, b)
+               );
+               CREATE TABLE "{schema}".multi_lit_dst1 (
+                 LIKE "{schema}".multi_lit_src INCLUDING ALL
+               );
+               CREATE TABLE "{schema}".multi_lit_dst2 (
+                 LIKE "{schema}".multi_lit_src INCLUDING ALL
+               );
+
+               CREATE TABLE "{schema}".bounded_multi_src (
+                 a integer GENERATED ALWAYS AS IDENTITY (MINVALUE 1 MAXVALUE 10 START WITH 1) UNIQUE,
+                 b integer GENERATED ALWAYS AS IDENTITY UNIQUE,
+                 label text NOT NULL,
+                 PRIMARY KEY (a, b)
+               );
+               CREATE TABLE "{schema}".bounded_multi_dst (
+                 LIKE "{schema}".bounded_multi_src INCLUDING ALL
+               );"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    // ------------------------------------------------------------------
+    // 1a. Bounded ascending (1..10): explicit 11 (out of range) + DEFAULT + plain INSERT -> 11, 1, 2
+    // ------------------------------------------------------------------
+    let asc_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "bounded_asc_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let asc_oob_sql = export_pg_table_cells(
+        &asc_meta,
+        &[
+            vec![SqlExportCell::Value("11".into()), SqlExportCell::Value("oob".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"bounded_asc_src\""),
+        &format!("\"{schema}\".\"bounded_asc_dst1\""),
+    );
+    svc.execute(&conn_id, &asc_oob_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".bounded_asc_dst1 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let asc_oob_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".bounded_asc_dst1 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_oob_rows.rows,
+        vec![
+            vec![Some("1".into()), Some("def".into())],
+            vec![Some("2".into()), Some("post".into())],
+            vec![Some("11".into()), Some("oob".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 1b. Bounded ascending (1..10): explicit 3 and 11 + DEFAULT + plain INSERT -> 3, 11, 4, 5
+    // ------------------------------------------------------------------
+    let asc_mixed_sql = export_pg_table_cells(
+        &asc_meta,
+        &[
+            vec![SqlExportCell::Value("3".into()), SqlExportCell::Value("in".into())],
+            vec![SqlExportCell::Value("11".into()), SqlExportCell::Value("oob".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"bounded_asc_src\""),
+        &format!("\"{schema}\".\"bounded_asc_dst2\""),
+    );
+    svc.execute(&conn_id, &asc_mixed_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".bounded_asc_dst2 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let asc_mixed_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".bounded_asc_dst2 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_mixed_rows.rows,
+        vec![
+            vec![Some("3".into()), Some("in".into())],
+            vec![Some("4".into()), Some("def".into())],
+            vec![Some("5".into()), Some("post".into())],
+            vec![Some("11".into()), Some("oob".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 2a. Bounded descending (-10..-1): explicit -11 + DEFAULT + plain INSERT -> -11, -1, -2
+    // ------------------------------------------------------------------
+    let desc_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "bounded_desc_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let desc_oob_sql = export_pg_table_cells(
+        &desc_meta,
+        &[
+            vec![SqlExportCell::Value("-11".into()), SqlExportCell::Value("oob".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"bounded_desc_src\""),
+        &format!("\"{schema}\".\"bounded_desc_dst1\""),
+    );
+    svc.execute(&conn_id, &desc_oob_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".bounded_desc_dst1 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let desc_oob_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".bounded_desc_dst1 ORDER BY id DESC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_oob_rows.rows,
+        vec![
+            vec![Some("-1".into()), Some("def".into())],
+            vec![Some("-2".into()), Some("post".into())],
+            vec![Some("-11".into()), Some("oob".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 2b. Bounded descending (-10..-1): explicit -2 and -11 + DEFAULT + plain INSERT -> -2, -11, -3, -4
+    // ------------------------------------------------------------------
+    let desc_mixed_sql = export_pg_table_cells(
+        &desc_meta,
+        &[
+            vec![SqlExportCell::Value("-2".into()), SqlExportCell::Value("in".into())],
+            vec![SqlExportCell::Value("-11".into()), SqlExportCell::Value("oob".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"bounded_desc_src\""),
+        &format!("\"{schema}\".\"bounded_desc_dst2\""),
+    );
+    svc.execute(&conn_id, &desc_mixed_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".bounded_desc_dst2 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let desc_mixed_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".bounded_desc_dst2 ORDER BY id DESC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_mixed_rows.rows,
+        vec![
+            vec![Some("-2".into()), Some("in".into())],
+            vec![Some("-3".into()), Some("def".into())],
+            vec![Some("-4".into()), Some("post".into())],
+            vec![Some("-11".into()), Some("oob".into())],
+        ]
+    );
+
+    // ------------------------------------------------------------------
+    // 3a & 3b. Cross-mixed multi-identity with "1.0" and "1e0" literals + post-restore plain INSERT
+    // ------------------------------------------------------------------
+    let multi_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "multi_lit_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    for (literal, dst_table) in [("1.0", "multi_lit_dst1"), ("1e0", "multi_lit_dst2")] {
+        let sql = export_pg_table_cells(
+            &multi_meta,
+            &[
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Value("r1".into()),
+                ],
+                vec![
+                    SqlExportCell::Value(literal.into()),
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r2".into()),
+                ],
+            ],
+            ExportFormat::SqlInsert,
+        )
+        .replace(
+            &format!("\"{schema}\".\"multi_lit_src\""),
+            &format!("\"{schema}\".\"{dst_table}\""),
+        );
+        svc.execute(&conn_id, &sql).await.unwrap();
+        svc.execute(
+            &conn_id,
+            &format!(r#"INSERT INTO "{schema}"."{dst_table}" (label) VALUES ('r3');"#),
+        )
+        .await
+        .unwrap();
+        let rows = svc
+            .execute(
+                &conn_id,
+                &format!(r#"SELECT a, b, label FROM "{schema}"."{dst_table}" ORDER BY a ASC"#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.rows,
+            vec![
+                vec![Some("1".into()), Some("2".into()), Some("r2".into())],
+                vec![Some("2".into()), Some("1".into()), Some("r1".into())],
+                vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+            ],
+            "cross-mixed literal {literal} restore failed"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Cross-mixed bounded ascending (1..10) with both in-range (3) and out-of-range (11) later explicit values
+    // ------------------------------------------------------------------
+    let bounded_multi_meta = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "bounded_multi_src",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    let bounded_multi_sql = export_pg_table_cells(
+        &bounded_multi_meta,
+        &[
+            vec![
+                SqlExportCell::Default,
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Value("r1".into()),
+            ],
+            vec![
+                SqlExportCell::Value("11".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r2".into()),
+            ],
+            vec![
+                SqlExportCell::Value("3".into()),
+                SqlExportCell::Default,
+                SqlExportCell::Value("r3".into()),
+            ],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"bounded_multi_src\""),
+        &format!("\"{schema}\".\"bounded_multi_dst\""),
+    );
+    svc.execute(&conn_id, &bounded_multi_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".bounded_multi_dst (label) VALUES ('r4');"#),
+    )
+    .await
+    .unwrap();
+    let bounded_multi_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT a, b, label FROM "{schema}".bounded_multi_dst ORDER BY a ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bounded_multi_rows.rows,
+        vec![
+            vec![Some("3".into()), Some("3".into()), Some("r3".into())],
+            vec![Some("4".into()), Some("1".into()), Some("r1".into())],
+            vec![Some("5".into()), Some("4".into()), Some("r4".into())],
+            vec![Some("11".into()), Some("2".into()), Some("r2".into())],
+        ]
+    );
+
+    svc.execute(
+        &conn_id,
+        &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#),
+    )
+    .await
+    .unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+}

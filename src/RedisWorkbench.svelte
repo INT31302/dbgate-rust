@@ -1,7 +1,12 @@
 <script>
   import { onDestroy } from 'svelte';
   import ExecutionTarget from './ExecutionTarget.svelte';
-  import { initialRedisValues, preservedRedisDraftEntries, redisChanges } from './workspaceChanges.js';
+  import {
+    detachedRedisDraftEntries,
+    initialRedisValues,
+    preservedRedisDraftEntries,
+    redisChanges,
+  } from './workspaceChanges.js';
   import { loadAce } from './aceLoader.js';
   import { locale, t } from './i18n.js';
   import { errorLabel, formatErrorCode, formatTtl, invokeTauri, isMacPlatform, normalizeError } from './ipc.js';
@@ -460,6 +465,8 @@
     keyTypeLower === 'string' && !isStringReadOnly && values.stringDraft !== (keyPreview?.stringValue ?? '');
   $: preservedDraftEntries = !keyPreview && tab.redisDraft ? preservedRedisDraftEntries(tab.redisDraft) : [];
   $: hasPreservedDraft = preservedDraftEntries.length > 0;
+  $: detachedDraftEntries = keyPreview?.exists && tab.redisDraft ? detachedRedisDraftEntries(tab.redisDraft) : [];
+  $: hasDetachedDraft = detachedDraftEntries.length > 0;
   $: isStaleDbTab =
     isKeyTab &&
     tab.db !== undefined &&
@@ -986,7 +993,7 @@
             {formatPreviewStats(keyPreview, elapsed, lang)}
           {/if}
         </span>
-        {#if tab.redisDraft && !isStringDirty}
+        {#if tab.redisDraft && (!isStringDirty || hasDetachedDraft)}
           <button
             type="button"
             disabled={Boolean(activeBusy)}
@@ -1259,6 +1266,50 @@
                   <strong>{t(lang, 'redis.stringTruncatedHeading', { total: keyPreview.totalLength })}</strong>
                   <span>{t(lang, 'redis.stringTruncatedDetail')}</span>
                 {/if}
+              </div>
+            {/if}
+
+            {#if hasDetachedDraft}
+              <div class="detached-draft-panel" role="status" data-testid="RedisWorkbench_detachedDraftPanel">
+                <div class="detached-draft-notice" data-testid="RedisWorkbench_detachedDraftNotice">
+                  <span>{t(lang, 'redis.detachedDraftNotice')}</span>
+                </div>
+                <div class="detached-draft-fields">
+                  {#each detachedDraftEntries as entry (entry.key)}
+                    {@const fieldLabel = entry.labelKey ? t(lang, entry.labelKey) : entry.key}
+                    <div
+                      class="detached-draft-field"
+                      data-testid={`RedisWorkbench_detachedDraftField_${entry.key}`}
+                    >
+                      <label class="preserved-draft-label" for={`detached-${tabId}-${entry.key}`}>
+                        {fieldLabel}
+                      </label>
+                      {#if entry.multiline}
+                        <textarea
+                          id={`detached-${tabId}-${entry.key}`}
+                          class="string-textarea detached-draft-textarea"
+                          data-testid={`RedisWorkbench_detachedDraft_${entry.key}`}
+                          aria-label={fieldLabel}
+                          readonly
+                          spellcheck="false"
+                          rows="3"
+                          value={entry.value}
+                        ></textarea>
+                      {:else}
+                        <input
+                          id={`detached-${tabId}-${entry.key}`}
+                          type="text"
+                          class="inline-input preserved-draft-input"
+                          data-testid={`RedisWorkbench_detachedDraft_${entry.key}`}
+                          aria-label={fieldLabel}
+                          readonly
+                          spellcheck="false"
+                          value={entry.value}
+                        />
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
               </div>
             {/if}
 
@@ -2584,6 +2635,39 @@
   }
   .preserved-draft-textarea {
     box-sizing: border-box;
+  }
+  .detached-draft-panel {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 14px 10px;
+    background: #19222c;
+    border-bottom: 1px solid #2e3844;
+    max-height: 220px;
+    overflow: auto;
+  }
+  .detached-draft-notice span {
+    font-size: 12px;
+    color: #ffd791;
+  }
+  .detached-draft-fields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .detached-draft-field {
+    flex: 1 1 220px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .detached-draft-textarea {
+    flex: none;
+    min-height: 68px;
+    box-sizing: border-box;
+    padding: 7px 10px;
   }
   .string-textarea {
     flex: 1;

@@ -577,25 +577,32 @@ export const MESSAGES = {
       '변경은 서버에 적용되었으나 최신 키 정보를 다시 불러오지 못했습니다: {message} 새로고침해 주세요.',
     'redis.mutateReloadMissing':
       '변경은 서버에 적용되었으나 최신 키 정보를 불러오지 못했습니다. 새로고침해 주세요.',
-    'redis.ttlReloadKeyMissing':
-      'TTL 변경 후 재조회한 키가 만료되었거나 존재하지 않습니다. 작성 중이던 문자열 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
-    'redis.ttlReloadKeyBinary':
-      'TTL 변경 후 재조회한 키가 바이너리 문자열로 변경되었습니다. 작성 중이던 문자열 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
-    'redis.ttlReloadKeyTruncated':
-      'TTL 변경 후 재조회한 문자열이 표시 크기 제한을 초과해 일부만 반환되었습니다. 작성 중이던 문자열 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
-    'redis.ttlReloadKeyTypeChanged':
-      'TTL 변경 후 재조회한 키 타입이 {keyType}(으)로 변경되었습니다. 작성 중이던 문자열 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
+    'redis.reloadDraftKeyMissing':
+      '변경 후 재조회한 키가 만료되었거나 삭제되어 더 이상 존재하지 않습니다. 작성 중이던 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
+    'redis.reloadDraftKeyBinary':
+      '변경 후 재조회한 키가 바이너리 문자열로 변경되었습니다. 작성 중이던 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
+    'redis.reloadDraftKeyTruncated':
+      '변경 후 재조회한 문자열이 표시 크기 제한을 초과해 일부만 반환되었습니다. 작성 중이던 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
+    'redis.reloadDraftKeyTypeChanged':
+      '변경 후 재조회한 키 타입이 {keyType}(으)로 변경되었습니다. 작성 중이던 초안은 보존되었으며, 초안을 되돌리고 새로고침하기 전까지 저장이 차단됩니다.',
+    'redis.detachedDraftNotice':
+      '편집 중이던 항목의 대상이 변경되어 인라인 편집이 해제되었습니다. 입력한 내용은 아래에 보존되어 있으며, 상단의 되돌리기를 누르기 전까지 복사할 수 있습니다.',
     'redis.preservedDraftNotice':
       '저장하지 않은 초안이 보존되어 있습니다. 아래에서 값을 복사한 뒤 상단의 되돌리기를 눌러 새로고침하세요.',
     'redis.preservedDraftField.stringDraft': '문자열 값',
     'redis.preservedDraftField.ttlDraft': 'TTL (초)',
     'redis.preservedDraftField.hashNewField': '새 Hash 필드',
     'redis.preservedDraftField.hashNewValue': '새 Hash 값',
+    'redis.preservedDraftField.detachedHashEditField': '보존된 Hash 편집 필드',
+    'redis.preservedDraftField.detachedHashEditValue': '보존된 Hash 편집 값',
     'redis.preservedDraftField.listNewValue': '새 List 값',
     'redis.preservedDraftField.listPushPosition': 'List 추가 위치',
+    'redis.preservedDraftField.detachedListEditValue': '보존된 List 편집 값',
     'redis.preservedDraftField.setNewMember': '새 Set 멤버',
     'redis.preservedDraftField.zsetNewMember': '새 ZSet 멤버',
     'redis.preservedDraftField.zsetNewScore': '새 ZSet 점수',
+    'redis.preservedDraftField.detachedZsetEditMember': '보존된 ZSet 편집 멤버',
+    'redis.preservedDraftField.detachedZsetEditScore': '보존된 ZSet 편집 점수',
     'redis.statsNotFound': '키를 찾을 수 없음 · {ms} ms',
     'redis.statsItemsOf': '{shown} / {total}개 항목 · {ms} ms',
     'redis.statsItemsPlus': '{shown}+개 항목 · {ms} ms',
@@ -1224,25 +1231,32 @@ export const MESSAGES = {
       'Changes were saved on Redis, but reloading the key preview failed: {message} Please refresh.',
     'redis.mutateReloadMissing':
       'Changes were saved on Redis, but no updated key preview was returned. Please refresh.',
-    'redis.ttlReloadKeyMissing':
-      'After updating TTL, the key expired or no longer exists. Your unsaved string draft is preserved, and saving is blocked until you discard it and refresh.',
-    'redis.ttlReloadKeyBinary':
-      'After updating TTL, the key became binary string data. Your unsaved string draft is preserved, and saving is blocked until you discard it and refresh.',
-    'redis.ttlReloadKeyTruncated':
-      'After updating TTL, the string value exceeded the preview size limit and was truncated. Your unsaved string draft is preserved, and saving is blocked until you discard it and refresh.',
-    'redis.ttlReloadKeyTypeChanged':
-      'After updating TTL, the key type changed to {keyType}. Your unsaved string draft is preserved, and saving is blocked until you discard it and refresh.',
+    'redis.reloadDraftKeyMissing':
+      'After the update, the key expired or was deleted and no longer exists. Your unsaved draft is preserved, and saving is blocked until you discard it and refresh.',
+    'redis.reloadDraftKeyBinary':
+      'After the update, the key became binary string data. Your unsaved draft is preserved, and saving is blocked until you discard it and refresh.',
+    'redis.reloadDraftKeyTruncated':
+      'After the update, the string value exceeded the preview size limit and was truncated. Your unsaved draft is preserved, and saving is blocked until you discard it and refresh.',
+    'redis.reloadDraftKeyTypeChanged':
+      'After the update, the key type changed to {keyType}. Your unsaved draft is preserved, and saving is blocked until you discard it and refresh.',
+    'redis.detachedDraftNotice':
+      'The target row for your inline edit changed, so inline editing was cleared. Your typed text is preserved below for copying until you click Discard above.',
     'redis.preservedDraftNotice':
       'Your unsaved draft is preserved below. Copy any values you need, then click Discard above to refresh.',
     'redis.preservedDraftField.stringDraft': 'String value',
     'redis.preservedDraftField.ttlDraft': 'TTL (seconds)',
     'redis.preservedDraftField.hashNewField': 'New hash field',
     'redis.preservedDraftField.hashNewValue': 'New hash value',
+    'redis.preservedDraftField.detachedHashEditField': 'Preserved hash edit field',
+    'redis.preservedDraftField.detachedHashEditValue': 'Preserved hash edit value',
     'redis.preservedDraftField.listNewValue': 'New list value',
     'redis.preservedDraftField.listPushPosition': 'List push position',
+    'redis.preservedDraftField.detachedListEditValue': 'Preserved list edit value',
     'redis.preservedDraftField.setNewMember': 'New set member',
     'redis.preservedDraftField.zsetNewMember': 'New sorted set member',
     'redis.preservedDraftField.zsetNewScore': 'New sorted set score',
+    'redis.preservedDraftField.detachedZsetEditMember': 'Preserved sorted set edit member',
+    'redis.preservedDraftField.detachedZsetEditScore': 'Preserved sorted set edit score',
     'redis.statsNotFound': 'Key not found · {ms} ms',
     'redis.statsItemsOf': '{shown} of {total} items · {ms} ms',
     'redis.statsItemsPlus': '{shown}+ items · {ms} ms',

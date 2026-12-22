@@ -1,6 +1,8 @@
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DETACHED_REDIS_DRAFT_KEYS,
+  detachedRedisDraftEntries,
   hasChanges,
   initialRedisValues,
   pgChanges,
@@ -177,6 +179,9 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
     assert.equal(init.stringDraft, '안녕하세요');
     assert.equal(init.listPushPosition, 'tail');
     assert.equal(init.editingHashField, null);
+    for (const key of DETACHED_REDIS_DRAFT_KEYS) {
+      assert.equal(init[key], '');
+    }
 
     const noExpiry = initialRedisValues({ ttlSeconds: -1, stringValue: '' });
     assert.equal(noExpiry.ttlDraft, '');
@@ -252,7 +257,7 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
       { hashNewField: 'k_new', hashNewValue: 'v_new' },
     );
 
-    // list_push clears both new push inputs and stale list index editing state on normal reload
+    // list_push clears new push inputs and active list index target while detaching unsubmitted list edit text
     const listTab = {
       key: 'queue:jobs',
       redisDraft: {
@@ -262,16 +267,41 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
         listEditValue: 'edited-zero',
       },
     };
+    const afterListPush = remainingRedisDraft(
+      listTab,
+      { op: 'list_push', value: 'job-new', position: 'head' },
+      { ttlSeconds: -1, stringValue: null },
+    );
+    assert.deepEqual(afterListPush, { detachedListEditValue: 'edited-zero' });
+    assert.equal(redisSaveInput({ key: 'queue:jobs', redisDraft: afterListPush }), null);
+    assert.deepEqual(detachedRedisDraftEntries(afterListPush), [
+      {
+        key: 'detachedListEditValue',
+        labelKey: 'redis.preservedDraftField.detachedListEditValue',
+        value: 'edited-zero',
+        multiline: false,
+      },
+    ]);
+
+    // Submitted inline list_set clears editing state cleanly without detaching
     assert.equal(
       remainingRedisDraft(
-        listTab,
-        { op: 'list_push', value: 'job-new', position: 'head' },
+        { key: 'queue:jobs', redisDraft: { editingListIndex: 1, listEditValue: 'saved' } },
+        { op: 'list_set', index: 1, value: 'saved' },
         { ttlSeconds: -1, stringValue: null },
       ),
       null,
     );
+    assert.equal(
+      remainingRedisDraft(
+        { key: 'queue:jobs', redisDraft: { editingListIndex: 1, listEditValue: 'saved' } },
+        { op: 'list_set', index: 1, value: 'saved' },
+        null,
+      ),
+      null,
+    );
 
-    // hash_delete clears inline edit state when deleting the currently edited field,
+    // hash_delete invalidates the deleted field's target binding and preserves unsubmitted text as detached,
     // without disturbing an edit on another field or a new-field draft
     const hashDeleteTab = {
       key: 'user:1001',
@@ -283,18 +313,53 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
         hashEditValue: '홍길동',
       },
     };
-    assert.deepEqual(
-      remainingRedisDraft(hashDeleteTab, { op: 'hash_delete', field: 'name' }, samplePreview),
-      { hashNewField: 'extra', hashNewValue: 'val' },
-    );
+    const afterHashDelete = remainingRedisDraft(hashDeleteTab, { op: 'hash_delete', field: 'name' }, samplePreview);
+    assert.deepEqual(afterHashDelete, {
+      hashNewField: 'extra',
+      hashNewValue: 'val',
+      detachedHashEditField: 'renamed',
+      detachedHashEditValue: '홍길동',
+    });
+    assert.equal(redisSaveInput({ key: 'user:1001', redisDraft: afterHashDelete }), null);
     assert.deepEqual(
       remainingRedisDraft(hashDeleteTab, { op: 'hash_delete', field: 'other' }, samplePreview),
       hashDeleteTab.redisDraft,
     );
+
+    // zset_remove detaches unsubmitted score edit when removing the edited member (including numeric 0)
+    const zsetRemoveTab = {
+      key: 'scores:board',
+      redisDraft: {
+        editingZsetMember: 'alice',
+        zsetEditScore: 0,
+      },
+    };
+    const afterZsetRemove = remainingRedisDraft(
+      zsetRemoveTab,
+      { op: 'zset_remove', member: 'alice' },
+      samplePreview,
+    );
+    assert.deepEqual(afterZsetRemove, {
+      detachedZsetEditMember: 'alice',
+      detachedZsetEditScore: '0',
+    });
+    assert.equal(redisSaveInput({ key: 'scores:board', redisDraft: afterZsetRemove }), null);
+    // Submitted inline zset_add clears cleanly without detaching
+    assert.equal(
+      remainingRedisDraft(
+        zsetRemoveTab,
+        { op: 'zset_add', editing: true, member: 'alice', score: 0 },
+        null,
+      ),
+      null,
+    );
+    // Resetting back to initialRedisValues clears all detached recovery fields
+    assert.equal(redisChanges(initialRedisValues(samplePreview), samplePreview), null);
   });
 
   test('remainingRedisDraft handles write-success + reload-failure (preview === null) safely', () => {
-    // 1. LPUSH write committed + reload failed -> clears listNewValue, listPushPosition, AND editingListIndex
+    // 1. LPUSH write committed + reload failed -> clears listNewValue, listPushPosition, AND editingListIndex,
+    //    while preserving unsubmitted inline listEditValue in detachedListEditValue
     const listTab = {
       key: 'queue:jobs',
       redisDraft: {
@@ -304,13 +369,16 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
         listEditValue: 'stale-item',
       },
     };
-    assert.equal(
-      remainingRedisDraft(listTab, { op: 'list_push', value: 'new-head', position: 'head' }, null),
+    const afterListPushFail = remainingRedisDraft(
+      listTab,
+      { op: 'list_push', value: 'new-head', position: 'head' },
       null,
     );
+    assert.deepEqual(afterListPushFail, { detachedListEditValue: 'stale-item' });
+    assert.equal(redisSaveInput({ key: 'queue:jobs', redisDraft: afterListPushFail }), null);
 
-    // 2. set_ttl write committed + reload failed -> clears ttlDraft & all positional targets,
-    //    preserves unrelated stringDraft (including intentional empty string '')
+    // 2. set_ttl write committed + reload failed -> clears ttlDraft & active positional target bindings,
+    //    preserves unrelated stringDraft AND detaches unsubmitted inline Hash/List/ZSet edit text
     const ttlWithNonEmptyString = {
       key: 'app:banner',
       redisDraft: {
@@ -326,8 +394,16 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
       },
     };
     const preservedText = remainingRedisDraft(ttlWithNonEmptyString, { op: 'set_ttl', ttlSeconds: 120 }, null);
-    assert.deepEqual(preservedText, { stringDraft: 'unsaved text' });
+    assert.deepEqual(preservedText, {
+      stringDraft: 'unsaved text',
+      detachedHashEditField: 'f2',
+      detachedHashEditValue: 'v2',
+      detachedListEditValue: 'v',
+      detachedZsetEditMember: 'm1',
+      detachedZsetEditScore: '10',
+    });
     assert.equal(hasChanges({ type: 'redis-key', keyPreview: null, redisDraft: preservedText }), true);
+    assert.equal(redisSaveInput({ key: 'app:banner', redisDraft: preservedText }), null);
 
     const ttlWithEmptyString = {
       key: 'app:banner',
@@ -439,6 +515,18 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
       redisSaveInput({ key: 'k:multi', redisDraft: { stringDraft: 'x', ttlDraft: '60' } }),
       null,
     );
+
+    // Any detached recovery edit blocks close-dialog direct save (even alongside an otherwise valid op)
+    for (const detachedKey of DETACHED_REDIS_DRAFT_KEYS) {
+      assert.equal(
+        redisSaveInput({ key: 'k:det', redisDraft: { [detachedKey]: 'draft' } }),
+        null,
+      );
+      assert.equal(
+        redisSaveInput({ key: 'k:det', redisDraft: { ttlDraft: '60', [detachedKey]: 'draft' } }),
+        null,
+      );
+    }
   });
 
   test('preservedRedisDraftEntries returns ordered recovery fields for string, collection, and TTL drafts', () => {
@@ -483,6 +571,8 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
     assert.deepEqual(preservedHashDraft, {
       hashNewField: 'dept',
       hashNewValue: 'engineering',
+      detachedHashEditField: 'renamed',
+      detachedHashEditValue: 'stale',
     });
     assert.deepEqual(preservedRedisDraftEntries(preservedHashDraft), [
       {
@@ -495,6 +585,32 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
         key: 'hashNewValue',
         labelKey: 'redis.preservedDraftField.hashNewValue',
         value: 'engineering',
+        multiline: false,
+      },
+      {
+        key: 'detachedHashEditField',
+        labelKey: 'redis.preservedDraftField.detachedHashEditField',
+        value: 'renamed',
+        multiline: false,
+      },
+      {
+        key: 'detachedHashEditValue',
+        labelKey: 'redis.preservedDraftField.detachedHashEditValue',
+        value: 'stale',
+        multiline: false,
+      },
+    ]);
+    assert.deepEqual(detachedRedisDraftEntries(preservedHashDraft), [
+      {
+        key: 'detachedHashEditField',
+        labelKey: 'redis.preservedDraftField.detachedHashEditField',
+        value: 'renamed',
+        multiline: false,
+      },
+      {
+        key: 'detachedHashEditValue',
+        labelKey: 'redis.preservedDraftField.detachedHashEditValue',
+        value: 'stale',
         multiline: false,
       },
     ]);
@@ -627,13 +743,26 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
       ttlDraft: '60',
       hashNewField: 'f',
       hashNewValue: 'hv',
+      detachedHashEditField: 'df',
+      detachedHashEditValue: 'dv',
       listNewValue: 'lv',
       listPushPosition: 'head',
+      detachedListEditValue: 'dlv',
       setNewMember: 'sm',
       zsetNewMember: 'zm',
       zsetNewScore: '1',
+      detachedZsetEditMember: 'dzm',
+      detachedZsetEditScore: '2',
     });
-    assert.equal(allKnown.length, 9);
+    assert.equal(allKnown.length, 14);
+    assert.equal(detachedRedisDraftEntries({
+      stringDraft: 'v',
+      detachedHashEditField: 'df',
+      detachedHashEditValue: 'dv',
+      detachedListEditValue: 'dlv',
+      detachedZsetEditMember: 'dzm',
+      detachedZsetEditScore: '2',
+    }).length, 5);
     for (const entry of allKnown) {
       assert.ok(entry.labelKey && entry.labelKey in MESSAGES.ko, `missing ko key ${entry.labelKey}`);
       assert.ok(entry.labelKey && entry.labelKey in MESSAGES.en, `missing en key ${entry.labelKey}`);
