@@ -1,8 +1,7 @@
 use super::*;
-use anyhow::{anyhow, bail};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 pub const ORDERS_ROW_COUNT: usize = 50_000;
@@ -11,6 +10,9 @@ pub const REDIS_GENERATED_KEY_COUNT: usize = 1_200;
 struct MockTableStore {
     kind: String,
     editable: bool,
+    identity_mode: PgIdentityMode,
+    primary_key_columns: Vec<String>,
+    read_only_reason: Option<String>,
     columns: Vec<PgColumnMeta>,
     rows: Vec<PgDataRow>,
     ddl: String,
@@ -30,7 +32,9 @@ struct MockState {
     redis_keys: Vec<String>,
     redis_store: HashMap<String, MockRedisEntry>,
     active_dbs: HashMap<String, String>,
+    ad_hoc_sessions: HashMap<String, (EngineKind, String, String, u16, bool, u32)>,
     next_insert_id: i64,
+    next_seq: u64,
 }
 
 pub struct MockBackend {
@@ -43,6 +47,124 @@ impl Default for MockBackend {
     }
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_col(
+    name: &str,
+    type_name: &str,
+    nullable: bool,
+    has_default: bool,
+    is_primary_key: bool,
+    is_foreign_key: bool,
+    editable: bool,
+) -> PgColumnMeta {
+    PgColumnMeta {
+        name: name.into(),
+        type_name: type_name.into(),
+        type_oid: 0,
+        nullable,
+        has_default,
+        is_primary_key,
+        is_foreign_key,
+        is_generated: false,
+        is_identity: is_primary_key && !editable,
+        editable,
+    }
+}
+
+fn make_pk_row(pk: String, cells: Vec<Option<String>>) -> PgDataRow {
+    PgDataRow {
+        row_id: pk.clone(),
+        identity: PgRowIdentity::PrimaryKey { values: vec![pk] },
+        cells,
+    }
+}
+
+fn make_readonly_row(row_id: String, cells: Vec<Option<String>>) -> PgDataRow {
+    PgDataRow {
+        row_id,
+        identity: PgRowIdentity::None,
+        cells,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_mock_profile(
+    id: &str,
+    name: &str,
+    engine: EngineKind,
+    host: &str,
+    port: u16,
+    database: Option<&str>,
+    db: Option<i64>,
+    user: Option<&str>,
+    folder_id: Option<&str>,
+    sort_order: i64,
+    ssh_tunnel: bool,
+    is_production: bool,
+    accent_hex: u32,
+) -> SavedProfile {
+    let ssh = if ssh_tunnel {
+        Some(SavedSshTunnelProfile {
+            host: format!("bastion.{host}"),
+            port: 22,
+            user: "ec2-user".into(),
+            auth_mode: SshAuthMode::KeyFile,
+            private_key_path: Some("~/.ssh/id_ed25519".into()),
+            strict_host_key_check: true,
+        })
+    } else {
+        None
+    };
+
+    SavedProfile {
+        profile: SavedConnectionProfile {
+            id: id.into(),
+            name: name.into(),
+            engine,
+            host: host.into(),
+            port,
+            database: database.map(str::to_owned),
+            user: user.map(str::to_owned),
+            ssl_mode: if engine == EngineKind::Postgres {
+                Some(if is_production { "verify-full" } else { "prefer" }.into())
+            } else {
+                None
+            },
+            ssh_tunnel: ssh,
+            db,
+            username: None,
+            tls: if engine == EngineKind::Redis {
+                Some(is_production)
+            } else {
+                None
+            },
+            tls_verify: if engine == EngineKind::Redis {
+                Some(is_production)
+            } else {
+                None
+            },
+            ssl_certs: None,
+            folder_id: folder_id.map(str::to_owned),
+            sort_order,
+            save_secrets: true,
+            has_saved_password: true,
+            has_saved_ssh_password: false,
+            has_saved_ssh_passphrase: false,
+            has_saved_client_key_password: false,
+            updated_at: now_unix_secs(),
+        },
+        is_production,
+        accent_hex,
+    }
+}
+
 impl MockBackend {
     pub fn new() -> Self {
         let folders = vec![
@@ -51,72 +173,78 @@ impl MockBackend {
                 name: "운영".into(),
                 collapsed: false,
                 sort_order: 0,
+                updated_at: now_unix_secs(),
             },
             SavedFolder {
                 id: "folder-dev".into(),
                 name: "개발".into(),
                 collapsed: false,
                 sort_order: 1,
+                updated_at: now_unix_secs(),
             },
         ];
 
         let profiles = vec![
-            SavedProfile {
-                id: "prof-shop-pg".into(),
-                name: "Shop".into(),
-                engine: EngineKind::Postgres,
-                host: "shop-db.prod.internal".into(),
-                port: 5432,
-                database: Some("commerce".into()),
-                db: None,
-                user: Some("commerce_admin".into()),
-                folder_id: Some("folder-prod".into()),
-                ssh_tunnel: true,
-                is_production: true,
-                accent_hex: 0x52a8ff,
-            },
-            SavedProfile {
-                id: "prof-cache-redis".into(),
-                name: "Cache".into(),
-                engine: EngineKind::Redis,
-                host: "cache.prod.internal".into(),
-                port: 6379,
-                database: None,
-                db: Some(0),
-                user: None,
-                folder_id: Some("folder-prod".into()),
-                ssh_tunnel: true,
-                is_production: true,
-                accent_hex: 0xff846e,
-            },
-            SavedProfile {
-                id: "prof-dev-pg".into(),
-                name: "Analytics".into(),
-                engine: EngineKind::Postgres,
-                host: "localhost".into(),
-                port: 5432,
-                database: Some("warehouse".into()),
-                db: None,
-                user: Some("postgres".into()),
-                folder_id: Some("folder-dev".into()),
-                ssh_tunnel: false,
-                is_production: false,
-                accent_hex: 0x67d29f,
-            },
-            SavedProfile {
-                id: "prof-dev-redis".into(),
-                name: "Local Redis".into(),
-                engine: EngineKind::Redis,
-                host: "127.0.0.1".into(),
-                port: 6379,
-                database: None,
-                db: Some(1),
-                user: None,
-                folder_id: Some("folder-dev".into()),
-                ssh_tunnel: false,
-                is_production: false,
-                accent_hex: 0xe6a85c,
-            },
+            make_mock_profile(
+                "prof-shop-pg",
+                "Shop",
+                EngineKind::Postgres,
+                "shop-db.prod.internal",
+                5432,
+                Some("commerce"),
+                None,
+                Some("commerce_admin"),
+                Some("folder-prod"),
+                0,
+                true,
+                true,
+                0x52a8ff,
+            ),
+            make_mock_profile(
+                "prof-cache-redis",
+                "Cache",
+                EngineKind::Redis,
+                "cache.prod.internal",
+                6379,
+                None,
+                Some(0),
+                None,
+                Some("folder-prod"),
+                1,
+                true,
+                true,
+                0xff846e,
+            ),
+            make_mock_profile(
+                "prof-dev-pg",
+                "Analytics",
+                EngineKind::Postgres,
+                "localhost",
+                5432,
+                Some("warehouse"),
+                None,
+                Some("postgres"),
+                Some("folder-dev"),
+                0,
+                false,
+                false,
+                0x67d29f,
+            ),
+            make_mock_profile(
+                "prof-dev-redis",
+                "Local Redis",
+                EngineKind::Redis,
+                "127.0.0.1",
+                6379,
+                None,
+                Some(1),
+                None,
+                Some("folder-dev"),
+                1,
+                false,
+                false,
+                0xe6a85c,
+            ),
         ];
 
         let mut pg_tables = HashMap::new();
@@ -160,7 +288,9 @@ impl MockBackend {
                 redis_keys,
                 redis_store,
                 active_dbs,
+                ad_hoc_sessions: HashMap::new(),
                 next_insert_id: 90_422,
+                next_seq: 1,
             })),
         }
     }
@@ -184,7 +314,7 @@ impl MockBackend {
                     schema: schema.into(),
                     name: name.into(),
                     kind: tbl.kind.clone(),
-                    estimated_rows: tbl.rows.len() as u64,
+                    estimated_rows: Some(tbl.rows.len() as u64),
                 })
             })
             .collect()
@@ -198,7 +328,7 @@ impl MockBackend {
                 let entry = state.redis_store.get(key)?;
                 Some(RedisKeyEntry {
                     key: key.clone(),
-                    key_type: entry.key_type,
+                    key_type: entry.key_type.clone(),
                     ttl_seconds: entry.ttl_seconds,
                 })
             })
@@ -208,78 +338,15 @@ impl MockBackend {
 
 fn build_orders_table() -> MockTableStore {
     let columns = vec![
-        PgColumnMeta {
-            name: "id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: true,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "order_no".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "customer_id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: true,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "status".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "amount_krw".into(),
-            type_name: "integer".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "payment_method".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "metadata".into(),
-            type_name: "jsonb".into(),
-            nullable: true,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "memo".into(),
-            type_name: "text".into(),
-            nullable: true,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "created_at".into(),
-            type_name: "timestamptz".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
+        make_col("id", "bigint", false, true, true, false, false),
+        make_col("order_no", "varchar", false, false, false, false, true),
+        make_col("customer_id", "bigint", false, false, false, true, true),
+        make_col("status", "varchar", false, true, false, false, true),
+        make_col("amount_krw", "integer", false, false, false, false, true),
+        make_col("payment_method", "varchar", false, false, false, false, true),
+        make_col("metadata", "jsonb", true, false, false, false, true),
+        make_col("memo", "text", true, false, false, false, true),
+        make_col("created_at", "timestamptz", false, true, false, false, true),
     ];
 
     type SeedOrder<'a> = (
@@ -293,7 +360,6 @@ fn build_orders_table() -> MockTableStore {
         Option<&'a str>,
         &'a str,
     );
-    // Seed top 12 rows matching DbGate.rs screenshot, then generate up to 50,000 rows.
     let seeded: &[SeedOrder<'_>] = &[
         (
             90421,
@@ -451,9 +517,9 @@ fn build_orders_table() -> MockTableStore {
 
     let mut rows = Vec::with_capacity(ORDERS_ROW_COUNT);
     for (id, order_no, cid, status, amount, method, meta, memo, created) in seeded {
-        rows.push(PgDataRow {
-            row_id: id.to_string(),
-            cells: vec![
+        rows.push(make_pk_row(
+            id.to_string(),
+            vec![
                 Some(id.to_string()),
                 Some((*order_no).into()),
                 Some(cid.to_string()),
@@ -464,7 +530,7 @@ fn build_orders_table() -> MockTableStore {
                 memo.map(str::to_owned),
                 Some((*created).into()),
             ],
-        });
+        ));
     }
 
     for i in seeded.len()..ORDERS_ROW_COUNT {
@@ -488,9 +554,9 @@ fn build_orders_table() -> MockTableStore {
             ))
         };
         let memo = memos[i % memos.len()].map(str::to_owned);
-        rows.push(PgDataRow {
-            row_id: id.to_string(),
-            cells: vec![
+        rows.push(make_pk_row(
+            id.to_string(),
+            vec![
                 Some(id.to_string()),
                 Some(format!("ORD-202612{day:02}-{:04}", (id.abs() % 10_000))),
                 Some(cid.to_string()),
@@ -503,10 +569,10 @@ fn build_orders_table() -> MockTableStore {
                     "2026-12-{day:02} {hour:02}:{minute:02}:{second:02}+09"
                 )),
             ],
-        });
+        ));
     }
 
-    let ddl = r#"-- Generated DDL for public.orders (50,000 rows in PoC dataset)
+    let ddl = r#"-- Generated DDL for public.orders (50,000 rows in Mock dataset)
 CREATE TABLE public.orders (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     order_no varchar(32) NOT NULL UNIQUE,
@@ -530,6 +596,9 @@ CREATE INDEX idx_orders_status_created
     MockTableStore {
         kind: "table".into(),
         editable: true,
+        identity_mode: PgIdentityMode::PrimaryKey,
+        primary_key_columns: vec!["id".into()],
+        read_only_reason: None,
         columns,
         rows,
         ddl,
@@ -538,54 +607,12 @@ CREATE INDEX idx_orders_status_created
 
 fn build_customers_table() -> MockTableStore {
     let columns = vec![
-        PgColumnMeta {
-            name: "id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: true,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "name".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "email".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "segment".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "locale".into(),
-            type_name: "varchar".into(),
-            nullable: true,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "created_at".into(),
-            type_name: "timestamptz".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
+        make_col("id", "bigint", false, true, true, false, false),
+        make_col("name", "varchar", false, false, false, false, true),
+        make_col("email", "varchar", false, false, false, false, true),
+        make_col("segment", "varchar", false, false, false, false, true),
+        make_col("locale", "varchar", true, false, false, false, true),
+        make_col("created_at", "timestamptz", false, true, false, false, true),
     ];
     let names = [
         "김민지",
@@ -603,23 +630,26 @@ fn build_customers_table() -> MockTableStore {
         .map(|i| {
             let id = 1042 + i as i64;
             let name = names[i % names.len()];
-            PgDataRow {
-                row_id: id.to_string(),
-                cells: vec![
+            make_pk_row(
+                id.to_string(),
+                vec![
                     Some(id.to_string()),
                     Some(format!("{name} #{id}")),
                     Some(format!("user{id}@example.com")),
                     Some(segments[i % segments.len()].into()),
                     locales[i % locales.len()].map(str::to_owned),
-                    Some(format!("2026-0{:01}-{:02} 09:15:00+09", (i % 9) + 1, (i % 28) + 1)),
+                    Some(format!("2026-0{}-{:02} 09:15:00+09", (i % 9) + 1, (i % 28) + 1)),
                 ],
-            }
+            )
         })
         .collect();
 
     MockTableStore {
         kind: "table".into(),
         editable: true,
+        identity_mode: PgIdentityMode::PrimaryKey,
+        primary_key_columns: vec!["id".into()],
+        read_only_reason: None,
         columns,
         rows,
         ddl: "CREATE TABLE public.customers (\n    id bigint PRIMARY KEY,\n    name varchar(120) NOT NULL,\n    email varchar(255) NOT NULL UNIQUE,\n    segment varchar(32) NOT NULL,\n    locale varchar(16),\n    created_at timestamptz NOT NULL DEFAULT now()\n);".into(),
@@ -628,65 +658,33 @@ fn build_customers_table() -> MockTableStore {
 
 fn build_order_items_table() -> MockTableStore {
     let columns = vec![
-        PgColumnMeta {
-            name: "id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: true,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "order_id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: true,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "sku".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "qty".into(),
-            type_name: "integer".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "unit_price_krw".into(),
-            type_name: "integer".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
+        make_col("id", "bigint", false, true, true, false, false),
+        make_col("order_id", "bigint", false, false, false, true, true),
+        make_col("sku", "varchar", false, false, false, false, true),
+        make_col("qty", "integer", false, false, false, false, true),
+        make_col("unit_price_krw", "integer", false, false, false, false, true),
     ];
     let rows = (0..2_000)
         .map(|i| {
             let id = 400_000 - i as i64;
-            PgDataRow {
-                row_id: id.to_string(),
-                cells: vec![
+            make_pk_row(
+                id.to_string(),
+                vec![
                     Some(id.to_string()),
                     Some((90421 - (i / 2) as i64).to_string()),
                     Some(format!("SKU-KR-{:05}", (i * 37) % 1200)),
                     Some(((i % 5) + 1).to_string()),
                     Some((((i % 19) + 1) * 14_500).to_string()),
                 ],
-            }
+            )
         })
         .collect();
     MockTableStore {
         kind: "table".into(),
         editable: true,
+        identity_mode: PgIdentityMode::PrimaryKey,
+        primary_key_columns: vec!["id".into()],
+        read_only_reason: None,
         columns,
         rows,
         ddl: "CREATE TABLE public.order_items (\n    id bigint PRIMARY KEY,\n    order_id bigint NOT NULL REFERENCES public.orders(id),\n    sku varchar(64) NOT NULL,\n    qty integer NOT NULL,\n    unit_price_krw integer NOT NULL\n);".into(),
@@ -695,66 +693,34 @@ fn build_order_items_table() -> MockTableStore {
 
 fn build_payments_table() -> MockTableStore {
     let columns = vec![
-        PgColumnMeta {
-            name: "id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: true,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "order_id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: true,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "pg_provider".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "approved_krw".into(),
-            type_name: "integer".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "captured".into(),
-            type_name: "boolean".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
+        make_col("id", "bigint", false, true, true, false, false),
+        make_col("order_id", "bigint", false, false, false, true, true),
+        make_col("pg_provider", "varchar", false, false, false, false, true),
+        make_col("approved_krw", "integer", false, false, false, false, true),
+        make_col("captured", "boolean", false, true, false, false, true),
     ];
     let providers = ["tosspayments", "kakaopay", "naverpay", "nicepay", "stripe"];
     let rows = (0..1_200)
         .map(|i| {
             let id = 810_000 - i as i64;
-            PgDataRow {
-                row_id: id.to_string(),
-                cells: vec![
+            make_pk_row(
+                id.to_string(),
+                vec![
                     Some(id.to_string()),
                     Some((90421 - i as i64).to_string()),
                     Some(providers[i % providers.len()].into()),
                     Some((35_000 + (i as i64 % 30) * 12_000).to_string()),
                     Some(if i % 9 == 0 { "false" } else { "true" }.into()),
                 ],
-            }
+            )
         })
         .collect();
     MockTableStore {
         kind: "table".into(),
         editable: true,
+        identity_mode: PgIdentityMode::PrimaryKey,
+        primary_key_columns: vec!["id".into()],
+        read_only_reason: None,
         columns,
         rows,
         ddl: "CREATE TABLE public.payments (\n    id bigint PRIMARY KEY,\n    order_id bigint NOT NULL REFERENCES public.orders(id),\n    pg_provider varchar(32) NOT NULL,\n    approved_krw integer NOT NULL,\n    captured boolean NOT NULL DEFAULT true\n);".into(),
@@ -763,46 +729,11 @@ fn build_payments_table() -> MockTableStore {
 
 fn build_products_table() -> MockTableStore {
     let columns = vec![
-        PgColumnMeta {
-            name: "id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: true,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "sku".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "title".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "price_krw".into(),
-            type_name: "integer".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "stock".into(),
-            type_name: "integer".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
+        make_col("id", "bigint", false, true, true, false, false),
+        make_col("sku", "varchar", false, false, false, false, true),
+        make_col("title", "varchar", false, false, false, false, true),
+        make_col("price_krw", "integer", false, false, false, false, true),
+        make_col("stock", "integer", false, true, false, false, true),
     ];
     let titles = [
         "울 블렌드 코트",
@@ -814,21 +745,24 @@ fn build_products_table() -> MockTableStore {
     let rows = (0..400)
         .map(|i| {
             let id = 1001 + i as i64;
-            PgDataRow {
-                row_id: id.to_string(),
-                cells: vec![
+            make_pk_row(
+                id.to_string(),
+                vec![
                     Some(id.to_string()),
                     Some(format!("SKU-KR-{i:05}")),
                     Some(format!("{} v{}", titles[i % titles.len()], (i % 4) + 1)),
                     Some((29_000 + (i as i64 % 18) * 15_000).to_string()),
                     Some(((i * 11) % 240).to_string()),
                 ],
-            }
+            )
         })
         .collect();
     MockTableStore {
         kind: "table".into(),
         editable: true,
+        identity_mode: PgIdentityMode::PrimaryKey,
+        primary_key_columns: vec!["id".into()],
+        read_only_reason: None,
         columns,
         rows,
         ddl: "CREATE TABLE public.products (\n    id bigint PRIMARY KEY,\n    sku varchar(64) NOT NULL UNIQUE,\n    title varchar(200) NOT NULL,\n    price_krw integer NOT NULL,\n    stock integer NOT NULL DEFAULT 0\n);".into(),
@@ -837,46 +771,18 @@ fn build_products_table() -> MockTableStore {
 
 fn build_shipments_table() -> MockTableStore {
     let columns = vec![
-        PgColumnMeta {
-            name: "id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: true,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "order_id".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: true,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "carrier".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "tracking_no".into(),
-            type_name: "varchar".into(),
-            nullable: true,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
+        make_col("id", "bigint", false, true, true, false, false),
+        make_col("order_id", "bigint", false, false, false, true, true),
+        make_col("carrier", "varchar", false, false, false, false, true),
+        make_col("tracking_no", "varchar", true, false, false, false, true),
     ];
     let carriers = ["cj_logistics", "hanjin", "lotte", "post_kr"];
     let rows = (0..800)
         .map(|i| {
             let id = 500_000 - i as i64;
-            PgDataRow {
-                row_id: id.to_string(),
-                cells: vec![
+            make_pk_row(
+                id.to_string(),
+                vec![
                     Some(id.to_string()),
                     Some((90421 - i as i64).to_string()),
                     Some(carriers[i % carriers.len()].into()),
@@ -886,12 +792,15 @@ fn build_shipments_table() -> MockTableStore {
                         Some(format!("KR2612{:08}", 58_100_000 + i))
                     },
                 ],
-            }
+            )
         })
         .collect();
     MockTableStore {
         kind: "table".into(),
         editable: true,
+        identity_mode: PgIdentityMode::PrimaryKey,
+        primary_key_columns: vec!["id".into()],
+        read_only_reason: None,
         columns,
         rows,
         ddl: "CREATE TABLE public.shipments (\n    id bigint PRIMARY KEY,\n    order_id bigint NOT NULL REFERENCES public.orders(id),\n    carrier varchar(32) NOT NULL,\n    tracking_no varchar(64)\n);".into(),
@@ -900,44 +809,28 @@ fn build_shipments_table() -> MockTableStore {
 
 fn build_daily_sales_view() -> MockTableStore {
     let columns = vec![
-        PgColumnMeta {
-            name: "sale_date".into(),
-            type_name: "date".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "order_count".into(),
-            type_name: "bigint".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "gross_krw".into(),
-            type_name: "numeric".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: false,
-        },
+        make_col("sale_date", "date", false, false, false, false, false),
+        make_col("order_count", "bigint", false, false, false, false, false),
+        make_col("gross_krw", "numeric", false, false, false, false, false),
     ];
     let rows = (0..90)
-        .map(|i| PgDataRow {
-            row_id: format!("day-{i}"),
-            cells: vec![
-                Some(format!("2026-{:02}-{:02}", 12 - (i / 30), 28 - (i % 28))),
-                Some((210 + (i * 19) % 440).to_string()),
-                Some((28_400_000 + (i as i64 * 1_230_000) % 65_000_000).to_string()),
-            ],
+        .map(|i| {
+            make_readonly_row(
+                format!("day-{i}"),
+                vec![
+                    Some(format!("2026-{:02}-{:02}", 12 - (i / 30), 28 - (i % 28))),
+                    Some((210 + (i * 19) % 440).to_string()),
+                    Some((28_400_000 + (i as i64 * 1_230_000) % 65_000_000).to_string()),
+                ],
+            )
         })
         .collect();
     MockTableStore {
         kind: "view".into(),
         editable: false,
+        identity_mode: PgIdentityMode::None,
+        primary_key_columns: vec![],
+        read_only_reason: Some("뷰(view)는 읽기 전용입니다.".into()),
         columns,
         rows,
         ddl: "CREATE VIEW public.v_daily_sales AS\nSELECT date_trunc('day', created_at)::date AS sale_date,\n       COUNT(*) AS order_count,\n       SUM(amount_krw) AS gross_krw\nFROM public.orders\nWHERE status IN ('paid', 'shipping', 'delivered')\nGROUP BY 1\nORDER BY 1 DESC;".into(),
@@ -946,44 +839,28 @@ fn build_daily_sales_view() -> MockTableStore {
 
 fn build_cohort_table() -> MockTableStore {
     let columns = vec![
-        PgColumnMeta {
-            name: "cohort_month".into(),
-            type_name: "varchar".into(),
-            nullable: false,
-            is_primary_key: true,
-            is_foreign_key: false,
-            editable: false,
-        },
-        PgColumnMeta {
-            name: "users".into(),
-            type_name: "integer".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
-        PgColumnMeta {
-            name: "d30_retention".into(),
-            type_name: "numeric".into(),
-            nullable: false,
-            is_primary_key: false,
-            is_foreign_key: false,
-            editable: true,
-        },
+        make_col("cohort_month", "varchar", false, false, true, false, false),
+        make_col("users", "integer", false, false, false, false, true),
+        make_col("d30_retention", "numeric", false, false, false, false, true),
     ];
     let rows = (1..=12)
-        .map(|m| PgDataRow {
-            row_id: format!("2026-{m:02}"),
-            cells: vec![
-                Some(format!("2026-{m:02}")),
-                Some((1_400 + m * 230).to_string()),
-                Some(format!("{:.1}%", 38.5 + (m as f64 * 1.3) % 14.0)),
-            ],
+        .map(|m| {
+            make_pk_row(
+                format!("2026-{m:02}"),
+                vec![
+                    Some(format!("2026-{m:02}")),
+                    Some((1_400 + m * 230).to_string()),
+                    Some(format!("{:.1}", 38.5 + (m as f64 * 1.3) % 14.0)),
+                ],
+            )
         })
         .collect();
     MockTableStore {
         kind: "table".into(),
         editable: true,
+        identity_mode: PgIdentityMode::PrimaryKey,
+        primary_key_columns: vec!["cohort_month".into()],
+        read_only_reason: None,
         columns,
         rows,
         ddl: "CREATE TABLE analytics.cohort_retention (\n    cohort_month varchar(7) PRIMARY KEY,\n    users integer NOT NULL,\n    d30_retention numeric(5,2) NOT NULL\n);".into(),
@@ -1001,7 +878,6 @@ fn build_redis_store() -> (Vec<String>, HashMap<String, MockRedisEntry>) {
         }
     };
 
-    // Featured keys matching DbGate.rs screenshots across all 5 Redis types
     insert(
         "session:user:1042".into(),
         MockRedisEntry {
@@ -1036,9 +912,10 @@ fn build_redis_store() -> (Vec<String>, HashMap<String, MockRedisEntry>) {
         MockRedisEntry {
             key_type: RedisKeyType::String,
             ttl_seconds: Some(47),
-            payload: RedisValuePayload::String(
-                "{\n  \"endpoint\": \"/v2/checkout\",\n  \"limit_per_min\": 600,\n  \"current\": 184,\n  \"burst_allowed\": true,\n  \"region\": \"ap-northeast-2\"\n}".into(),
-            ),
+            payload: RedisValuePayload::String {
+                value: "{\n  \"endpoint\": \"/v2/checkout\",\n  \"limit_per_min\": 600,\n  \"current\": 184,\n  \"burst_allowed\": true,\n  \"region\": \"ap-northeast-2\"\n}".into(),
+                is_binary: false,
+            },
         },
     );
     insert(
@@ -1060,11 +937,11 @@ fn build_redis_store() -> (Vec<String>, HashMap<String, MockRedisEntry>) {
             key_type: RedisKeyType::ZSet,
             ttl_seconds: Some(43_200),
             payload: RedisValuePayload::ZSet(vec![
-                ("user:1042 (김민지)".into(), 98_450.0),
-                ("user:2188 (이준호)".into(), 87_120.0),
-                ("user:3891 (박서연)".into(), 74_890.0),
-                ("user:4210 (정우진)".into(), 63_200.0),
-                ("user:5109 (최하윤)".into(), 51_400.0),
+                ("user:1042 (김민지)".into(), "98450".into()),
+                ("user:2188 (이준호)".into(), "87120".into()),
+                ("user:3891 (박서연)".into(), "74890".into()),
+                ("user:4210 (정우진)".into(), "63200".into()),
+                ("user:5109 (최하윤)".into(), "51400".into()),
             ]),
         },
     );
@@ -1083,7 +960,6 @@ fn build_redis_store() -> (Vec<String>, HashMap<String, MockRedisEntry>) {
         },
     );
 
-    // Generate 1,200 additional keys for smooth virtualized Redis list scrolling
     for i in 0..REDIS_GENERATED_KEY_COUNT {
         let (key, entry) = match i % 5 {
             0 => (
@@ -1091,11 +967,14 @@ fn build_redis_store() -> (Vec<String>, HashMap<String, MockRedisEntry>) {
                 MockRedisEntry {
                     key_type: RedisKeyType::String,
                     ttl_seconds: Some(300 + (i as i64 * 17) % 7200),
-                    payload: RedisValuePayload::String(format!(
-                        "{{\"sku\":\"SKU-KR-{i:05}\",\"price_krw\":{},\"stock\":{}}}",
-                        19_000 + (i % 20) * 5_000,
-                        (i * 7) % 150
-                    )),
+                    payload: RedisValuePayload::String {
+                        value: format!(
+                            "{{\"sku\":\"SKU-KR-{i:05}\",\"price_krw\":{},\"stock\":{}}}",
+                            19_000 + (i % 20) * 5_000,
+                            (i * 7) % 150
+                        ),
+                        is_binary: false,
+                    },
                 },
             ),
             1 => (
@@ -1122,7 +1001,7 @@ fn build_redis_store() -> (Vec<String>, HashMap<String, MockRedisEntry>) {
                 },
             ),
             3 => (
-                format!("tags:campaign:{:04}", i),
+                format!("tags:campaign:{i:04}"),
                 MockRedisEntry {
                     key_type: RedisKeyType::Set,
                     ttl_seconds: Some(86_400),
@@ -1133,13 +1012,13 @@ fn build_redis_store() -> (Vec<String>, HashMap<String, MockRedisEntry>) {
                 },
             ),
             _ => (
-                format!("ranking:category:{:04}", i),
+                format!("ranking:category:{i:04}"),
                 MockRedisEntry {
                     key_type: RedisKeyType::ZSet,
                     ttl_seconds: Some(14_400),
                     payload: RedisValuePayload::ZSet(vec![
-                        (format!("SKU-KR-{:05}", i), 1000.0 + i as f64),
-                        (format!("SKU-KR-{:05}", i + 1), 850.0 + i as f64),
+                        (format!("SKU-KR-{i:05}"), format!("{}", 1000 + i)),
+                        (format!("SKU-KR-{:05}", i + 1), format!("{}", 850 + i)),
                     ]),
                 },
             ),
@@ -1194,17 +1073,86 @@ fn compare_cell(a: &Option<String>, b: &Option<String>, numeric: bool) -> std::c
         (Some(_), None) => std::cmp::Ordering::Less,
         (Some(sa), Some(sb)) => {
             if numeric
-                && let (Ok(na), Ok(nb)) = (sa.parse::<f64>(), sb.parse::<f64>()) {
-                    return na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal);
-                }
+                && let (Ok(na), Ok(nb)) = (sa.parse::<f64>(), sb.parse::<f64>())
+            {
+                return na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal);
+            }
             sa.cmp(sb)
         }
     }
 }
 
+fn matches_filter(cell: Option<&str>, filter: &PgTableFilterInput, numeric: bool) -> bool {
+    let target = filter.value.as_deref().unwrap_or("");
+    match filter.operator {
+        PgFilterOperator::IsNull => cell.is_none(),
+        PgFilterOperator::IsNotNull => cell.is_some(),
+        PgFilterOperator::Contains => cell
+            .map(|v| v.to_lowercase().contains(&target.to_lowercase()))
+            .unwrap_or(false),
+        PgFilterOperator::Equals => cell == Some(target),
+        PgFilterOperator::NotEquals => cell.is_some_and(|v| v != target),
+        PgFilterOperator::StartsWith => cell
+            .map(|v| v.to_lowercase().starts_with(&target.to_lowercase()))
+            .unwrap_or(false),
+        PgFilterOperator::EndsWith => cell
+            .map(|v| v.to_lowercase().ends_with(&target.to_lowercase()))
+            .unwrap_or(false),
+        PgFilterOperator::Gt
+        | PgFilterOperator::Gte
+        | PgFilterOperator::Lt
+        | PgFilterOperator::Lte => {
+            let Some(val) = cell else { return false };
+            let ord = compare_cell(&Some(val.to_string()), &Some(target.to_string()), numeric);
+            match filter.operator {
+                PgFilterOperator::Gt => ord.is_gt(),
+                PgFilterOperator::Gte => ord.is_ge(),
+                PgFilterOperator::Lt => ord.is_lt(),
+                PgFilterOperator::Lte => ord.is_le(),
+                _ => false,
+            }
+        }
+    }
+}
+
+fn row_matches_expected(
+    row: &PgDataRow,
+    columns: &[PgColumnMeta],
+    expected: &HashMap<String, Option<String>>,
+) -> bool {
+    for (col_name, exp_val) in expected {
+        if let Some(col_ix) = columns.iter().position(|c| c.name == *col_name)
+            && row.cells.get(col_ix).cloned().flatten() != *exp_val
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn payload_len(payload: &RedisValuePayload) -> u64 {
+    match payload {
+        RedisValuePayload::String { value, .. } => value.len() as u64,
+        RedisValuePayload::Hash(v) => v.len() as u64,
+        RedisValuePayload::List(v) => v.len() as u64,
+        RedisValuePayload::Set(v) => v.len() as u64,
+        RedisValuePayload::ZSet(v) => v.len() as u64,
+        RedisValuePayload::Stream(v) => v.len() as u64,
+        RedisValuePayload::Unsupported(_) => 0,
+    }
+}
+
 #[async_trait]
 impl DbGateBackend for MockBackend {
-    async fn list_workspace_layout(&self) -> Result<WorkspaceLayout> {
+    fn is_mock(&self) -> bool {
+        true
+    }
+
+    fn default_table_limit(&self) -> Option<usize> {
+        None
+    }
+
+    async fn list_workspace_layout(&self) -> BackendResult<WorkspaceLayout> {
         let state = self.state.read().await;
         Ok(WorkspaceLayout {
             folders: state.folders.clone(),
@@ -1212,38 +1160,530 @@ impl DbGateBackend for MockBackend {
         })
     }
 
-    async fn connect_profile(&self, profile_id: &str) -> Result<ConnectSession> {
+    async fn save_connection(&self, input: SaveConnectionInput) -> BackendResult<SavedProfile> {
+        let mut state = self.state.write().await;
+        let id = input.id.unwrap_or_else(|| {
+            let seq = state.next_seq;
+            state.next_seq += 1;
+            format!("prof-mock-{seq}")
+        });
+        let existing_app = state
+            .profiles
+            .iter()
+            .find(|p| p.profile.id == id)
+            .map(|p| ProfileAppearance {
+                is_production: p.is_production,
+                accent_hex: p.accent_hex,
+            });
+        let (engine, host, port, database, user, ssl_mode, db, username, tls, tls_verify, ssh_tunnel) =
+            match input.connect_input {
+                ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host,
+                    port,
+                    database,
+                    user,
+                    ssl_mode,
+                    ssh_tunnel,
+                    ..
+                }) => (
+                    EngineKind::Postgres,
+                    host,
+                    port.unwrap_or(5432),
+                    database,
+                    Some(user),
+                    ssl_mode,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ssh_tunnel.map(|s| SavedSshTunnelProfile {
+                        host: s.host,
+                        port: s.port.unwrap_or(22),
+                        user: s.user,
+                        auth_mode: s.auth_mode,
+                        private_key_path: s.private_key_path,
+                        strict_host_key_check: s.strict_host_key_check.unwrap_or(false),
+                    }),
+                ),
+                ConnectInput::Postgres(PostgresConnectInput::Uri { uri, .. }) => (
+                    EngineKind::Postgres,
+                    uri,
+                    5432,
+                    Some("postgres".into()),
+                    Some("postgres".into()),
+                    Some("prefer".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                ConnectInput::Redis(RedisConnectInput::Params {
+                    host,
+                    port,
+                    db,
+                    username,
+                    tls,
+                    tls_verify,
+                    ssh_tunnel,
+                    ..
+                }) => (
+                    EngineKind::Redis,
+                    host,
+                    port.unwrap_or(6379),
+                    None,
+                    None,
+                    None,
+                    Some(db.unwrap_or(0)),
+                    username,
+                    tls,
+                    tls_verify,
+                    ssh_tunnel.map(|s| SavedSshTunnelProfile {
+                        host: s.host,
+                        port: s.port.unwrap_or(22),
+                        user: s.user,
+                        auth_mode: s.auth_mode,
+                        private_key_path: s.private_key_path,
+                        strict_host_key_check: s.strict_host_key_check.unwrap_or(false),
+                    }),
+                ),
+                ConnectInput::Redis(RedisConnectInput::Uri { uri, .. }) => (
+                    EngineKind::Redis,
+                    uri,
+                    6379,
+                    None,
+                    None,
+                    None,
+                    Some(0),
+                    None,
+                    Some(false),
+                    Some(false),
+                    None,
+                ),
+            };
+        let name = input
+            .name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{host}:{port}"));
+        let app = existing_app.unwrap_or_else(|| ProfileAppearance::default_for(engine));
+        let core_profile = SavedConnectionProfile {
+            id: id.clone(),
+            name,
+            engine,
+            host,
+            port,
+            database,
+            user,
+            ssl_mode,
+            ssh_tunnel,
+            db,
+            username,
+            tls,
+            tls_verify,
+            ssl_certs: None,
+            folder_id: input.folder_id,
+            sort_order: state.profiles.len() as i64,
+            save_secrets: input.save_secrets,
+            has_saved_password: input.save_secrets,
+            has_saved_ssh_password: false,
+            has_saved_ssh_passphrase: false,
+            has_saved_client_key_password: false,
+            updated_at: now_unix_secs(),
+        };
+        let saved = SavedProfile::from_core(core_profile, Some(app));
+        if let Some(slot) = state.profiles.iter_mut().find(|p| p.profile.id == id) {
+            *slot = saved.clone();
+        } else {
+            state.profiles.push(saved.clone());
+        }
+        Ok(saved)
+    }
+
+    async fn delete_saved_connection(&self, profile_id: &str) -> BackendResult<()> {
+        let mut state = self.state.write().await;
+        state.profiles.retain(|p| p.profile.id != profile_id);
+        Ok(())
+    }
+
+    async fn save_connection_folder(&self, input: SaveFolderInput) -> BackendResult<SavedFolder> {
+        let name = input.name.trim().to_owned();
+        if name.is_empty() {
+            return Err(CommandError::validation("폴더 이름을 입력하세요.", false));
+        }
+        let mut state = self.state.write().await;
+        if let Some(existing_id) = input.id
+            && let Some(folder) = state.folders.iter_mut().find(|f| f.id == existing_id)
+        {
+            folder.name = name;
+            if let Some(collapsed) = input.collapsed {
+                folder.collapsed = collapsed;
+            }
+            folder.updated_at = now_unix_secs();
+            return Ok(folder.clone());
+        }
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let folder = SavedFolder {
+            id: format!("folder-mock-{seq}"),
+            name,
+            collapsed: input.collapsed.unwrap_or(false),
+            sort_order: state.folders.len() as i64,
+            updated_at: now_unix_secs(),
+        };
+        state.folders.push(folder.clone());
+        Ok(folder)
+    }
+
+    async fn delete_connection_folder(&self, folder_id: &str) -> BackendResult<WorkspaceLayout> {
+        let mut state = self.state.write().await;
+        state.folders.retain(|f| f.id != folder_id);
+        for p in &mut state.profiles {
+            if p.profile.folder_id.as_deref() == Some(folder_id) {
+                p.profile.folder_id = None;
+            }
+        }
+        Ok(WorkspaceLayout {
+            folders: state.folders.clone(),
+            profiles: state.profiles.clone(),
+        })
+    }
+
+    async fn reorder_connections(
+        &self,
+        input: ReorderConnectionsInput,
+    ) -> BackendResult<WorkspaceLayout> {
+        let mut state = self.state.write().await;
+        if let Some(order) = input.folder_order {
+            for (idx, fid) in order.iter().enumerate() {
+                if let Some(f) = state.folders.iter_mut().find(|f| &f.id == fid) {
+                    f.sort_order = idx as i64;
+                }
+            }
+            state.folders.sort_by_key(|f| f.sort_order);
+        }
+        if let Some(placements) = input.profile_placements {
+            for pl in placements {
+                if let Some(p) = state.profiles.iter_mut().find(|p| p.profile.id == pl.id) {
+                    p.profile.folder_id = pl.folder_id;
+                    p.profile.sort_order = pl.sort_order;
+                }
+            }
+            state.profiles.sort_by_key(|p| p.profile.sort_order);
+        }
+        Ok(WorkspaceLayout {
+            folders: state.folders.clone(),
+            profiles: state.profiles.clone(),
+        })
+    }
+
+    async fn set_profile_appearance(
+        &self,
+        profile_id: &str,
+        appearance: ProfileAppearance,
+    ) -> BackendResult<()> {
+        let mut state = self.state.write().await;
+        if let Some(p) = state
+            .profiles
+            .iter_mut()
+            .find(|p| p.profile.id == profile_id)
+        {
+            p.is_production = appearance.is_production;
+            p.accent_hex = appearance.accent_hex;
+        }
+        Ok(())
+    }
+
+    async fn connect(
+        &self,
+        input: ConnectInput,
+        label: Option<String>,
+        appearance: Option<ProfileAppearance>,
+    ) -> BackendResult<ConnectSession> {
+        let mut state = self.state.write().await;
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let connection_id = format!("conn-mock-{seq}");
+
+        match input {
+            ConnectInput::Postgres(pg_in) => {
+                let (host, port, database, user, ssl_mode, ssh_tunnel) = match pg_in {
+                    PostgresConnectInput::Params {
+                        host,
+                        port,
+                        database,
+                        user,
+                        ssl_mode,
+                        ssh_tunnel,
+                        ..
+                    } => (
+                        host,
+                        port.unwrap_or(5432),
+                        database.unwrap_or_else(|| "commerce".into()),
+                        user,
+                        ssl_mode.unwrap_or_else(|| "prefer".into()),
+                        ssh_tunnel,
+                    ),
+                    PostgresConnectInput::Uri {
+                        uri, ssh_tunnel, ..
+                    } => (
+                        uri,
+                        5432,
+                        "commerce".into(),
+                        "postgres".into(),
+                        "prefer".into(),
+                        ssh_tunnel,
+                    ),
+                };
+                let app =
+                    appearance.unwrap_or_else(|| ProfileAppearance::default_for(EngineKind::Postgres));
+                let name = label.unwrap_or_else(|| format!("{host}:{port}"));
+                state.active_dbs.insert(connection_id.clone(), database.clone());
+                state.ad_hoc_sessions.insert(
+                    connection_id.clone(),
+                    (
+                        EngineKind::Postgres,
+                        name.clone(),
+                        host.clone(),
+                        port,
+                        app.is_production,
+                        app.accent_hex,
+                    ),
+                );
+                Ok(ConnectSession::Postgres {
+                    connection_id,
+                    profile_id: None,
+                    profile_name: name,
+                    is_production: app.is_production,
+                    accent_hex: app.accent_hex,
+                    info: ConnectionInfo {
+                        host,
+                        port,
+                        database,
+                        user,
+                        ssl_mode,
+                        ssl_active: app.is_production,
+                        server_version: "PostgreSQL 16.4 (Mock)".into(),
+                        ssh_tunnel: ssh_tunnel.map(|s| SshTunnelInfo {
+                            host: s.host,
+                            port: s.port.unwrap_or(22),
+                            user: s.user,
+                            auth_mode: s.auth_mode,
+                        }),
+                        ssl_certs: None,
+                    },
+                    relations: Self::relations_for_state(&state),
+                    databases: vec![
+                        "commerce".into(),
+                        "warehouse".into(),
+                        "billing".into(),
+                        "postgres".into(),
+                    ],
+                })
+            }
+            ConnectInput::Redis(rd_in) => {
+                let (host, port, db, username, tls, tls_verify, ssh_tunnel) = match rd_in {
+                    RedisConnectInput::Params {
+                        host,
+                        port,
+                        db,
+                        username,
+                        tls,
+                        tls_verify,
+                        ssh_tunnel,
+                        ..
+                    } => (
+                        host,
+                        port.unwrap_or(6379),
+                        db.unwrap_or(0),
+                        username,
+                        tls.unwrap_or(false),
+                        tls_verify.unwrap_or(false),
+                        ssh_tunnel,
+                    ),
+                    RedisConnectInput::Uri {
+                        uri, ssh_tunnel, ..
+                    } => (uri, 6379, 0, None, false, false, ssh_tunnel),
+                };
+                let app =
+                    appearance.unwrap_or_else(|| ProfileAppearance::default_for(EngineKind::Redis));
+                let name = label.unwrap_or_else(|| format!("{host}:{port}"));
+                state.active_dbs.insert(connection_id.clone(), db.to_string());
+                state.ad_hoc_sessions.insert(
+                    connection_id.clone(),
+                    (
+                        EngineKind::Redis,
+                        name.clone(),
+                        host.clone(),
+                        port,
+                        app.is_production,
+                        app.accent_hex,
+                    ),
+                );
+                let all_keys = Self::redis_entries(&state);
+                let total = all_keys.len() as u64;
+                let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
+                let has_more = (page_keys.len() as u64) < total;
+                Ok(ConnectSession::Redis {
+                    connection_id,
+                    profile_id: None,
+                    profile_name: name,
+                    is_production: app.is_production,
+                    accent_hex: app.accent_hex,
+                    info: RedisConnectionInfo {
+                        host,
+                        port,
+                        db,
+                        username,
+                        tls_active: tls,
+                        tls_verified: tls_verify,
+                        server_version: "Redis 7.4.1 (Mock)".into(),
+                        db_size: total,
+                        ssh_tunnel: ssh_tunnel.map(|s| SshTunnelInfo {
+                            host: s.host,
+                            port: s.port.unwrap_or(22),
+                            user: s.user,
+                            auth_mode: s.auth_mode,
+                        }),
+                        ssl_certs: None,
+                    },
+                    keys: page_keys,
+                    cursor: if has_more { 200 } else { 0 },
+                    has_more,
+                    databases: (0..16).collect(),
+                })
+            }
+        }
+    }
+
+    async fn test_connection(
+        &self,
+        input: ConnectInput,
+        _profile_id: Option<&str>,
+    ) -> BackendResult<TestConnectionResponse> {
+        match input {
+            ConnectInput::Postgres(PostgresConnectInput::Params {
+                host,
+                port,
+                database,
+                ssl_mode,
+                ssh_tunnel,
+                ..
+            }) => Ok(TestConnectionResponse {
+                engine: SavedEngine::Postgres,
+                host,
+                port: port.unwrap_or(5432),
+                database: Some(database.unwrap_or_else(|| "postgres".into())),
+                db: None,
+                server_version: "PostgreSQL 16.4 (Mock)".into(),
+                tls_active: ssl_mode.as_deref() != Some("disable"),
+                tls_verified: matches!(ssl_mode.as_deref(), Some("verify-ca" | "verify-full")),
+                ssl_mode: Some(ssl_mode.unwrap_or_else(|| "prefer".into())),
+                ssh_active: ssh_tunnel.is_some(),
+                elapsed_ms: 4,
+            }),
+            ConnectInput::Postgres(PostgresConnectInput::Uri { uri, ssh_tunnel, .. }) => {
+                Ok(TestConnectionResponse {
+                    engine: SavedEngine::Postgres,
+                    host: uri,
+                    port: 5432,
+                    database: Some("postgres".into()),
+                    db: None,
+                    server_version: "PostgreSQL 16.4 (Mock)".into(),
+                    tls_active: false,
+                    tls_verified: false,
+                    ssl_mode: Some("prefer".into()),
+                    ssh_active: ssh_tunnel.is_some(),
+                    elapsed_ms: 4,
+                })
+            }
+            ConnectInput::Redis(RedisConnectInput::Params {
+                host,
+                port,
+                db,
+                tls,
+                tls_verify,
+                ssh_tunnel,
+                ..
+            }) => Ok(TestConnectionResponse {
+                engine: SavedEngine::Redis,
+                host,
+                port: port.unwrap_or(6379),
+                database: None,
+                db: Some(db.unwrap_or(0)),
+                server_version: "Redis 7.4.1 (Mock)".into(),
+                tls_active: tls.unwrap_or(false),
+                tls_verified: tls_verify.unwrap_or(false),
+                ssl_mode: None,
+                ssh_active: ssh_tunnel.is_some(),
+                elapsed_ms: 2,
+            }),
+            ConnectInput::Redis(RedisConnectInput::Uri { uri, ssh_tunnel, .. }) => {
+                Ok(TestConnectionResponse {
+                    engine: SavedEngine::Redis,
+                    host: uri,
+                    port: 6379,
+                    database: None,
+                    db: Some(0),
+                    server_version: "Redis 7.4.1 (Mock)".into(),
+                    tls_active: false,
+                    tls_verified: false,
+                    ssl_mode: None,
+                    ssh_active: ssh_tunnel.is_some(),
+                    elapsed_ms: 2,
+                })
+            }
+        }
+    }
+
+    async fn connect_saved_connection(
+        &self,
+        profile_id: &str,
+        _secrets: Option<ConnectSecretsOverride>,
+        database_override: Option<&str>,
+    ) -> BackendResult<ConnectSession> {
         let state = self.state.read().await;
         let profile = state
             .profiles
             .iter()
-            .find(|p| p.id == profile_id)
+            .find(|p| p.profile.id == profile_id)
             .cloned()
-            .ok_or_else(|| anyhow!("unknown profile: {profile_id}"))?;
-        let connection_id = format!("conn-{}", profile.id);
+            .ok_or_else(|| {
+                CommandError::validation(format!("알 수 없는 프로필입니다: {profile_id}"), false)
+            })?;
+        let connection_id = format!("conn-{}", profile.profile.id);
 
-        match profile.engine {
+        match profile.profile.engine {
             EngineKind::Postgres => {
-                let db_name = state
-                    .active_dbs
-                    .get(&connection_id)
-                    .cloned()
-                    .or_else(|| profile.database.clone())
+                let db_name = database_override
+                    .map(str::to_owned)
+                    .or_else(|| state.active_dbs.get(&connection_id).cloned())
+                    .or_else(|| profile.profile.database.clone())
                     .unwrap_or_else(|| "postgres".into());
                 Ok(ConnectSession::Postgres {
                     connection_id,
-                    profile_id: profile.id,
-                    profile_name: profile.name,
+                    profile_id: Some(profile.profile.id.clone()),
+                    profile_name: profile.profile.name.clone(),
                     is_production: profile.is_production,
                     accent_hex: profile.accent_hex,
-                    info: PgConnectionInfo {
-                        host: profile.host,
-                        port: profile.port,
+                    info: ConnectionInfo {
+                        host: profile.profile.host,
+                        port: profile.profile.port,
                         database: db_name,
-                        user: profile.user.unwrap_or_else(|| "postgres".into()),
-                        server_version: "PostgreSQL 16.4 (Mock)".into(),
+                        user: profile.profile.user.unwrap_or_else(|| "postgres".into()),
+                        ssl_mode: profile
+                            .profile
+                            .ssl_mode
+                            .unwrap_or_else(|| "prefer".into()),
                         ssl_active: profile.is_production,
-                        ssh_tunnel: profile.ssh_tunnel,
+                        server_version: "PostgreSQL 16.4 (Mock)".into(),
+                        ssh_tunnel: profile.profile.ssh_tunnel.map(|s| SshTunnelInfo {
+                            host: s.host,
+                            port: s.port,
+                            user: s.user,
+                            auth_mode: s.auth_mode,
+                        }),
+                        ssl_certs: profile.profile.ssl_certs,
                     },
                     relations: Self::relations_for_state(&state),
                     databases: vec![
@@ -1255,227 +1695,181 @@ impl DbGateBackend for MockBackend {
                 })
             }
             EngineKind::Redis => {
-                let db_idx = state
-                    .active_dbs
-                    .get(&connection_id)
+                let db_idx = database_override
                     .and_then(|s| s.parse::<i64>().ok())
-                    .or(profile.db)
+                    .or_else(|| {
+                        state
+                            .active_dbs
+                            .get(&connection_id)
+                            .and_then(|s| s.parse::<i64>().ok())
+                    })
+                    .or(profile.profile.db)
                     .unwrap_or(0);
-                let keys = Self::redis_entries(&state);
+                let all_keys = Self::redis_entries(&state);
+                let total = all_keys.len() as u64;
+                let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
+                let has_more = (page_keys.len() as u64) < total;
                 Ok(ConnectSession::Redis {
                     connection_id,
-                    profile_id: profile.id,
-                    profile_name: profile.name,
+                    profile_id: Some(profile.profile.id.clone()),
+                    profile_name: profile.profile.name.clone(),
                     is_production: profile.is_production,
                     accent_hex: profile.accent_hex,
                     info: RedisConnectionInfo {
-                        host: profile.host,
-                        port: profile.port,
+                        host: profile.profile.host,
+                        port: profile.profile.port,
                         db: db_idx,
+                        username: profile.profile.username,
+                        tls_active: profile.profile.tls.unwrap_or(profile.is_production),
+                        tls_verified: profile.profile.tls_verify.unwrap_or(profile.is_production),
                         server_version: "Redis 7.4.1 (Mock)".into(),
-                        db_size: keys.len() as u64,
-                        tls_active: profile.is_production,
-                        ssh_tunnel: profile.ssh_tunnel,
+                        db_size: total,
+                        ssh_tunnel: profile.profile.ssh_tunnel.map(|s| SshTunnelInfo {
+                            host: s.host,
+                            port: s.port,
+                            user: s.user,
+                            auth_mode: s.auth_mode,
+                        }),
+                        ssl_certs: profile.profile.ssl_certs,
                     },
-                    keys,
+                    keys: page_keys,
+                    cursor: if has_more { 200 } else { 0 },
+                    has_more,
                     databases: (0..16).collect(),
                 })
             }
         }
     }
 
-    async fn disconnect(&self, _connection_id: &str) -> Result<()> {
+    async fn disconnect(&self, connection_id: &str) -> BackendResult<()> {
+        let mut state = self.state.write().await;
+        state.ad_hoc_sessions.remove(connection_id);
         Ok(())
     }
 
-    async fn switch_database(&self, connection_id: &str, database: &str) -> Result<ConnectSession> {
-        let profile_id = connection_id
-            .strip_prefix("conn-")
-            .unwrap_or(connection_id)
-            .to_string();
-        {
+    async fn disconnect_all(&self) -> BackendResult<()> {
+        let mut state = self.state.write().await;
+        state.ad_hoc_sessions.clear();
+        Ok(())
+    }
+
+    async fn refresh(&self, _connection_id: &str) -> BackendResult<RefreshResponse> {
+        let state = self.state.read().await;
+        let relations = Self::relations_for_state(&state)
+            .into_iter()
+            .map(|r| dbgate_core::Relation {
+                schema: r.schema,
+                name: r.name,
+                kind: r.kind,
+            })
+            .collect();
+        Ok(RefreshResponse {
+            relations,
+            databases: vec![
+                "commerce".into(),
+                "warehouse".into(),
+                "billing".into(),
+                "postgres".into(),
+            ],
+        })
+    }
+
+    async fn switch_database(
+        &self,
+        connection_id: &str,
+        database: &str,
+    ) -> BackendResult<ConnectSession> {
+        let ad_hoc = {
             let mut state = self.state.write().await;
             state
                 .active_dbs
                 .insert(connection_id.to_string(), database.to_string());
-        }
-        self.connect_profile(&profile_id).await
-    }
-
-    async fn pg_load_table_data(
-        &self,
-        _connection_id: &str,
-        schema: &str,
-        table: &str,
-        options: PgTableQueryOptions,
-    ) -> Result<PgTableData> {
-        let started = Instant::now();
-        let state = self.state.read().await;
-        let store = state
-            .pg_tables
-            .get(&(schema.to_string(), table.to_string()))
-            .ok_or_else(|| anyhow!("relation {schema}.{table} not found"))?;
-
-        let filter_lower = options
-            .quick_filter
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase);
-
-        let mut rows: Vec<PgDataRow> = if let Some(ref needle) = filter_lower {
-            store
-                .rows
-                .iter()
-                .filter(|r| {
-                    r.cells.iter().any(|c| {
-                        c.as_deref()
-                            .map(|v| v.to_lowercase().contains(needle))
-                            .unwrap_or_else(|| needle == "null")
-                    })
-                })
-                .cloned()
-                .collect()
-        } else {
-            store.rows.clone()
+            state.ad_hoc_sessions.get(connection_id).cloned()
         };
 
-        let total_rows = rows.len();
-
-        if let (Some(col_name), Some(dir)) = (&options.sort_column, options.sort_direction)
-            && let Some((col_ix, col_meta)) = store
-                .columns
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.name == *col_name)
-            {
-                let numeric = matches!(
-                    col_meta.type_name.as_str(),
-                    "bigint" | "integer" | "numeric" | "int4" | "int8"
-                );
-                rows.sort_by(|a, b| {
-                    let ord = compare_cell(&a.cells[col_ix], &b.cells[col_ix], numeric);
-                    match dir {
-                        PgSortDirection::Asc => ord,
-                        PgSortDirection::Desc => ord.reverse(),
-                    }
-                });
-            }
-
-        if let Some(limit) = options.limit
-            && rows.len() > limit {
-                rows.truncate(limit);
-            }
-
-        Ok(PgTableData {
-            schema: schema.to_string(),
-            name: table.to_string(),
-            kind: store.kind.clone(),
-            editable: store.editable,
-            columns: store.columns.clone(),
-            rows,
-            total_rows,
-            elapsed_ms: started.elapsed().as_millis().max(1) as u64,
-        })
-    }
-
-    async fn pg_apply_table_changes(
-        &self,
-        _connection_id: &str,
-        changes: PgTableChanges,
-    ) -> Result<PgApplyResult> {
-        let started = Instant::now();
-        let mut state = self.state.write().await;
-        let next_id_start = state.next_insert_id;
-        let mut next_id = next_id_start;
-
-        let store = state
-            .pg_tables
-            .get_mut(&(changes.schema.clone(), changes.name.clone()))
-            .ok_or_else(|| anyhow!("relation {}.{} not found", changes.schema, changes.name))?;
-        if !store.editable {
-            bail!("relation {}.{} is read-only", changes.schema, changes.name);
-        }
-
-        let mut updated = 0usize;
-        for (row_id, cell_edits) in &changes.updates {
-            if let Some(row) = store.rows.iter_mut().find(|r| r.row_id == *row_id) {
-                for (&col_ix, edit_val) in cell_edits {
-                    if col_ix < row.cells.len() && store.columns[col_ix].editable {
-                        row.cells[col_ix] = match edit_val {
-                            PgCellEditValue::Null => None,
-                            PgCellEditValue::Value(v) => Some(v.clone()),
-                        };
-                        updated += 1;
-                    }
+        if let Some((engine, name, host, port, is_production, accent_hex)) = ad_hoc {
+            let state = self.state.read().await;
+            return match engine {
+                EngineKind::Postgres => Ok(ConnectSession::Postgres {
+                    connection_id: connection_id.to_owned(),
+                    profile_id: None,
+                    profile_name: name,
+                    is_production,
+                    accent_hex,
+                    info: ConnectionInfo {
+                        host,
+                        port,
+                        database: database.to_owned(),
+                        user: "postgres".into(),
+                        ssl_mode: "prefer".into(),
+                        ssl_active: is_production,
+                        server_version: "PostgreSQL 16.4 (Mock)".into(),
+                        ssh_tunnel: None,
+                        ssl_certs: None,
+                    },
+                    relations: Self::relations_for_state(&state),
+                    databases: vec![
+                        "commerce".into(),
+                        "warehouse".into(),
+                        "billing".into(),
+                        "postgres".into(),
+                    ],
+                }),
+                EngineKind::Redis => {
+                    let db_idx = database.parse::<i64>().unwrap_or(0);
+                    let all_keys = Self::redis_entries(&state);
+                    let total = all_keys.len() as u64;
+                    let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
+                    let has_more = (page_keys.len() as u64) < total;
+                    Ok(ConnectSession::Redis {
+                        connection_id: connection_id.to_owned(),
+                        profile_id: None,
+                        profile_name: name,
+                        is_production,
+                        accent_hex,
+                        info: RedisConnectionInfo {
+                            host,
+                            port,
+                            db: db_idx,
+                            username: None,
+                            tls_active: is_production,
+                            tls_verified: is_production,
+                            server_version: "Redis 7.4.1 (Mock)".into(),
+                            db_size: total,
+                            ssh_tunnel: None,
+                            ssl_certs: None,
+                        },
+                        keys: page_keys,
+                        cursor: if has_more { 200 } else { 0 },
+                        has_more,
+                        databases: (0..16).collect(),
+                    })
                 }
-            }
+            };
         }
 
-        let mut deleted = 0usize;
-        if !changes.deletes.is_empty() {
-            let before = store.rows.len();
-            store
-                .rows
-                .retain(|r| !changes.deletes.iter().any(|d| d == &r.row_id));
-            deleted = before - store.rows.len();
-        }
-
-        let mut inserted = 0usize;
-        for mut cells in changes.inserts {
-            let new_id = next_id;
-            next_id += 1;
-            if cells.len() < store.columns.len() {
-                cells.resize(store.columns.len(), None);
-            }
-            if !store.columns.is_empty() && store.columns[0].is_primary_key && cells[0].is_none() {
-                cells[0] = Some(new_id.to_string());
-            }
-            let row_id = cells[0].clone().unwrap_or_else(|| new_id.to_string());
-            store.rows.insert(0, PgDataRow { row_id, cells });
-            inserted += 1;
-        }
-
-        state.next_insert_id = next_id;
-        Ok(PgApplyResult {
-            updated,
-            inserted,
-            deleted,
-            elapsed_ms: started.elapsed().as_millis().max(2) as u64,
-        })
+        let profile_id = connection_id
+            .strip_prefix("conn-")
+            .unwrap_or(connection_id)
+            .to_string();
+        self.connect_saved_connection(&profile_id, None, Some(database))
+            .await
     }
 
-    async fn pg_get_ddl(
-        &self,
-        _connection_id: &str,
-        schema: &str,
-        table: &str,
-    ) -> Result<PgDdl> {
-        let started = Instant::now();
-        let state = self.state.read().await;
-        let store = state
-            .pg_tables
-            .get(&(schema.to_string(), table.to_string()))
-            .ok_or_else(|| anyhow!("relation {schema}.{table} not found"))?;
-        Ok(PgDdl {
-            schema: schema.to_string(),
-            name: table.to_string(),
-            ddl: store.ddl.clone(),
-            elapsed_ms: started.elapsed().as_millis().max(1) as u64,
-        })
-    }
-
-    async fn pg_execute_sql(&self, _connection_id: &str, sql: &str) -> Result<PgQueryResult> {
+    async fn execute(&self, _connection_id: &str, sql: &str) -> BackendResult<PgQueryResult> {
         let started = Instant::now();
         let trimmed = sql.trim();
         if trimmed.is_empty() {
-            bail!("실행할 SQL 쿼리가 비어 있습니다.");
+            return Err(CommandError::validation(
+                "실행할 SQL 쿼리가 비어 있습니다.",
+                false,
+            ));
         }
         let lower = trimmed.to_lowercase();
         let state = self.state.read().await;
 
         if lower.contains("group by") && lower.contains("segment") {
-            return Ok(PgQueryResult {
+            let qr = QueryResult {
                 columns: vec![
                     "segment".into(),
                     "order_count".into(),
@@ -1513,7 +1907,13 @@ impl DbGateBackend for MockBackend {
                         Some("2026-12-22 13:47:02+09".into()),
                     ],
                 ],
-                affected_rows: 4,
+                count: 4,
+                truncated: false,
+                truncation_reason: None,
+                statement_count: 1,
+            };
+            return Ok(PgQueryResult {
+                result: qr,
                 elapsed_ms: started.elapsed().as_millis().max(2) as u64,
                 summary: "4행".into(),
             });
@@ -1525,13 +1925,19 @@ impl DbGateBackend for MockBackend {
                 .get(&("public".into(), "orders".into()))
                 .map(|t| t.rows.len())
                 .unwrap_or(0);
-            return Ok(PgQueryResult {
+            let qr = QueryResult {
                 columns: vec!["total_orders".into(), "engine".into()],
                 rows: vec![vec![
                     Some(count.to_string()),
                     Some("PostgreSQL 16.4 (Mock)".into()),
                 ]],
-                affected_rows: 1,
+                count: 1,
+                truncated: false,
+                truncation_reason: None,
+                statement_count: 1,
+            };
+            return Ok(PgQueryResult {
+                result: qr,
                 elapsed_ms: started.elapsed().as_millis().max(1) as u64,
                 summary: "1행".into(),
             });
@@ -1550,9 +1956,14 @@ impl DbGateBackend for MockBackend {
                 .collect();
             let n = rows.len() as u64;
             return Ok(PgQueryResult {
-                columns: store.columns.iter().map(|c| c.name.clone()).collect(),
-                rows,
-                affected_rows: n,
+                result: QueryResult {
+                    columns: store.columns.iter().map(|c| c.name.clone()).collect(),
+                    rows,
+                    count: n,
+                    truncated: false,
+                    truncation_reason: None,
+                    statement_count: 1,
+                },
                 elapsed_ms: started.elapsed().as_millis().max(2) as u64,
                 summary: format!("{n}행"),
             });
@@ -1578,71 +1989,388 @@ impl DbGateBackend for MockBackend {
                 .collect();
             let n = rows.len() as u64;
             return Ok(PgQueryResult {
-                columns: store.columns.iter().map(|c| c.name.clone()).collect(),
-                rows,
-                affected_rows: n,
+                result: QueryResult {
+                    columns: store.columns.iter().map(|c| c.name.clone()).collect(),
+                    rows,
+                    count: n,
+                    truncated: false,
+                    truncation_reason: None,
+                    statement_count: 1,
+                },
                 elapsed_ms: started.elapsed().as_millis().max(2) as u64,
                 summary: format!("{n}행"),
             });
         }
 
         Ok(PgQueryResult {
-            columns: vec!["status".into(), "sql_preview".into()],
-            rows: vec![vec![
-                Some("OK (Mock executed)".into()),
-                Some(trimmed.chars().take(120).collect()),
-            ]],
-            affected_rows: 1,
+            result: QueryResult {
+                columns: vec!["status".into(), "sql_preview".into()],
+                rows: vec![vec![
+                    Some("OK (Mock executed)".into()),
+                    Some(trimmed.chars().take(120).collect()),
+                ]],
+                count: 1,
+                truncated: false,
+                truncation_reason: None,
+                statement_count: 1,
+            },
             elapsed_ms: started.elapsed().as_millis().max(1) as u64,
             summary: "1행 영향받음".into(),
+        })
+    }
+
+    async fn pg_get_ddl(
+        &self,
+        _connection_id: &str,
+        schema: &str,
+        table: &str,
+    ) -> BackendResult<PgDdl> {
+        let started = Instant::now();
+        let state = self.state.read().await;
+        let store = state
+            .pg_tables
+            .get(&(schema.to_string(), table.to_string()))
+            .ok_or_else(|| {
+                CommandError::sql(None, format!("릴레이션 {schema}.{table}을(를) 찾을 수 없습니다."))
+            })?;
+        Ok(PgDdl {
+            schema: schema.to_string(),
+            name: table.to_string(),
+            kind: store.kind.clone(),
+            ddl: store.ddl.clone(),
+            notes: vec![],
+            elapsed_ms: started.elapsed().as_millis().max(1) as u64,
+        })
+    }
+
+    async fn pg_load_table_data(
+        &self,
+        _connection_id: &str,
+        schema: &str,
+        table: &str,
+        options: PgTableQueryOptions,
+    ) -> BackendResult<PgTableData> {
+        let started = Instant::now();
+        let state = self.state.read().await;
+        let store = state
+            .pg_tables
+            .get(&(schema.to_string(), table.to_string()))
+            .ok_or_else(|| {
+                CommandError::sql(None, format!("릴레이션 {schema}.{table}을(를) 찾을 수 없습니다."))
+            })?;
+
+        let filter_lower = options
+            .quick_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let mut rows: Vec<PgDataRow> = store
+            .rows
+            .iter()
+            .filter(|r| {
+                if let Some(ref needle) = filter_lower {
+                    let matched = r.cells.iter().any(|c| {
+                        c.as_deref()
+                            .map(|v| v.to_lowercase().contains(needle))
+                            .unwrap_or_else(|| needle == "null")
+                    });
+                    if !matched {
+                        return false;
+                    }
+                }
+                for flt in &options.filters {
+                    let Some((col_ix, col_meta)) = store
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name == flt.column)
+                    else {
+                        return false;
+                    };
+                    let numeric = matches!(
+                        col_meta.type_name.as_str(),
+                        "bigint" | "integer" | "numeric" | "int4" | "int8"
+                    );
+                    let cell = r.cells.get(col_ix).and_then(|c| c.as_deref());
+                    if !matches_filter(cell, flt, numeric) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        let total_rows = rows.len();
+
+        if !options.sort.is_empty() {
+            let sort_specs: Vec<(usize, bool, PgSortDirection)> = options
+                .sort
+                .iter()
+                .filter_map(|s| {
+                    let (col_ix, col_meta) = store
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name == s.column)?;
+                    let numeric = matches!(
+                        col_meta.type_name.as_str(),
+                        "bigint" | "integer" | "numeric" | "int4" | "int8"
+                    );
+                    Some((col_ix, numeric, s.direction))
+                })
+                .collect();
+
+            if !sort_specs.is_empty() {
+                rows.sort_by(|a, b| {
+                    for &(col_ix, numeric, dir) in &sort_specs {
+                        let ord = compare_cell(&a.cells[col_ix], &b.cells[col_ix], numeric);
+                        let directed = match dir {
+                            PgSortDirection::Asc => ord,
+                            PgSortDirection::Desc => ord.reverse(),
+                        };
+                        if directed != std::cmp::Ordering::Equal {
+                            return directed;
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+            }
+        }
+
+        let offset = options.offset;
+        let effective_limit = options.limit.unwrap_or(total_rows.max(1));
+        let paged_rows: Vec<PgDataRow> = if let Some(limit) = options.limit {
+            rows.into_iter().skip(offset).take(limit).collect()
+        } else {
+            rows.into_iter().skip(offset).collect()
+        };
+        let has_more = options
+            .limit
+            .is_some_and(|lim| offset.saturating_add(lim) < total_rows);
+
+        Ok(PgTableData {
+            schema: schema.to_string(),
+            name: table.to_string(),
+            kind: store.kind.clone(),
+            editable: store.editable,
+            identity_mode: store.identity_mode,
+            primary_key_columns: store.primary_key_columns.clone(),
+            read_only_reason: store.read_only_reason.clone(),
+            columns: store.columns.clone(),
+            foreign_keys: vec![],
+            rows: paged_rows,
+            limit: effective_limit,
+            offset,
+            has_more,
+            total_rows: Some(total_rows),
+            truncated: has_more,
+            truncation_reason: if has_more {
+                Some(TruncationReason::Rows)
+            } else {
+                None
+            },
+            elapsed_ms: started.elapsed().as_millis().max(1) as u64,
+        })
+    }
+
+    async fn pg_apply_table_changes(
+        &self,
+        _connection_id: &str,
+        changes: PgTableChangesInput,
+    ) -> BackendResult<PgApplyResult> {
+        let started = Instant::now();
+        let mut state = self.state.write().await;
+        let mut next_id = state.next_insert_id;
+
+        let store = state
+            .pg_tables
+            .get_mut(&(changes.schema.clone(), changes.name.clone()))
+            .ok_or_else(|| {
+                CommandError::sql(
+                    None,
+                    format!("릴레이션 {}.{}을(를) 찾을 수 없습니다.", changes.schema, changes.name),
+                )
+            })?;
+        if !store.editable {
+            return Err(CommandError::validation(
+                format!("{}.{} 테이블은 읽기 전용입니다.", changes.schema, changes.name),
+                false,
+            ));
+        }
+
+        // Pre-validate expected_cells for atomic optimistic concurrency semantics
+        for upd in &changes.updates {
+            let row = store
+                .rows
+                .iter()
+                .find(|r| r.identity == upd.identity)
+                .ok_or_else(|| {
+                    CommandError::sql(
+                        None,
+                        "대상 행을 찾을 수 없거나 다른 세션에서 이미 삭제되었습니다.",
+                    )
+                })?;
+            if !upd.expected_cells.is_empty()
+                && !row_matches_expected(row, &store.columns, &upd.expected_cells)
+            {
+                return Err(CommandError::sql(
+                    None,
+                    "낙관적 동시성 충돌: 다른 세션에서 해당 행이 수정되었습니다.",
+                ));
+            }
+        }
+        for del in &changes.deletes {
+            let row = store
+                .rows
+                .iter()
+                .find(|r| r.identity == del.identity)
+                .ok_or_else(|| {
+                    CommandError::sql(
+                        None,
+                        "삭제 대상 행을 찾을 수 없거나 이미 삭제되었습니다.",
+                    )
+                })?;
+            if !del.expected_cells.is_empty()
+                && !row_matches_expected(row, &store.columns, &del.expected_cells)
+            {
+                return Err(CommandError::sql(
+                    None,
+                    "낙관적 동시성 충돌: 다른 세션에서 해당 행이 수정되었습니다.",
+                ));
+            }
+        }
+
+        let mut updated = 0usize;
+        for upd in &changes.updates {
+            if let Some(row) = store.rows.iter_mut().find(|r| r.identity == upd.identity) {
+                for (col_name, cell_val) in &upd.changes {
+                    if let Some((col_ix, meta)) = store
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name == *col_name)
+                        && meta.editable
+                    {
+                        row.cells[col_ix] = match cell_val {
+                            PgCellValue::Null => None,
+                            PgCellValue::Default => None,
+                            PgCellValue::Value { value } => Some(value.clone()),
+                        };
+                    }
+                }
+                updated += 1;
+            }
+        }
+
+        let mut deleted = 0usize;
+        if !changes.deletes.is_empty() {
+            let before = store.rows.len();
+            store
+                .rows
+                .retain(|r| !changes.deletes.iter().any(|d| d.identity == r.identity));
+            deleted = before - store.rows.len();
+        }
+
+        let mut inserted = 0usize;
+        for ins in changes.inserts {
+            let new_id = next_id;
+            next_id += 1;
+            let mut cells = vec![None; store.columns.len()];
+            for (col_ix, col) in store.columns.iter().enumerate() {
+                if let Some(val) = ins.values.get(&col.name) {
+                    cells[col_ix] = match val {
+                        PgCellValue::Null => None,
+                        PgCellValue::Default => {
+                            if col.is_primary_key {
+                                Some(new_id.to_string())
+                            } else {
+                                None
+                            }
+                        }
+                        PgCellValue::Value { value } => Some(value.clone()),
+                    };
+                } else if col.is_primary_key {
+                    cells[col_ix] = Some(new_id.to_string());
+                }
+            }
+            let pk_val = cells[0].clone().unwrap_or_else(|| new_id.to_string());
+            store.rows.insert(0, make_pk_row(pk_val, cells));
+            inserted += 1;
+        }
+
+        state.next_insert_id = next_id;
+        Ok(PgApplyResult {
+            updated,
+            inserted,
+            deleted,
+            elapsed_ms: started.elapsed().as_millis().max(2) as u64,
         })
     }
 
     async fn redis_scan(
         &self,
         _connection_id: &str,
-        pattern: &str,
-        type_filter: Option<RedisKeyType>,
-    ) -> Result<RedisScanPage> {
+        pattern: Option<&str>,
+        cursor: Option<u64>,
+        count: Option<usize>,
+    ) -> BackendResult<RedisScanPage> {
         let started = Instant::now();
         let state = self.state.read().await;
-        let total_db_keys = state.redis_keys.len();
-        let keys = state
+        let total_db_keys = state.redis_keys.len() as u64;
+        let pat = pattern.unwrap_or("*");
+        let page_size = count.unwrap_or(200).max(1);
+        let start = cursor.unwrap_or(0) as usize;
+
+        let matched: Vec<RedisKeyEntry> = state
             .redis_keys
             .iter()
             .filter_map(|k| {
                 let entry = state.redis_store.get(k)?;
-                if let Some(tf) = type_filter
-                    && entry.key_type != tf {
-                        return None;
-                    }
-                if !matches_glob(pattern, k) {
+                if !matches_glob(pat, k) {
                     return None;
                 }
                 Some(RedisKeyEntry {
                     key: k.clone(),
-                    key_type: entry.key_type,
+                    key_type: entry.key_type.clone(),
                     ttl_seconds: entry.ttl_seconds,
                 })
             })
             .collect();
 
+        let keys: Vec<RedisKeyEntry> = matched
+            .iter()
+            .skip(start)
+            .take(page_size)
+            .cloned()
+            .collect();
+        let next_pos = start.saturating_add(keys.len());
+        let has_more = next_pos < matched.len();
+        let next_cursor = if has_more { next_pos as u64 } else { 0 };
+
         Ok(RedisScanPage {
             keys,
+            cursor: next_cursor,
+            has_more,
             total_db_keys,
             elapsed_ms: started.elapsed().as_millis().max(1) as u64,
         })
     }
 
-    async fn redis_get_key(&self, _connection_id: &str, key: &str) -> Result<RedisKeyDetail> {
+    async fn redis_get(&self, _connection_id: &str, key: &str) -> BackendResult<RedisKeyDetail> {
         let started = Instant::now();
         let state = self.state.read().await;
         if let Some(entry) = state.redis_store.get(key) {
             Ok(RedisKeyDetail {
                 key: key.to_string(),
                 exists: true,
-                key_type: entry.key_type,
+                key_type: entry.key_type.clone(),
                 ttl_seconds: entry.ttl_seconds,
+                total_length: payload_len(&entry.payload),
+                truncated: false,
+                truncation_reason: None,
                 payload: entry.payload.clone(),
                 elapsed_ms: started.elapsed().as_millis().max(1) as u64,
             })
@@ -1652,7 +2380,13 @@ impl DbGateBackend for MockBackend {
                 exists: false,
                 key_type: RedisKeyType::String,
                 ttl_seconds: None,
-                payload: RedisValuePayload::String(String::new()),
+                total_length: 0,
+                truncated: false,
+                truncation_reason: None,
+                payload: RedisValuePayload::String {
+                    value: String::new(),
+                    is_binary: false,
+                },
                 elapsed_ms: started.elapsed().as_millis().max(1) as u64,
             })
         }
@@ -1661,147 +2395,208 @@ impl DbGateBackend for MockBackend {
     async fn redis_mutate_key(
         &self,
         connection_id: &str,
-        mutation: RedisMutation,
-    ) -> Result<RedisKeyDetail> {
+        mutation: RedisKeyMutationInput,
+    ) -> BackendResult<RedisKeyDetail> {
         let key_to_reload = {
             let mut state = self.state.write().await;
             match mutation {
-                RedisMutation::SetString { key, value } => {
+                RedisKeyMutationInput::StringSet {
+                    key,
+                    value,
+                    ttl_seconds,
+                } => {
+                    if let Some(ttl) = ttl_seconds
+                        && ttl != -1
+                        && ttl < 1
+                    {
+                        return Err(CommandError::validation(
+                            "TTL은 -1(만료 없음) 또는 1 이상의 정수(초)여야 합니다.",
+                            false,
+                        ));
+                    }
                     if let Some(entry) = state.redis_store.get_mut(&key) {
-                        entry.payload = RedisValuePayload::String(value);
+                        if entry.key_type != RedisKeyType::String {
+                            return Err(CommandError::redis_command(
+                                Some("WRONGTYPE".into()),
+                                "WRONGTYPE Operation against a key holding the wrong kind of value",
+                            ));
+                        }
+                        entry.payload = RedisValuePayload::String {
+                            value,
+                            is_binary: false,
+                        };
+                        if let Some(ttl) = ttl_seconds {
+                            entry.ttl_seconds = if ttl == -1 { None } else { Some(ttl) };
+                        }
                     } else {
                         state.redis_keys.insert(0, key.clone());
                         state.redis_store.insert(
                             key.clone(),
                             MockRedisEntry {
                                 key_type: RedisKeyType::String,
-                                ttl_seconds: None,
-                                payload: RedisValuePayload::String(value),
+                                ttl_seconds: ttl_seconds.filter(|t| *t > 0),
+                                payload: RedisValuePayload::String {
+                                    value,
+                                    is_binary: false,
+                                },
                             },
                         );
                     }
                     key
                 }
-                RedisMutation::SetTtl { key, ttl_seconds } => {
+                RedisKeyMutationInput::SetTtl { key, ttl_seconds } => {
+                    if ttl_seconds != -1 && ttl_seconds < 1 {
+                        return Err(CommandError::validation(
+                            "TTL은 -1(만료 없음) 또는 1 이상의 정수(초)여야 합니다.",
+                            false,
+                        ));
+                    }
                     if let Some(entry) = state.redis_store.get_mut(&key) {
-                        entry.ttl_seconds = ttl_seconds;
+                        entry.ttl_seconds = if ttl_seconds == -1 {
+                            None
+                        } else {
+                            Some(ttl_seconds)
+                        };
                     }
                     key
                 }
-                RedisMutation::HashSet {
+                RedisKeyMutationInput::HashSet {
                     key,
                     field,
                     value,
                     original_field,
                 } => {
                     if let Some(entry) = state.redis_store.get_mut(&key)
-                        && let RedisValuePayload::Hash(ref mut pairs) = entry.payload {
-                            if let Some(orig) = original_field
-                                && orig != field {
-                                    pairs.retain(|(f, _)| *f != orig);
-                                }
-                            if let Some(existing) = pairs.iter_mut().find(|(f, _)| *f == field) {
-                                existing.1 = value;
-                            } else {
-                                pairs.push((field, value));
-                            }
+                        && let RedisValuePayload::Hash(ref mut pairs) = entry.payload
+                    {
+                        if let Some(orig) = original_field
+                            && orig != field
+                        {
+                            pairs.retain(|(f, _)| *f != orig);
                         }
+                        if let Some(existing) = pairs.iter_mut().find(|(f, _)| *f == field) {
+                            existing.1 = value;
+                        } else {
+                            pairs.push((field, value));
+                        }
+                    }
                     key
                 }
-                RedisMutation::HashDelete { key, field } => {
+                RedisKeyMutationInput::HashDelete { key, field } => {
                     if let Some(entry) = state.redis_store.get_mut(&key)
-                        && let RedisValuePayload::Hash(ref mut pairs) = entry.payload {
-                            pairs.retain(|(f, _)| *f != field);
-                        }
+                        && let RedisValuePayload::Hash(ref mut pairs) = entry.payload
+                    {
+                        pairs.retain(|(f, _)| *f != field);
+                    }
                     key
                 }
-                RedisMutation::ListPush { key, value, head } => {
-                    if let Some(entry) = state.redis_store.get_mut(&key)
-                        && let RedisValuePayload::List(ref mut items) = entry.payload {
-                            if head {
-                                items.insert(0, value);
-                            } else {
-                                items.push(value);
-                            }
-                        }
-                    key
-                }
-                RedisMutation::ListSet { key, index, value } => {
+                RedisKeyMutationInput::ListPush {
+                    key,
+                    value,
+                    position,
+                } => {
+                    let head = matches!(position, Some(RedisListPushPosition::Head));
                     if let Some(entry) = state.redis_store.get_mut(&key)
                         && let RedisValuePayload::List(ref mut items) = entry.payload
-                            && index < items.len() {
-                                items[index] = value;
-                            }
+                    {
+                        if head {
+                            items.insert(0, value);
+                        } else {
+                            items.push(value);
+                        }
+                    }
                     key
                 }
-                RedisMutation::ListDelete { key, index } => {
+                RedisKeyMutationInput::ListSet { key, index, value } => {
+                    if index < 0 {
+                        return Err(CommandError::validation(
+                            "List 인덱스는 0 이상이어야 합니다.",
+                            false,
+                        ));
+                    }
+                    let ix = index as usize;
                     if let Some(entry) = state.redis_store.get_mut(&key)
                         && let RedisValuePayload::List(ref mut items) = entry.payload
-                            && index < items.len() {
-                                items.remove(index);
-                            }
+                        && ix < items.len()
+                    {
+                        items[ix] = value;
+                    }
                     key
                 }
-                RedisMutation::SetAdd { key, member } => {
+                RedisKeyMutationInput::SetAdd { key, member } => {
                     if let Some(entry) = state.redis_store.get_mut(&key)
                         && let RedisValuePayload::Set(ref mut members) = entry.payload
-                            && !members.contains(&member) {
-                                members.push(member);
-                            }
+                        && !members.contains(&member)
+                    {
+                        members.push(member);
+                    }
                     key
                 }
-                RedisMutation::SetRemove { key, member } => {
+                RedisKeyMutationInput::SetRemove { key, member } => {
                     if let Some(entry) = state.redis_store.get_mut(&key)
-                        && let RedisValuePayload::Set(ref mut members) = entry.payload {
-                            members.retain(|m| *m != member);
-                        }
+                        && let RedisValuePayload::Set(ref mut members) = entry.payload
+                    {
+                        members.retain(|m| *m != member);
+                    }
                     key
                 }
-                RedisMutation::ZSetAdd { key, member, score } => {
+                RedisKeyMutationInput::ZsetAdd { key, member, score } => {
                     if let Some(entry) = state.redis_store.get_mut(&key)
-                        && let RedisValuePayload::ZSet(ref mut members) = entry.payload {
-                            if let Some(existing) = members.iter_mut().find(|(m, _)| *m == member) {
-                                existing.1 = score;
-                            } else {
-                                members.push((member, score));
-                            }
-                            members.sort_by(|a, b| {
-                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                            });
+                        && let RedisValuePayload::ZSet(ref mut members) = entry.payload
+                    {
+                        let score_str = if score.fract() == 0.0 {
+                            format!("{}", score as i64)
+                        } else {
+                            score.to_string()
+                        };
+                        if let Some(existing) = members.iter_mut().find(|(m, _)| *m == member) {
+                            existing.1 = score_str;
+                        } else {
+                            members.push((member, score_str));
                         }
+                        members.sort_by(|a, b| {
+                            let sa = a.1.parse::<f64>().unwrap_or(0.0);
+                            let sb = b.1.parse::<f64>().unwrap_or(0.0);
+                            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    }
                     key
                 }
-                RedisMutation::ZSetRemove { key, member } => {
+                RedisKeyMutationInput::ZsetRemove { key, member } => {
                     if let Some(entry) = state.redis_store.get_mut(&key)
-                        && let RedisValuePayload::ZSet(ref mut members) = entry.payload {
-                            members.retain(|(m, _)| *m != member);
-                        }
+                        && let RedisValuePayload::ZSet(ref mut members) = entry.payload
+                    {
+                        members.retain(|(m, _)| *m != member);
+                    }
                     key
                 }
             }
         };
 
-        self.redis_get_key(connection_id, &key_to_reload).await
+        self.redis_get(connection_id, &key_to_reload).await
     }
 
-    async fn redis_execute_command(
+    async fn redis_execute(
         &self,
         _connection_id: &str,
         command: &str,
-    ) -> Result<RedisCommandOutput> {
+    ) -> BackendResult<RedisCommandOutput> {
         let started = Instant::now();
         let trimmed = command.trim();
         if trimmed.is_empty() {
-            bail!("실행할 Redis 명령어가 비어 있습니다.");
+            return Err(CommandError::validation(
+                "실행할 Redis 명령어가 비어 있습니다.",
+                false,
+            ));
         }
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         let verb = parts[0].to_ascii_uppercase();
         let state = self.state.read().await;
 
         let (kind, text, columns, rows) = match verb.as_str() {
-            "PING" => ("simple_string", "PONG".to_string(), vec![], vec![]),
+            "PING" => (RedisValueKind::Simple, "PONG".to_string(), vec![], vec![]),
             "DBSIZE" => (
-                "integer",
+                RedisValueKind::Integer,
                 format!("(integer) {}", state.redis_keys.len()),
                 vec![],
                 vec![],
@@ -1810,16 +2605,16 @@ impl DbGateBackend for MockBackend {
                 let key = parts.get(1).copied().unwrap_or("");
                 match state.redis_store.get(key) {
                     Some(MockRedisEntry {
-                        payload: RedisValuePayload::String(v),
+                        payload: RedisValuePayload::String { value, .. },
                         ..
-                    }) => ("bulk_string", v.clone(), vec![], vec![]),
-                    Some(_) => (
-                        "error",
-                        "WRONGTYPE Operation against a key holding the wrong kind of value".into(),
-                        vec![],
-                        vec![],
-                    ),
-                    None => ("nil", "(nil)".into(), vec![], vec![]),
+                    }) => (RedisValueKind::Bulk, value.clone(), vec![], vec![]),
+                    Some(_) => {
+                        return Err(CommandError::redis_command(
+                            Some("WRONGTYPE".into()),
+                            "WRONGTYPE Operation against a key holding the wrong kind of value",
+                        ));
+                    }
+                    None => (RedisValueKind::Nil, "(nil)".into(), vec![], vec![]),
                 }
             }
             "HGETALL" => {
@@ -1829,45 +2624,53 @@ impl DbGateBackend for MockBackend {
                         payload: RedisValuePayload::Hash(pairs),
                         ..
                     }) => (
-                        "table",
+                        RedisValueKind::Map,
                         format!("{} fields", pairs.len()),
                         vec!["field".into(), "value".into()],
-                        pairs.iter().map(|(k, v)| vec![k.clone(), v.clone()]).collect(),
+                        pairs
+                            .iter()
+                            .map(|(k, v)| vec![Some(k.clone()), Some(v.clone())])
+                            .collect(),
                     ),
-                    _ => ("nil", "(empty hash)".into(), vec![], vec![]),
+                    _ => (RedisValueKind::Nil, "(empty hash)".into(), vec![], vec![]),
                 }
             }
             "KEYS" => {
                 let pat = parts.get(1).copied().unwrap_or("*");
-                let matched: Vec<Vec<String>> = state
+                let matched: Vec<Vec<Option<String>>> = state
                     .redis_keys
                     .iter()
                     .filter(|k| matches_glob(pat, k))
                     .take(100)
                     .enumerate()
-                    .map(|(ix, k)| vec![(ix + 1).to_string(), k.clone()])
+                    .map(|(ix, k)| vec![Some((ix + 1).to_string()), Some(k.clone())])
                     .collect();
                 (
-                    "array",
+                    RedisValueKind::Array,
                     format!("{} matched keys", matched.len()),
                     vec!["#".into(), "key".into()],
                     matched,
                 )
             }
             _ => (
-                "ok",
+                RedisValueKind::Simple,
                 format!("OK (mock executed `{trimmed}`)"),
                 vec![],
                 vec![],
             ),
         };
 
+        let count = rows.len() as u64;
         Ok(RedisCommandOutput {
             command: trimmed.to_string(),
-            kind: kind.to_string(),
+            kind,
             text,
             rows,
             columns,
+            count,
+            truncated: false,
+            truncation_reason: None,
+            command_count: 1,
             elapsed_ms: started.elapsed().as_millis().max(1) as u64,
         })
     }

@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result};
+use dbgate_core::CommandError;
 use gpui::{App, Global, Task};
 use std::future::Future;
 use std::sync::Arc;
@@ -8,9 +8,8 @@ use tokio::runtime::{Builder, Handle, Runtime};
 ///
 /// `dbgate-core` relies on Tokio (`tokio-postgres`, `redis::aio`, `russh`, `tokio::time`).
 /// Registering a single shared runtime as a GPUI global lets any UI view run Tokio futures
-/// off the main UI thread and receive typed results back on GPUI's async task executor
-/// without blocking frames or requiring a third-party `gpui-tokio` crate tied to a single
-/// GPUI minor release.
+/// off the main UI thread and receive typed `CommandError` results back on GPUI's async
+/// task executor without blocking frames.
 #[derive(Clone)]
 pub struct TokioBridge {
     runtime: Arc<Runtime>,
@@ -43,13 +42,13 @@ impl TokioBridge {
         self.runtime.handle().clone()
     }
 
-    /// Spawns a Tokio future onto the background Tokio thread pool and returns a GPUI `Task`
-    /// that resolves when the Tokio future finishes. Dropping the returned GPUI `Task` aborts
-    /// the underlying Tokio task.
-    pub fn spawn<T, F>(cx: &App, fut: F) -> Task<Result<T>>
+    /// Spawns a Tokio future returning `Result<T, CommandError>` onto the shared Tokio thread
+    /// pool and delivers the typed result back onto GPUI's executor. Dropping the returned GPUI
+    /// `Task` aborts the underlying Tokio task.
+    pub fn spawn<T, F>(cx: &App, fut: F) -> Task<Result<T, CommandError>>
     where
         T: Send + 'static,
-        F: Future<Output = Result<T>> + Send + 'static,
+        F: Future<Output = Result<T, CommandError>> + Send + 'static,
     {
         let handle = Self::global(cx).handle();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -66,9 +65,40 @@ impl TokioBridge {
                 }
             }
             let guard = AbortOnDrop(join_handle);
-            let output = rx
-                .await
-                .context("Tokio background task cancelled before delivering result")?;
+            let output = rx.await.map_err(|_| {
+                CommandError::connection_closed(
+                    None,
+                    "백그라운드 작업이 결과를 전달하기 전에 취소되었습니다.",
+                )
+            })?;
+            std::mem::forget(guard);
+            output
+        })
+    }
+
+    /// Spawns an infallible Tokio future (e.g., native file dialog picker) onto the shared
+    /// Tokio runtime.
+    pub fn spawn_value<T, F>(cx: &App, fut: F) -> Task<Option<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let handle = Self::global(cx).handle();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let join_handle = handle.spawn(async move {
+            let value = fut.await;
+            let _ = tx.send(value);
+        });
+
+        cx.background_executor().spawn(async move {
+            struct AbortOnDrop(tokio::task::JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let guard = AbortOnDrop(join_handle);
+            let output = rx.await.ok();
             std::mem::forget(guard);
             output
         })

@@ -1,6 +1,8 @@
-use crate::backend::{DbGateBackend, PgQueryResult};
+use crate::backend::{CommandError, DbGateBackend, ExportFormat, PgQueryResult};
+use crate::export_flow::{prepare_pg_query_export, save_export_with_dialog};
 use crate::theme::DbGatePalette;
 use crate::tokio_bridge::TokioBridge;
+use dbgate_core::format_cell_display;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -10,6 +12,14 @@ use gpui_component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use std::ops::Range;
 use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub enum PgSqlEditorEvent {
+    BackendError {
+        connection_id: String,
+        error: CommandError,
+    },
+}
 
 pub const DEFAULT_SQL_QUERY: &str = r#"-- 고객 세그먼트별 매출 집계 (⌘+Enter 실행 · 한글 주석/리터럴 IME 테스트)
 SELECT
@@ -23,6 +33,9 @@ JOIN public.customers c ON c.id = o.customer_id
 WHERE o.status IN ('paid', 'shipping', 'delivered')
 GROUP BY c.segment
 ORDER BY SUM(o.amount_krw) DESC;"#;
+
+const LIVE_DEFAULT_SQL: &str = r#"-- SQL 쿼리를 입력하고 ⌘+Enter 또는 [실행] 버튼을 누르세요.
+SELECT current_database() AS database, current_user AS user_name, version();"#;
 
 const KOREAN_SQL_PRESET: &str = r#"-- 한글 IME 조합 테스트 쿼리 (가나다라마바사 · 주문 메모 검색)
 SELECT
@@ -54,25 +67,27 @@ impl QueryResultDelegate {
         }
     }
 
-    fn set_result(&mut self, result: &PgQueryResult) {
-        self.columns = result
+    fn set_result(&mut self, qr: &PgQueryResult) {
+        self.columns = qr
+            .result
             .columns
             .iter()
-            .map(|name| {
+            .enumerate()
+            .map(|(ix, name)| {
                 let width = match name.as_str() {
                     "id" | "order_count" | "total_orders" => px(110.),
                     "created_at" | "latest_order_at" => px(200.),
-                    "metadata" | "memo" | "sql_preview" => px(240.),
+                    "metadata" | "memo" | "sql_preview" | "version" => px(260.),
                     _ => px(160.),
                 };
-                Column::new(name.clone(), name.clone())
+                Column::new(format!("qcol-{ix}-{name}"), name.clone())
                     .width(width)
                     .resizable(true)
                     .movable(false)
                     .p_0()
             })
             .collect();
-        self.rows = result.rows.clone();
+        self.rows = qr.result.rows.clone();
     }
 }
 
@@ -133,14 +148,17 @@ impl TableDelegate for QueryResultDelegate {
             .border_r_1()
             .border_color(palette.line_subtle)
             .child(match val {
-                Some(text) => div()
-                    .w_full()
-                    .truncate()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(12.5))
-                    .text_color(palette.text)
-                    .child(text)
-                    .into_any_element(),
+                Some(text) => {
+                    let disp = format_cell_display(Some(text.as_str()), 200);
+                    div()
+                        .w_full()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(12.5))
+                        .text_color(palette.text)
+                        .child(disp.text)
+                        .into_any_element()
+                }
                 None => div()
                     .italic()
                     .text_size(px(11.5))
@@ -151,7 +169,7 @@ impl TableDelegate for QueryResultDelegate {
     }
 }
 
-pub(crate) struct KoreanImeProbeResult {
+pub struct KoreanImeProbeResult {
     pub inserted_ok: bool,
     pub sel_overshoot_bug: bool,
     pub marked_1: Option<Range<usize>>,
@@ -164,7 +182,7 @@ pub(crate) struct KoreanImeProbeResult {
 
 /// Runs a macOS 2-set Korean IME preedit/commit sequence (`ㅎ -> 하 -> 한 -> commit 한 -> 글`)
 /// directly against `EditorState`'s `EntityInputHandler` implementation.
-pub(crate) fn run_korean_ime_sequence(
+pub fn run_korean_ime_sequence(
     input: &mut EditorState,
     window: &mut Window,
     cx: &mut Context<EditorState>,
@@ -224,14 +242,19 @@ pub struct PgSqlEditorView {
     is_production: bool,
     sql_input: Entity<EditorState>,
     result_table: Entity<TableState<QueryResultDelegate>>,
+    last_result: Option<PgQueryResult>,
     last_summary: Option<String>,
     last_elapsed_ms: Option<u64>,
     has_result: bool,
     running: bool,
+    exporting: bool,
+    status_notice: Option<String>,
     error_message: Option<String>,
     ime_probe_note: Option<(String, bool)>,
     _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<PgSqlEditorEvent> for PgSqlEditorView {}
 
 impl PgSqlEditorView {
     pub fn new(
@@ -242,13 +265,19 @@ impl PgSqlEditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let is_mock = backend.is_mock();
+        let initial_sql = if is_mock {
+            DEFAULT_SQL_QUERY
+        } else {
+            LIVE_DEFAULT_SQL
+        };
         let sql_input = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
                 .searchable(true)
                 .soft_wrap(false)
-                .default_value(DEFAULT_SQL_QUERY)
+                .default_value(initial_sql)
         });
         let result_table = cx.new(|cx| {
             TableState::new(QueryResultDelegate::empty(), window, cx)
@@ -258,8 +287,6 @@ impl PgSqlEditorView {
                 .cell_selectable(true)
                 .row_header(false)
         });
-        // Observe InputState so Ln/Col, UTF-8 byte count, and live IME composition status
-        // refresh immediately on every keystroke, cursor move, and NSTextInputClient preedit.
         let observe_sql = cx.observe(&sql_input, |_, _, cx| cx.notify());
 
         let mut view = Self {
@@ -269,16 +296,21 @@ impl PgSqlEditorView {
             is_production,
             sql_input,
             result_table,
+            last_result: None,
             last_summary: None,
             last_elapsed_ms: None,
             has_result: false,
             running: false,
+            exporting: false,
+            status_notice: None,
             error_message: None,
             ime_probe_note: None,
             _subscriptions: vec![observe_sql],
         };
-        // Execute the default query once so the initial SQL view immediately demonstrates results.
-        view.execute_sql(window, cx);
+        // Only auto-execute the demo SQL in mock mode so live databases never execute unintended queries.
+        if is_mock {
+            view.execute_sql(window, cx);
+        }
         view
     }
 
@@ -303,33 +335,40 @@ impl PgSqlEditorView {
         let sql = self.sql_input.read(cx).value().to_string();
         self.running = true;
         self.error_message = None;
+        self.status_notice = None;
 
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
-        let task =
-            TokioBridge::spawn(cx, async move { backend.pg_execute_sql(&conn_id, &sql).await });
+        let task = TokioBridge::spawn(cx, async move { backend.execute(&conn_id, &sql).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |view, _, cx| {
                 view.running = false;
                 match res {
-                    Ok(result) => {
-                        view.last_summary = Some(format!(
-                            "{} ({} affected)",
-                            result.summary, result.affected_rows
-                        ));
-                        view.last_elapsed_ms = Some(result.elapsed_ms);
+                    Ok(qr) => {
+                        let stmt_suffix = if qr.result.statement_count > 1 {
+                            format!(" · {}문", qr.result.statement_count)
+                        } else {
+                            String::new()
+                        };
+                        view.last_summary = Some(format!("{}{stmt_suffix}", qr.summary));
+                        view.last_elapsed_ms = Some(qr.elapsed_ms);
                         view.has_result = true;
                         view.error_message = None;
                         view.result_table.update(cx, |table, cx| {
-                            table.delegate_mut().set_result(&result);
+                            table.delegate_mut().set_result(&qr);
                             table.refresh(cx);
                             cx.notify();
                         });
+                        view.last_result = Some(qr);
                     }
                     Err(err) => {
-                        view.error_message = Some(format!("SQL 실행 오류: {err}"));
+                        view.error_message = Some(format!("SQL 실행 오류: {}", err.message));
+                        cx.emit(PgSqlEditorEvent::BackendError {
+                            connection_id: view.connection_id.clone(),
+                            error: err,
+                        });
                     }
                 }
                 cx.notify();
@@ -339,23 +378,49 @@ impl PgSqlEditorView {
         cx.notify();
     }
 
-    /// Runs an in-process Korean IME preedit/commit probe against `InputState`'s `EntityInputHandler`
-    /// implementation so Korean composition behavior (including UTF-16 selected_range offsets) can
-    /// be observed and verified directly inside the editor.
+    fn export_result(
+        &mut self,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exporting {
+            return;
+        }
+        let Some(ref qr) = self.last_result else {
+            return;
+        };
+        let payload = prepare_pg_query_export(qr, "query_result", format);
+        self.exporting = true;
+        self.error_message = None;
+        let label = format.label();
+        let task = TokioBridge::spawn(cx, save_export_with_dialog(payload));
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |view, _, cx| {
+                view.exporting = false;
+                match res {
+                    Ok(Some(path)) => {
+                        view.status_notice = Some(format!("{label} 내보내기 완료: {path}"));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        view.error_message = Some(format!("내보내기 실패: {}", err.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn run_korean_ime_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let probe = self
             .sql_input
             .update(cx, |input, cx| run_korean_ime_sequence(input, window, cx));
         let probe_ok = probe.inserted_ok && !probe.sel_overshoot_bug;
-        eprintln!(
-            "[IME_PROBE] {} (ok={probe_ok}, marked1={:?}, sel1={:?}, marked2={:?}, sel2={:?}, final={:?})",
-            probe.summary,
-            probe.marked_1,
-            probe.sel_1,
-            probe.marked_2,
-            probe.sel_2,
-            probe.final_marked
-        );
         self.ime_probe_note = Some((probe.summary, probe_ok));
         cx.notify();
     }
@@ -364,6 +429,7 @@ impl PgSqlEditorView {
 impl Render for PgSqlEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
+        let is_mock = self.backend.is_mock();
         let (cursor_pos, char_count, byte_count, marked_range) =
             self.sql_input.update(cx, |input, cx| {
                 let val = input.value();
@@ -379,7 +445,6 @@ impl Render for PgSqlEditorView {
         v_flex()
             .size_full()
             .bg(palette.canvas)
-            // Intercept Cmd+Enter before gpui-component 0.5.1's InputState::enter inserts '\n'!
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let is_run_shortcut = event.keystroke.key == "enter"
                     && event.keystroke.modifiers.platform
@@ -401,7 +466,6 @@ impl Render for PgSqlEditorView {
                                 v_flex()
                                     .size_full()
                                     .bg(palette.canvas)
-                                    // SQL Editor Header matching screenshot-postgres-sql.png
                                     .child(
                                         h_flex()
                                             .px_3()
@@ -428,51 +492,53 @@ impl Render for PgSqlEditorView {
                                                             .text_color(palette.text_muted)
                                                             .child("실행 · ⌘ + Enter"),
                                                     )
-                                                    .child(
-                                                        Button::new("preset-sales")
-                                                            .label("매출 집계")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.set_sql_and_run(
-                                                                        DEFAULT_SQL_QUERY,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new("preset-korean")
-                                                            .label("한글 쿼리")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.set_sql_and_run(
-                                                                        KOREAN_SQL_PRESET,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new("preset-count")
-                                                            .label("5만건 COUNT")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.set_sql_and_run(
-                                                                        COUNT_50K_PRESET,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    ),
+                                                    .when(is_mock, |row| {
+                                                        row.child(
+                                                            Button::new("preset-sales")
+                                                                .label("매출 집계")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.set_sql_and_run(
+                                                                            DEFAULT_SQL_QUERY,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("preset-korean")
+                                                                .label("한글 쿼리")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.set_sql_and_run(
+                                                                            KOREAN_SQL_PRESET,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("preset-count")
+                                                                .label("5만건 COUNT")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.set_sql_and_run(
+                                                                            COUNT_50K_PRESET,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 h_flex()
@@ -532,7 +598,6 @@ impl Render for PgSqlEditorView {
                                                     ),
                                             ),
                                     )
-                                    // Code editor area (tree-sitter SQL)
                                     .child(
                                         div()
                                             .flex_1()
@@ -545,7 +610,6 @@ impl Render for PgSqlEditorView {
                                                     .bordered(false),
                                             ),
                                     )
-                                    // Korean IME + Editor status bar
                                     .child(
                                         h_flex()
                                             .px_3()
@@ -648,20 +712,91 @@ impl Render for PgSqlEditorView {
                                         .border_b_1()
                                         .border_color(palette.line)
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette.text)
-                                                .child("쿼리 결과"),
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text)
+                                                        .child("쿼리 결과"),
+                                                )
+                                                .when_some(self.status_notice.clone(), |row, msg| {
+                                                    row.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(palette.success_fg)
+                                                            .child(msg),
+                                                    )
+                                                }),
                                         )
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child(match (&self.last_summary, self.last_elapsed_ms) {
-                                                    (Some(s), Some(ms)) => format!("{s} · {ms} ms"),
-                                                    _ => "실행 대기".to_string(),
-                                                }),
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.text_muted)
+                                                        .child(match (
+                                                            &self.last_summary,
+                                                            self.last_elapsed_ms,
+                                                        ) {
+                                                            (Some(s), Some(ms)) => {
+                                                                format!("{s} · {ms} ms")
+                                                            }
+                                                            _ => "실행 대기".to_string(),
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new("sql-export-csv")
+                                                        .label("CSV")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(!self.has_result || self.exporting)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.export_result(
+                                                                    ExportFormat::Csv,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("sql-export-json")
+                                                        .label("JSON")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(!self.has_result || self.exporting)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.export_result(
+                                                                    ExportFormat::Json,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("sql-export-sql")
+                                                        .label("SQL")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .disabled(!self.has_result || self.exporting)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.export_result(
+                                                                    ExportFormat::SqlInsert,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 )
                                 .when_some(self.error_message.clone(), |this, err| {

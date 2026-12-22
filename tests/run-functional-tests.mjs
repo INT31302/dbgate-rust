@@ -68,10 +68,17 @@ function detectWorkspaceLayout() {
   const coreManifest = path.join(repoRoot, 'crates', 'dbgate-core', 'Cargo.toml');
   const rootManifest = path.join(repoRoot, 'Cargo.toml');
   const tauriManifest = path.join(repoRoot, 'src-tauri', 'Cargo.toml');
+  const gpuiManifest = path.join(repoRoot, 'crates', 'dbgate-gpui', 'Cargo.toml');
   const hasCoreCrate = fs.existsSync(coreManifest) && fs.existsSync(rootManifest);
+  const hasGpuiCrate = hasCoreCrate && fs.existsSync(gpuiManifest);
   return {
     hasCoreCrate,
-    mode: hasCoreCrate ? 'workspace (crates/dbgate-core + src-tauri)' : 'pre-gpui (src-tauri)',
+    hasGpuiCrate,
+    mode: hasGpuiCrate
+      ? 'workspace (crates/dbgate-core + crates/dbgate-gpui + src-tauri)'
+      : hasCoreCrate
+        ? 'workspace (crates/dbgate-core + src-tauri)'
+        : 'pre-gpui (src-tauri)',
     tauriManifest,
   };
 }
@@ -230,7 +237,13 @@ async function main() {
     runStep('Frontend production bundle (build:web)', 'npm', ['run', 'build:web']);
 
     if (layout.hasCoreCrate) {
-      runStep('Rust workspace unit tests (dbgate-core + dbgate-tauri)', 'cargo', ['test', '--workspace']);
+      runStep(
+        layout.hasGpuiCrate
+          ? 'Rust workspace unit tests (dbgate-core + dbgate-gpui + dbgate-tauri)'
+          : 'Rust workspace unit tests (dbgate-core + dbgate-tauri)',
+        'cargo',
+        ['test', '--workspace'],
+      );
     } else {
       runStep('Rust unit tests (src-tauri)', 'cargo', [
         'test',
@@ -314,6 +327,14 @@ async function main() {
       const targets = layout.hasCoreCrate
         ? [
             { label: 'dbgate-core live integration tests', args: ['test', '-p', 'dbgate-core'] },
+            ...(layout.hasGpuiCrate
+              ? [
+                  {
+                    label: 'dbgate-gpui live integration tests',
+                    args: ['test', '-p', 'dbgate-gpui'],
+                  },
+                ]
+              : []),
             { label: 'dbgate-tauri live integration tests', args: ['test', '-p', 'dbgate-tauri'] },
           ]
         : [

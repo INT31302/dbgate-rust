@@ -1585,9 +1585,11 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "rfd",
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

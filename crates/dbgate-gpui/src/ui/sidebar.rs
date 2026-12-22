@@ -6,13 +6,19 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
-use std::collections::{BTreeMap, HashSet};
+use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub enum SidebarEvent {
+    OpenNewConnection,
+    EditProfile(Box<SavedProfile>),
+    DeleteProfile(String),
+    CreateFolder(String),
+    DeleteFolder(String),
     ConnectProfile(String),
     DisconnectSession(String),
+    RefreshSession(String),
     OpenPgTable {
         connection_id: String,
         schema: String,
@@ -41,8 +47,12 @@ pub struct ConnectionSidebar {
     sessions: Vec<ConnectSession>,
     collapsed_folders: HashSet<String>,
     collapsed_schemas: HashSet<String>,
+    connecting_profiles: HashSet<String>,
+    profile_errors: HashMap<String, String>,
     pg_kind_filter: &'static str,
     search_input: Entity<InputState>,
+    creating_folder: bool,
+    new_folder_input: Entity<InputState>,
     active_target: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -54,12 +64,24 @@ impl ConnectionSidebar {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("테이블, 뷰, 키 검색...")
         });
-        let sub = cx.subscribe_in(
+        let new_folder_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("새 폴더 이름 (Enter)")
+        });
+        let sub_search = cx.subscribe_in(
             &search_input,
             window,
             |_this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
+                }
+            },
+        );
+        let sub_folder = cx.subscribe_in(
+            &new_folder_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_new_folder(window, cx);
                 }
             },
         );
@@ -69,10 +91,14 @@ impl ConnectionSidebar {
             sessions: Vec::new(),
             collapsed_folders: HashSet::new(),
             collapsed_schemas: HashSet::new(),
+            connecting_profiles: HashSet::new(),
+            profile_errors: HashMap::new(),
             pg_kind_filter: "all",
             search_input,
+            creating_folder: false,
+            new_folder_input,
             active_target: None,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub_search, sub_folder],
         }
     }
 
@@ -97,21 +123,62 @@ impl ConnectionSidebar {
         cx.notify();
     }
 
+    pub fn set_profile_connecting(
+        &mut self,
+        profile_id: &str,
+        connecting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if connecting {
+            self.connecting_profiles.insert(profile_id.to_owned());
+            self.profile_errors.remove(profile_id);
+        } else {
+            self.connecting_profiles.remove(profile_id);
+        }
+        cx.notify();
+    }
+
+    pub fn set_profile_error(
+        &mut self,
+        profile_id: &str,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.connecting_profiles.remove(profile_id);
+        if let Some(msg) = error {
+            self.profile_errors.insert(profile_id.to_owned(), msg);
+        } else {
+            self.profile_errors.remove(profile_id);
+        }
+        cx.notify();
+    }
+
+    fn submit_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_folder_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.creating_folder = false;
+        self.new_folder_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        cx.emit(SidebarEvent::CreateFolder(name));
+        cx.notify();
+    }
+
     fn session_for_profile(&self, profile_id: &str) -> Option<&ConnectSession> {
         self.sessions
             .iter()
-            .find(|s| s.profile_id() == profile_id)
+            .find(|s| s.profile_id() == Some(profile_id))
     }
 
-    fn render_profile_card(
+    fn render_adhoc_session_card(
         &self,
-        profile: &SavedProfile,
+        session: &ConnectSession,
         query: &str,
         palette: DbGatePalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let session = self.session_for_profile(&profile.id);
-        let is_pg = profile.engine == EngineKind::Postgres;
+        let is_pg = session.engine() == EngineKind::Postgres;
         let engine_color = if is_pg {
             palette.pg_color
         } else {
@@ -122,7 +189,186 @@ impl ConnectionSidebar {
         } else {
             palette.redis_badge_bg
         };
-        let pid_connect = profile.id.clone();
+        let cid = session.connection_id().to_string();
+        let cid_new = cid.clone();
+        let cid_refresh = cid.clone();
+        let cid_disc = cid.clone();
+
+        v_flex()
+            .p_2()
+            .gap_1()
+            .rounded(px(6.))
+            .bg(palette.panel)
+            .border_1()
+            .border_color(palette.line)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(engine_bg)
+                                    .text_color(engine_color)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(if is_pg { "PG" } else { "RD" }),
+                            )
+                            .when(session.ssh_tunnel(), |r| {
+                                r.child(
+                                    div()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(palette.ssh_bg)
+                                        .text_color(palette.ssh_fg)
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("SSH"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(engine_color)
+                                    .truncate()
+                                    .child(session.profile_name().to_string()),
+                            )
+                            .when(session.is_production(), |r| {
+                                r.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(palette.prod_fg)
+                                        .child("▲ 운영"),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded(px(99.))
+                                    .bg(palette.success_fg),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("adhoc-new-{cid}")))
+                                    .label(if is_pg { "+ SQL" } else { "+ 콘솔" })
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if is_pg {
+                                            cx.emit(SidebarEvent::NewPgSql {
+                                                connection_id: cid_new.clone(),
+                                            });
+                                        } else {
+                                            cx.emit(SidebarEvent::NewRedisConsole {
+                                                connection_id: cid_new.clone(),
+                                            });
+                                        }
+                                    })),
+                            )
+                            .when(is_pg, |r| {
+                                r.child(
+                                    Button::new(SharedString::from(format!(
+                                        "adhoc-ref-{cid_refresh}"
+                                    )))
+                                    .label("↻")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SidebarEvent::RefreshSession(cid_refresh.clone()));
+                                    })),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("adhoc-disc-{cid_disc}")))
+                                    .label("×")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SidebarEvent::DisconnectSession(cid_disc.clone()));
+                                    })),
+                            ),
+                    ),
+            )
+            .child(match session {
+                ConnectSession::Postgres {
+                    connection_id,
+                    info,
+                    relations,
+                    databases,
+                    ..
+                } => self
+                    .render_pg_tree(
+                        connection_id,
+                        &info.database,
+                        databases,
+                        relations,
+                        query,
+                        palette,
+                        cx,
+                    )
+                    .into_any_element(),
+                ConnectSession::Redis {
+                    connection_id,
+                    info,
+                    keys,
+                    databases,
+                    ..
+                } => self
+                    .render_redis_tree(
+                        connection_id,
+                        info.db,
+                        info.db_size,
+                        databases,
+                        keys,
+                        query,
+                        palette,
+                        cx,
+                    )
+                    .into_any_element(),
+            })
+    }
+
+    fn render_profile_card(
+        &self,
+        profile: &SavedProfile,
+        query: &str,
+        palette: DbGatePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pid = profile.id();
+        let session = self.session_for_profile(pid);
+        let is_connecting = self.connecting_profiles.contains(pid);
+        let profile_error = self.profile_errors.get(pid).cloned();
+        let is_pg = profile.engine() == EngineKind::Postgres;
+        let engine_color = if is_pg {
+            palette.pg_color
+        } else {
+            palette.redis_color
+        };
+        let engine_bg = if is_pg {
+            palette.pg_badge_bg
+        } else {
+            palette.redis_badge_bg
+        };
+        let pid_connect = pid.to_string();
+        let pid_delete = pid.to_string();
+        let profile_edit = profile.clone();
+        let profile_edit_conn = profile.clone();
 
         v_flex()
             .p_2()
@@ -156,7 +402,7 @@ impl ConnectionSidebar {
                                     .font_weight(FontWeight::BOLD)
                                     .child(if is_pg { "PG" } else { "RD" }),
                             )
-                            .when(profile.ssh_tunnel, |r| {
+                            .when(profile.has_ssh_tunnel(), |r| {
                                 r.child(
                                     div()
                                         .px(px(4.))
@@ -175,7 +421,7 @@ impl ConnectionSidebar {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(engine_color)
                                     .truncate()
-                                    .child(profile.name.clone()),
+                                    .child(profile.name().to_string()),
                             )
                             .when(profile.is_production, |r| {
                                 r.child(
@@ -189,10 +435,12 @@ impl ConnectionSidebar {
                     .child(match session {
                         Some(sess) => {
                             let cid = sess.connection_id().to_string();
+                            let cid_new = cid.clone();
+                            let cid_ref = cid.clone();
                             let cid_disc = cid.clone();
                             h_flex()
                                 .items_center()
-                                .gap_1()
+                                .gap(px(2.))
                                 .child(
                                     div()
                                         .w(px(6.))
@@ -208,39 +456,111 @@ impl ConnectionSidebar {
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             if is_pg {
                                                 cx.emit(SidebarEvent::NewPgSql {
-                                                    connection_id: cid.clone(),
+                                                    connection_id: cid_new.clone(),
                                                 });
                                             } else {
                                                 cx.emit(SidebarEvent::NewRedisConsole {
-                                                    connection_id: cid.clone(),
+                                                    connection_id: cid_new.clone(),
                                                 });
                                             }
                                         })),
                                 )
+                                .when(is_pg, |r| {
+                                    r.child(
+                                        Button::new(SharedString::from(format!("ref-btn-{cid}")))
+                                            .label("↻")
+                                            .xsmall()
+                                            .ghost()
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(SidebarEvent::RefreshSession(
+                                                    cid_ref.clone(),
+                                                ));
+                                            })),
+                                    )
+                                })
                                 .child(
-                                    Button::new(SharedString::from(format!(
-                                        "disc-btn-{cid_disc}"
-                                    )))
-                                    .label("×")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SidebarEvent::DisconnectSession(cid_disc.clone()));
-                                    })),
+                                    Button::new(SharedString::from(format!("edit-conn-{pid}")))
+                                        .label("편집")
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SidebarEvent::EditProfile(Box::new(
+                                            profile_edit_conn.clone(),
+                                        )));
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("disc-btn-{cid_disc}")))
+                                        .label("×")
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(SidebarEvent::DisconnectSession(
+                                                cid_disc.clone(),
+                                            ));
+                                        })),
                                 )
                                 .into_any_element()
                         }
-                        None => Button::new(SharedString::from(format!(
-                            "conn-btn-{pid_connect}"
-                        )))
-                        .label("연결")
-                        .xsmall()
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(SidebarEvent::ConnectProfile(pid_connect.clone()));
-                        }))
-                        .into_any_element(),
+                        None => h_flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                Button::new(SharedString::from(format!("edit-btn-{pid}")))
+                                    .label("편집")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(is_connecting)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SidebarEvent::EditProfile(Box::new(
+                                            profile_edit.clone(),
+                                        )));
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("del-btn-{pid}")))
+                                    .label("삭제")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(is_connecting)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SidebarEvent::DeleteProfile(pid_delete.clone()));
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("conn-btn-{pid_connect}")))
+                                    .label(if is_connecting { "..." } else { "연결" })
+                                    .xsmall()
+                                    .disabled(is_connecting)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SidebarEvent::ConnectProfile(pid_connect.clone()));
+                                    })),
+                            )
+                            .into_any_element(),
                     }),
             )
+            // Subtle endpoint hint when disconnected
+            .when(session.is_none(), |card| {
+                card.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(profile.endpoint_summary()),
+                )
+            })
+            .when_some(profile_error, |card, err| {
+                card.child(
+                    div()
+                        .px_1p5()
+                        .py_1()
+                        .rounded(px(4.))
+                        .bg(palette.prod_bg)
+                        .text_color(palette.prod_fg)
+                        .text_size(px(10.5))
+                        .child(err),
+                )
+            })
             .when_some(session, |card, sess| match sess {
                 ConnectSession::Postgres {
                     connection_id,
@@ -261,10 +581,13 @@ impl ConnectionSidebar {
                     connection_id,
                     info,
                     keys,
+                    databases,
                     ..
                 } => card.child(self.render_redis_tree(
                     connection_id,
                     info.db,
+                    info.db_size,
+                    databases,
                     keys,
                     query,
                     palette,
@@ -316,10 +639,11 @@ impl ConnectionSidebar {
         v_flex()
             .gap_1p5()
             .pt_1()
-            // Database switcher chips
+            // Database switcher chips (shows all databases cleanly wrapped)
             .child(
                 h_flex()
                     .gap_1()
+                    .flex_wrap()
                     .items_center()
                     .child(
                         div()
@@ -328,7 +652,7 @@ impl ConnectionSidebar {
                             .text_color(palette.text_muted)
                             .child("DB"),
                     )
-                    .children(databases.iter().take(2).map(|db| {
+                    .children(databases.iter().map(|db| {
                         let is_curr = db == database;
                         let db_target = db.clone();
                         let cid = conn_db.clone();
@@ -359,10 +683,12 @@ impl ConnectionSidebar {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_, _, _, cx| {
-                                    cx.emit(SidebarEvent::SwitchDatabase {
-                                        connection_id: cid.clone(),
-                                        database: db_target.clone(),
-                                    });
+                                    if !is_curr {
+                                        cx.emit(SidebarEvent::SwitchDatabase {
+                                            connection_id: cid.clone(),
+                                            database: db_target.clone(),
+                                        });
+                                    }
                                 }),
                             )
                     })),
@@ -451,11 +777,13 @@ impl ConnectionSidebar {
                             let schema_name = rel.schema.clone();
                             let table_name = rel.name.clone();
                             let kind = rel.kind.clone();
-                            let row_hint = if rel.estimated_rows >= 1000 {
-                                format!("{}k", rel.estimated_rows / 1000)
-                            } else {
-                                rel.estimated_rows.to_string()
-                            };
+                            let row_hint = rel.estimated_rows.map(|rows| {
+                                if rows >= 1000 {
+                                    format!("{}k", rows / 1000)
+                                } else {
+                                    rows.to_string()
+                                }
+                            });
 
                             h_flex()
                                 .id(SharedString::from(format!("pg-rel-{target_key}")))
@@ -512,12 +840,14 @@ impl ConnectionSidebar {
                                         })
                                         .child(rel.name.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(palette.text_muted)
-                                        .child(row_hint),
-                                )
+                                .when_some(row_hint, |row, hint| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(palette.text_muted)
+                                            .child(hint),
+                                    )
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |_, _, _, cx| {
@@ -534,10 +864,13 @@ impl ConnectionSidebar {
             }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_redis_tree(
         &self,
         connection_id: &str,
         db_idx: i64,
+        db_size: u64,
+        databases: &[i64],
         keys: &[crate::backend::RedisKeyEntry],
         query: &str,
         palette: DbGatePalette,
@@ -554,10 +887,57 @@ impl ConnectionSidebar {
             .collect();
         let conn_browse = connection_id.to_string();
         let conn_items = connection_id.to_string();
+        let conn_db = connection_id.to_string();
 
         v_flex()
             .gap_1()
             .pt_1()
+            // Redis DB switcher chips (show first 8 or active + nearby)
+            .child(
+                h_flex()
+                    .gap(px(3.))
+                    .flex_wrap()
+                    .items_center()
+                    .children(databases.iter().take(8).map(|&db| {
+                        let is_curr = db == db_idx;
+                        let cid = conn_db.clone();
+                        div()
+                            .id(SharedString::from(format!("rd-db-{cid}-{db}")))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .bg(if is_curr {
+                                palette.redis_badge_bg
+                            } else {
+                                palette.canvas
+                            })
+                            .border_1()
+                            .border_color(if is_curr {
+                                palette.redis_color
+                            } else {
+                                palette.line
+                            })
+                            .text_color(if is_curr {
+                                palette.redis_color
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(format!("db{db}"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    if !is_curr {
+                                        cx.emit(SidebarEvent::SwitchDatabase {
+                                            connection_id: cid.clone(),
+                                            database: db.to_string(),
+                                        });
+                                    }
+                                }),
+                            )
+                    })),
+            )
             .child(
                 h_flex()
                     .justify_between()
@@ -566,7 +946,7 @@ impl ConnectionSidebar {
                         div()
                             .text_size(px(10.5))
                             .text_color(palette.text_muted)
-                            .child(format!("db{db_idx} · {} keys", keys.len())),
+                            .child(format!("db{db_idx} · {db_size} keys")),
                     )
                     .child(
                         div()
@@ -671,17 +1051,26 @@ impl Render for ConnectionSidebar {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
         let (root_profiles, folder_groups) =
             partition_profiles_by_folder(&self.folders, &self.profiles);
+        let adhoc_sessions: Vec<&ConnectSession> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.profile_id()
+                    .is_none_or(|pid| !self.profiles.iter().any(|p| p.id() == pid))
+            })
+            .collect();
 
         v_flex()
             .size_full()
             .bg(palette.panel)
-            // Sidebar header
+            // Sidebar header + New Connection / New Folder buttons
             .child(
                 h_flex()
-                    .px_3()
+                    .px_2p5()
                     .py_2()
                     .items_center()
                     .justify_between()
+                    .gap_1()
                     .border_b_1()
                     .border_color(palette.line)
                     .child(
@@ -693,7 +1082,7 @@ impl Render for ConnectionSidebar {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text)
-                                    .child("데이터베이스 탐색기"),
+                                    .child("탐색기"),
                             )
                             .child(
                                 div()
@@ -705,8 +1094,66 @@ impl Render for ConnectionSidebar {
                                     .text_color(palette.text_secondary)
                                     .child(self.sessions.len().to_string()),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("sb-new-folder")
+                                    .label("+ 폴더")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.creating_folder = !this.creating_folder;
+                                        if this.creating_folder {
+                                            this.new_folder_input.update(cx, |i, cx| {
+                                                i.set_value("", window, cx);
+                                                i.focus(window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sb-new-conn")
+                                    .label("+ 새 연결")
+                                    .xsmall()
+                                    .primary()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(SidebarEvent::OpenNewConnection);
+                                    })),
+                            ),
                     ),
             )
+            // Inline folder creation bar
+            .when(self.creating_folder, |sb| {
+                sb.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_1()
+                        .bg(palette.canvas)
+                        .border_b_1()
+                        .border_color(palette.line)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.new_folder_input).xsmall()),
+                        )
+                        .child(
+                            Button::new("sb-folder-create-ok")
+                                .label("생성")
+                                .xsmall()
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_new_folder(window, cx);
+                                })),
+                        ),
+                )
+            })
             // Search input
             .child(
                 h_flex()
@@ -736,6 +1183,44 @@ impl Render for ConnectionSidebar {
                     .child(
                         v_flex()
                             .gap_2()
+                            .when(
+                                self.profiles.is_empty()
+                                    && self.folders.is_empty()
+                                    && adhoc_sessions.is_empty(),
+                                |tree| {
+                                    tree.child(
+                                        v_flex()
+                                            .p_3()
+                                            .gap_2()
+                                            .items_center()
+                                            .rounded(px(7.))
+                                            .bg(palette.canvas)
+                                            .border_1()
+                                            .border_color(palette.line)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .text_center()
+                                                    .child("저장된 연결이 아직 없습니다."),
+                                            )
+                                            .child(
+                                                Button::new("sb-empty-new-conn")
+                                                    .label("+ 새 연결 만들기")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        cx.emit(SidebarEvent::OpenNewConnection);
+                                                    })),
+                                            ),
+                                    )
+                                },
+                            )
+                            .when(!adhoc_sessions.is_empty(), |tree| {
+                                tree.children(adhoc_sessions.into_iter().map(|sess| {
+                                    self.render_adhoc_session_card(sess, &query, palette, cx)
+                                }))
+                            })
                             .when(!root_profiles.is_empty(), |tree| {
                                 tree.children(root_profiles.into_iter().map(|profile| {
                                     self.render_profile_card(profile, &query, palette, cx)
@@ -747,9 +1232,10 @@ impl Render for ConnectionSidebar {
                                     self.collapsed_folders.contains(&fid) && query.is_empty();
                                 let connected_count = folder_profiles
                                     .iter()
-                                    .filter(|p| self.session_for_profile(&p.id).is_some())
+                                    .filter(|p| self.session_for_profile(p.id()).is_some())
                                     .count();
                                 let fid_toggle = fid.clone();
+                                let fid_delete = fid.clone();
 
                                 v_flex()
                                     .rounded(px(7.))
@@ -800,13 +1286,46 @@ impl Render for ConnectionSidebar {
                                                     ),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(palette.text_muted)
-                                                    .child(format!(
-                                                        "{connected_count}/{}",
-                                                        folder_profiles.len()
-                                                    )),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(palette.text_muted)
+                                                            .child(format!(
+                                                                "{connected_count}/{}",
+                                                                folder_profiles.len()
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "folder-del-{fid}"
+                                                            )))
+                                                            .px(px(4.))
+                                                            .rounded(px(3.))
+                                                            .text_size(px(11.))
+                                                            .text_color(palette.text_muted)
+                                                            .hover(|s| {
+                                                                s.bg(palette.control_hover)
+                                                                    .text_color(palette.prod_fg)
+                                                            })
+                                                            .child("×")
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |_, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        cx.emit(
+                                                                            SidebarEvent::DeleteFolder(
+                                                                                fid_delete.clone(),
+                                                                            ),
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    ),
                                             ),
                                     )
                                     .when(!collapsed, |card| {
@@ -826,7 +1345,7 @@ impl Render for ConnectionSidebar {
 
 /// Splits saved profiles into root-level profiles (`folder_id: None` or referencing a
 /// non-existent folder) and folder-grouped profiles preserving `folders` order.
-pub(crate) fn partition_profiles_by_folder<'a>(
+pub fn partition_profiles_by_folder<'a>(
     folders: &'a [SavedFolder],
     profiles: &'a [SavedProfile],
 ) -> (
@@ -837,8 +1356,7 @@ pub(crate) fn partition_profiles_by_folder<'a>(
     let root_profiles: Vec<&SavedProfile> = profiles
         .iter()
         .filter(|p| {
-            p.folder_id
-                .as_deref()
+            p.folder_id()
                 .is_none_or(|fid| !known_folder_ids.contains(fid))
         })
         .collect();
@@ -847,7 +1365,7 @@ pub(crate) fn partition_profiles_by_folder<'a>(
         .map(|folder| {
             let members = profiles
                 .iter()
-                .filter(|p| p.folder_id.as_deref() == Some(folder.id.as_str()))
+                .filter(|p| p.folder_id() == Some(folder.id.as_str()))
                 .collect();
             (folder, members)
         })

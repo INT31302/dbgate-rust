@@ -1,0 +1,845 @@
+use super::*;
+use dbgate_core::{
+    ConnectResponse, DbGateService, PgTableDataQueryOptions, QueryResult, RedisCommandResult,
+    RedisKeyPreview,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Instant;
+use tokio::sync::RwLock;
+
+const MAX_CORE_TABLE_LIMIT: usize = 5000;
+const APPEARANCE_FILE_NAME: &str = "appearance.json";
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionMeta {
+    pub profile_id: Option<String>,
+    pub profile_name: String,
+    pub is_production: bool,
+    pub accent_hex: u32,
+}
+
+/// Production live backend wrapping [`dbgate_core::DbGateService`].
+///
+/// Uses real PostgreSQL (`tokio-postgres` + TLS/mTLS + SSH tunneling), real Redis (`redis::aio`
+/// + TLS + SSH tunneling), real `connections.json`, and macOS Keychain (`"org.dbgate.tauri"`).
+pub struct CoreBackend {
+    service: DbGateService,
+    session_meta: RwLock<HashMap<String, SessionMeta>>,
+    appearances: RwLock<HashMap<String, ProfileAppearance>>,
+}
+
+impl Default for CoreBackend {
+    fn default() -> Self {
+        Self::new_default()
+    }
+}
+
+impl CoreBackend {
+    /// Creates a production `CoreBackend` backed by the default app data directory and OS Keychain.
+    pub fn new_default() -> Self {
+        Self::from_service(DbGateService::new_default())
+    }
+
+    /// Creates a `CoreBackend` wrapping an explicit [`DbGateService`] (for isolated testing).
+    pub fn from_service(service: DbGateService) -> Self {
+        let initial_appearances = Self::load_appearances_sync(&service);
+        Self {
+            service,
+            session_meta: RwLock::new(HashMap::new()),
+            appearances: RwLock::new(initial_appearances),
+        }
+    }
+
+    pub fn service(&self) -> &DbGateService {
+        &self.service
+    }
+
+    fn appearance_file_path(service: &DbGateService) -> Option<PathBuf> {
+        let profiles_path = service.resolve_profiles_path().ok()?;
+        let parent = profiles_path.parent()?;
+        Some(parent.join(APPEARANCE_FILE_NAME))
+    }
+
+    fn load_appearances_sync(service: &DbGateService) -> HashMap<String, ProfileAppearance> {
+        let Some(path) = Self::appearance_file_path(service) else {
+            return HashMap::new();
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return HashMap::new();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    async fn persist_appearances(&self) {
+        let Some(path) = Self::appearance_file_path(&self.service) else {
+            return;
+        };
+        let snapshot = self.appearances.read().await.clone();
+        let Ok(json) = serde_json::to_string_pretty(&snapshot) else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, json);
+        })
+        .await;
+    }
+
+    async fn prune_if_disconnected<T>(&self, connection_id: &str, result: &BackendResult<T>) {
+        if let Err(err) = result
+            && err.disconnected
+        {
+            self.session_meta.write().await.remove(connection_id);
+        }
+    }
+}
+
+pub(crate) fn derive_connect_label(resp: &ConnectResponse, override_label: Option<&str>) -> String {
+    if let Some(label) = override_label.map(str::trim).filter(|s| !s.is_empty()) {
+        return label.to_owned();
+    }
+    match resp {
+        ConnectResponse::Postgres { info, .. } => format!("{}:{}", info.host, info.port),
+        ConnectResponse::Redis { info, .. } => format!("{}:{}", info.host, info.port),
+    }
+}
+
+pub(crate) fn convert_connect_response(
+    resp: ConnectResponse,
+    meta: &SessionMeta,
+) -> ConnectSession {
+    match resp {
+        ConnectResponse::Postgres {
+            connection_id,
+            info,
+            relations,
+            databases,
+        } => ConnectSession::Postgres {
+            connection_id,
+            profile_id: meta.profile_id.clone(),
+            profile_name: meta.profile_name.clone(),
+            is_production: meta.is_production,
+            accent_hex: meta.accent_hex,
+            info,
+            relations: relations.into_iter().map(PgRelation::from).collect(),
+            databases,
+        },
+        ConnectResponse::Redis {
+            connection_id,
+            info,
+            keys,
+            cursor,
+            has_more,
+            databases,
+        } => ConnectSession::Redis {
+            connection_id,
+            profile_id: meta.profile_id.clone(),
+            profile_name: meta.profile_name.clone(),
+            is_production: meta.is_production,
+            accent_hex: meta.accent_hex,
+            info,
+            keys: keys
+                .into_iter()
+                .map(|k| RedisKeyEntry {
+                    key: k.key,
+                    key_type: RedisKeyType::from_redis_type(&k.key_type),
+                    ttl_seconds: k.ttl_seconds,
+                })
+                .collect(),
+            cursor,
+            has_more,
+            databases,
+        },
+    }
+}
+
+pub(crate) fn convert_pg_table_data(
+    resp: PgTableDataResponse,
+    offset: usize,
+    requested_page_size: usize,
+    elapsed_ms: u64,
+) -> PgTableData {
+    let fetched_len = resp.rows.len();
+    let page_rows: Vec<PgDataRow> = resp
+        .rows
+        .into_iter()
+        .skip(offset)
+        .take(requested_page_size)
+        .collect();
+
+    let hit_core_cap = offset.saturating_add(requested_page_size) >= MAX_CORE_TABLE_LIMIT;
+    let has_more =
+        fetched_len > offset.saturating_add(requested_page_size) || (resp.truncated && !hit_core_cap);
+
+    PgTableData {
+        schema: resp.schema,
+        name: resp.name,
+        kind: resp.kind,
+        editable: resp.editable,
+        identity_mode: resp.identity_mode,
+        primary_key_columns: resp.primary_key_columns,
+        read_only_reason: resp.read_only_reason,
+        columns: resp.columns,
+        foreign_keys: resp.foreign_keys,
+        rows: page_rows,
+        limit: requested_page_size,
+        offset,
+        has_more,
+        total_rows: None,
+        truncated: resp.truncated,
+        truncation_reason: resp.truncation_reason,
+        elapsed_ms,
+    }
+}
+
+pub(crate) fn convert_pg_query_result(result: QueryResult, elapsed_ms: u64) -> PgQueryResult {
+    let summary = if !result.columns.is_empty() {
+        if result.truncated {
+            format!("{}행 (미리보기 제한)", result.rows.len())
+        } else {
+            format!("{}행", result.rows.len())
+        }
+    } else if result.count > 0 {
+        format!("{}행 영향받음", result.count)
+    } else {
+        "실행 완료".to_string()
+    };
+    PgQueryResult {
+        result,
+        elapsed_ms,
+        summary,
+    }
+}
+
+pub(crate) fn convert_redis_preview(preview: RedisKeyPreview, elapsed_ms: u64) -> RedisKeyDetail {
+    let key_type = RedisKeyType::from_redis_type(&preview.key_type);
+    let payload = if !preview.exists {
+        RedisValuePayload::String {
+            value: String::new(),
+            is_binary: false,
+        }
+    } else {
+        match &key_type {
+            RedisKeyType::String => RedisValuePayload::String {
+                value: preview.string_value.unwrap_or_default(),
+                is_binary: preview.is_binary,
+            },
+            RedisKeyType::Hash => RedisValuePayload::Hash(
+                preview
+                    .rows
+                    .into_iter()
+                    .map(|mut r| {
+                        let v = if r.len() >= 2 { r.remove(1) } else { String::new() };
+                        let f = if !r.is_empty() { r.remove(0) } else { String::new() };
+                        (f, v)
+                    })
+                    .collect(),
+            ),
+            RedisKeyType::List => RedisValuePayload::List(
+                preview
+                    .rows
+                    .into_iter()
+                    .map(|mut r| {
+                        if r.len() >= 2 {
+                            r.remove(1)
+                        } else if !r.is_empty() {
+                            r.remove(0)
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect(),
+            ),
+            RedisKeyType::Set => RedisValuePayload::Set(
+                preview
+                    .rows
+                    .into_iter()
+                    .map(|mut r| if !r.is_empty() { r.remove(0) } else { String::new() })
+                    .collect(),
+            ),
+            RedisKeyType::ZSet => RedisValuePayload::ZSet(
+                preview
+                    .rows
+                    .into_iter()
+                    .map(|mut r| {
+                        let score = if r.len() >= 2 { r.remove(1) } else { "0".into() };
+                        let member = if !r.is_empty() { r.remove(0) } else { String::new() };
+                        (member, score)
+                    })
+                    .collect(),
+            ),
+            RedisKeyType::Stream => RedisValuePayload::Stream(
+                preview
+                    .rows
+                    .into_iter()
+                    .map(|mut r| {
+                        let fields = if r.len() >= 2 { r.remove(1) } else { String::new() };
+                        let id = if !r.is_empty() { r.remove(0) } else { String::new() };
+                        (id, fields)
+                    })
+                    .collect(),
+            ),
+            RedisKeyType::Other(_) => RedisValuePayload::Unsupported(
+                preview.string_value.unwrap_or_else(|| {
+                    format!("'{}' 타입은 미리보기를 지원하지 않습니다.", preview.key_type)
+                }),
+            ),
+        }
+    };
+
+    RedisKeyDetail {
+        key: preview.key,
+        exists: preview.exists,
+        key_type,
+        ttl_seconds: preview.ttl_seconds,
+        total_length: preview.total_length,
+        truncated: preview.truncated,
+        truncation_reason: preview.truncation_reason,
+        payload,
+        elapsed_ms,
+    }
+}
+
+pub(crate) fn convert_redis_command_result(
+    command: &str,
+    result: RedisCommandResult,
+    elapsed_ms: u64,
+) -> RedisCommandOutput {
+    RedisCommandOutput {
+        command: command.trim().to_owned(),
+        kind: result.kind,
+        text: result.formatted,
+        rows: result.rows,
+        columns: result.columns,
+        count: result.count,
+        truncated: result.truncated,
+        truncation_reason: result.truncation_reason,
+        command_count: result.command_count,
+        elapsed_ms,
+    }
+}
+
+#[async_trait]
+impl DbGateBackend for CoreBackend {
+    async fn list_workspace_layout(&self) -> BackendResult<WorkspaceLayout> {
+        let layout = self.service.list_workspace_layout().await?;
+        let appearances = self.appearances.read().await;
+        let profiles = layout
+            .profiles
+            .into_iter()
+            .map(|p| {
+                let app = appearances.get(&p.id).copied();
+                SavedProfile::from_core(p, app)
+            })
+            .collect();
+        Ok(WorkspaceLayout {
+            folders: layout.folders,
+            profiles,
+        })
+    }
+
+    async fn save_connection(&self, input: SaveConnectionInput) -> BackendResult<SavedProfile> {
+        let saved = self.service.save_connection(input).await?;
+        let app = self.appearances.read().await.get(&saved.id).copied();
+        Ok(SavedProfile::from_core(saved, app))
+    }
+
+    async fn delete_saved_connection(&self, profile_id: &str) -> BackendResult<()> {
+        self.service.delete_saved_connection(profile_id).await?;
+        self.appearances.write().await.remove(profile_id);
+        self.persist_appearances().await;
+        Ok(())
+    }
+
+    async fn save_connection_folder(&self, input: SaveFolderInput) -> BackendResult<SavedFolder> {
+        self.service.save_connection_folder(input).await
+    }
+
+    async fn delete_connection_folder(&self, folder_id: &str) -> BackendResult<WorkspaceLayout> {
+        let layout = self.service.delete_connection_folder(folder_id).await?;
+        let appearances = self.appearances.read().await;
+        let profiles = layout
+            .profiles
+            .into_iter()
+            .map(|p| {
+                let app = appearances.get(&p.id).copied();
+                SavedProfile::from_core(p, app)
+            })
+            .collect();
+        Ok(WorkspaceLayout {
+            folders: layout.folders,
+            profiles,
+        })
+    }
+
+    async fn reorder_connections(
+        &self,
+        input: ReorderConnectionsInput,
+    ) -> BackendResult<WorkspaceLayout> {
+        let layout = self.service.reorder_connections(input).await?;
+        let appearances = self.appearances.read().await;
+        let profiles = layout
+            .profiles
+            .into_iter()
+            .map(|p| {
+                let app = appearances.get(&p.id).copied();
+                SavedProfile::from_core(p, app)
+            })
+            .collect();
+        Ok(WorkspaceLayout {
+            folders: layout.folders,
+            profiles,
+        })
+    }
+
+    async fn set_profile_appearance(
+        &self,
+        profile_id: &str,
+        appearance: ProfileAppearance,
+    ) -> BackendResult<()> {
+        self.appearances
+            .write()
+            .await
+            .insert(profile_id.to_owned(), appearance);
+        // Also update any live session bound to this profile.
+        {
+            let mut metas = self.session_meta.write().await;
+            for meta in metas.values_mut() {
+                if meta.profile_id.as_deref() == Some(profile_id) {
+                    meta.is_production = appearance.is_production;
+                    meta.accent_hex = appearance.accent_hex;
+                }
+            }
+        }
+        self.persist_appearances().await;
+        Ok(())
+    }
+
+    async fn connect(
+        &self,
+        input: ConnectInput,
+        label: Option<String>,
+        appearance: Option<ProfileAppearance>,
+    ) -> BackendResult<ConnectSession> {
+        let engine = match &input {
+            ConnectInput::Postgres(_) => EngineKind::Postgres,
+            ConnectInput::Redis(_) => EngineKind::Redis,
+        };
+        let resp = self.service.connect(&input).await?;
+        let app = appearance.unwrap_or_else(|| ProfileAppearance::default_for(engine));
+        let meta = SessionMeta {
+            profile_id: None,
+            profile_name: derive_connect_label(&resp, label.as_deref()),
+            is_production: app.is_production,
+            accent_hex: app.accent_hex,
+        };
+        let session = convert_connect_response(resp, &meta);
+        self.session_meta
+            .write()
+            .await
+            .insert(session.connection_id().to_owned(), meta);
+        Ok(session)
+    }
+
+    async fn test_connection(
+        &self,
+        input: ConnectInput,
+        profile_id: Option<&str>,
+    ) -> BackendResult<TestConnectionResponse> {
+        self.service.test_connection(input, profile_id).await
+    }
+
+    async fn connect_saved_connection(
+        &self,
+        profile_id: &str,
+        secrets: Option<ConnectSecretsOverride>,
+        database_override: Option<&str>,
+    ) -> BackendResult<ConnectSession> {
+        let layout = self.service.list_workspace_layout().await?;
+        let saved_profile = layout.profiles.iter().find(|p| p.id == profile_id).cloned();
+        let resp = self
+            .service
+            .connect_saved_connection(profile_id, secrets, database_override)
+            .await?;
+
+        let engine = match &resp {
+            ConnectResponse::Postgres { .. } => EngineKind::Postgres,
+            ConnectResponse::Redis { .. } => EngineKind::Redis,
+        };
+        let app = self
+            .appearances
+            .read()
+            .await
+            .get(profile_id)
+            .copied()
+            .unwrap_or_else(|| ProfileAppearance::default_for(engine));
+
+        let profile_name = saved_profile
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| derive_connect_label(&resp, None));
+
+        let meta = SessionMeta {
+            profile_id: Some(profile_id.to_owned()),
+            profile_name,
+            is_production: app.is_production,
+            accent_hex: app.accent_hex,
+        };
+        let session = convert_connect_response(resp, &meta);
+        self.session_meta
+            .write()
+            .await
+            .insert(session.connection_id().to_owned(), meta);
+        Ok(session)
+    }
+
+    async fn disconnect(&self, connection_id: &str) -> BackendResult<()> {
+        self.session_meta.write().await.remove(connection_id);
+        self.service.disconnect(connection_id).await
+    }
+
+    async fn disconnect_all(&self) -> BackendResult<()> {
+        self.session_meta.write().await.clear();
+        self.service.disconnect_all().await;
+        Ok(())
+    }
+
+    async fn refresh(&self, connection_id: &str) -> BackendResult<RefreshResponse> {
+        let res = self.service.refresh(connection_id).await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        res
+    }
+
+    async fn switch_database(
+        &self,
+        connection_id: &str,
+        database: &str,
+    ) -> BackendResult<ConnectSession> {
+        let res = self.service.switch_database(connection_id, database).await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let resp = res?;
+        let engine = match &resp {
+            ConnectResponse::Postgres { .. } => EngineKind::Postgres,
+            ConnectResponse::Redis { .. } => EngineKind::Redis,
+        };
+        let meta = self
+            .session_meta
+            .read()
+            .await
+            .get(connection_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                let app = ProfileAppearance::default_for(engine);
+                SessionMeta {
+                    profile_id: None,
+                    profile_name: derive_connect_label(&resp, None),
+                    is_production: app.is_production,
+                    accent_hex: app.accent_hex,
+                }
+            });
+        Ok(convert_connect_response(resp, &meta))
+    }
+
+    async fn execute(&self, connection_id: &str, sql: &str) -> BackendResult<PgQueryResult> {
+        let started = Instant::now();
+        let res = self.service.execute(connection_id, sql).await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let qr = res?;
+        Ok(convert_pg_query_result(qr, started.elapsed().as_millis() as u64))
+    }
+
+    async fn pg_get_ddl(
+        &self,
+        connection_id: &str,
+        schema: &str,
+        table: &str,
+    ) -> BackendResult<PgDdl> {
+        let started = Instant::now();
+        let res = self.service.pg_get_ddl(connection_id, schema, table).await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let ddl = res?;
+        Ok(PgDdl {
+            schema: ddl.schema,
+            name: ddl.name,
+            kind: ddl.kind,
+            ddl: ddl.ddl,
+            notes: ddl.notes,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn pg_load_table_data(
+        &self,
+        connection_id: &str,
+        schema: &str,
+        table: &str,
+        options: PgTableQueryOptions,
+    ) -> BackendResult<PgTableData> {
+        let started = Instant::now();
+        let page_size = options.limit.unwrap_or(100).clamp(1, MAX_CORE_TABLE_LIMIT);
+        let offset = options.offset.min(MAX_CORE_TABLE_LIMIT.saturating_sub(1));
+        let fetch_limit = offset.saturating_add(page_size).clamp(1, MAX_CORE_TABLE_LIMIT);
+
+        let core_opts = PgTableDataQueryOptions {
+            limit: Some(fetch_limit),
+            quick_filter: options.quick_filter,
+            filters: options.filters,
+            sort: options.sort,
+        };
+        let res = self
+            .service
+            .pg_load_table_data(connection_id, schema, table, &core_opts)
+            .await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let resp = res?;
+        Ok(convert_pg_table_data(
+            resp,
+            offset,
+            page_size,
+            started.elapsed().as_millis() as u64,
+        ))
+    }
+
+    async fn pg_apply_table_changes(
+        &self,
+        connection_id: &str,
+        changes: PgTableChangesInput,
+    ) -> BackendResult<PgApplyResult> {
+        let started = Instant::now();
+        let res = self
+            .service
+            .pg_apply_table_changes(connection_id, &changes)
+            .await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let applied = res?;
+        Ok(PgApplyResult {
+            updated: applied.updated,
+            inserted: applied.inserted,
+            deleted: applied.deleted,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn redis_scan(
+        &self,
+        connection_id: &str,
+        pattern: Option<&str>,
+        cursor: Option<u64>,
+        count: Option<usize>,
+    ) -> BackendResult<RedisScanPage> {
+        let started = Instant::now();
+        let res = self
+            .service
+            .redis_scan(connection_id, pattern, cursor, count)
+            .await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let scan = res?;
+        Ok(RedisScanPage {
+            keys: scan
+                .keys
+                .into_iter()
+                .map(|k| RedisKeyEntry {
+                    key: k.key,
+                    key_type: RedisKeyType::from_redis_type(&k.key_type),
+                    ttl_seconds: k.ttl_seconds,
+                })
+                .collect(),
+            cursor: scan.cursor,
+            has_more: scan.has_more,
+            total_db_keys: scan.db_size,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn redis_get(&self, connection_id: &str, key: &str) -> BackendResult<RedisKeyDetail> {
+        let started = Instant::now();
+        let res = self.service.redis_get(connection_id, key).await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let preview = res?;
+        Ok(convert_redis_preview(
+            preview,
+            started.elapsed().as_millis() as u64,
+        ))
+    }
+
+    async fn redis_mutate_key(
+        &self,
+        connection_id: &str,
+        mutation: RedisKeyMutationInput,
+    ) -> BackendResult<RedisKeyDetail> {
+        let started = Instant::now();
+        let res = self.service.redis_mutate_key(connection_id, &mutation).await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let preview = res?;
+        Ok(convert_redis_preview(
+            preview,
+            started.elapsed().as_millis() as u64,
+        ))
+    }
+
+    async fn redis_execute(
+        &self,
+        connection_id: &str,
+        command: &str,
+    ) -> BackendResult<RedisCommandOutput> {
+        let started = Instant::now();
+        let res = self.service.redis_execute(connection_id, command).await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        let output = res?;
+        Ok(convert_redis_command_result(
+            command,
+            output,
+            started.elapsed().as_millis() as u64,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_pg_table_data_handles_offset_slice_and_has_more() {
+        let rows: Vec<PgDataRow> = (1..=5)
+            .map(|i| PgDataRow {
+                row_id: i.to_string(),
+                identity: PgRowIdentity::PrimaryKey {
+                    values: vec![i.to_string()],
+                },
+                cells: vec![Some(i.to_string())],
+            })
+            .collect();
+        let resp = PgTableDataResponse {
+            schema: "public".into(),
+            name: "items".into(),
+            kind: "table".into(),
+            editable: true,
+            identity_mode: PgIdentityMode::PrimaryKey,
+            primary_key_columns: vec!["id".into()],
+            read_only_reason: None,
+            columns: vec![],
+            foreign_keys: vec![],
+            limit: 4,
+            rows,
+            truncated: true,
+            truncation_reason: Some(TruncationReason::Rows),
+        };
+
+        let page2 = convert_pg_table_data(resp, 2, 2, 7);
+        assert_eq!(page2.offset, 2);
+        assert_eq!(page2.limit, 2);
+        assert_eq!(page2.rows.len(), 2);
+        assert_eq!(page2.rows[0].row_id, "3");
+        assert_eq!(page2.rows[1].row_id, "4");
+        assert!(page2.has_more);
+        assert_eq!(page2.elapsed_ms, 7);
+    }
+
+    #[test]
+    fn convert_redis_preview_maps_all_redis_types_and_missing_keys() {
+        let missing = convert_redis_preview(
+            RedisKeyPreview {
+                key: "gone".into(),
+                exists: false,
+                key_type: "none".into(),
+                ttl_seconds: None,
+                total_length: 0,
+                truncated: false,
+                truncation_reason: None,
+                string_value: None,
+                is_binary: false,
+                columns: vec![],
+                rows: vec![],
+            },
+            1,
+        );
+        assert!(!missing.exists);
+
+        let zset = convert_redis_preview(
+            RedisKeyPreview {
+                key: "lb".into(),
+                exists: true,
+                key_type: "zset".into(),
+                ttl_seconds: Some(30),
+                total_length: 1,
+                truncated: false,
+                truncation_reason: None,
+                string_value: None,
+                is_binary: false,
+                columns: vec!["member".into(), "score".into()],
+                rows: vec![vec!["김민지".into(), "99.5".into()]],
+            },
+            2,
+        );
+        assert_eq!(zset.key_type, RedisKeyType::ZSet);
+        assert_eq!(zset.ttl_seconds, Some(30));
+        match zset.payload {
+            RedisValuePayload::ZSet(items) => {
+                assert_eq!(items, vec![("김민지".into(), "99.5".into())]);
+            }
+            _ => panic!("expected ZSet payload"),
+        }
+
+        let stream = convert_redis_preview(
+            RedisKeyPreview {
+                key: "events".into(),
+                exists: true,
+                key_type: "stream".into(),
+                ttl_seconds: None,
+                total_length: 1,
+                truncated: false,
+                truncation_reason: None,
+                string_value: None,
+                is_binary: false,
+                columns: vec!["id".into(), "fields".into()],
+                rows: vec![vec!["170000-0".into(), "a=1".into()]],
+            },
+            3,
+        );
+        assert_eq!(stream.key_type, RedisKeyType::Stream);
+        match stream.payload {
+            RedisValuePayload::Stream(items) => {
+                assert_eq!(items, vec![("170000-0".into(), "a=1".into())]);
+            }
+            _ => panic!("expected Stream payload"),
+        }
+    }
+
+    #[test]
+    fn convert_pg_query_result_and_redis_command_preserve_metadata() {
+        let qr = convert_pg_query_result(
+            QueryResult {
+                columns: vec!["id".into()],
+                rows: vec![vec![Some("1".into())]],
+                count: 1,
+                truncated: true,
+                truncation_reason: Some(TruncationReason::Rows),
+                statement_count: 1,
+            },
+            5,
+        );
+        assert!(qr.summary.contains("미리보기 제한"));
+        assert_eq!(qr.elapsed_ms, 5);
+
+        let cmd = convert_redis_command_result(
+            "  PING  ",
+            RedisCommandResult {
+                kind: RedisValueKind::Simple,
+                formatted: "PONG".into(),
+                columns: vec![],
+                rows: vec![],
+                count: 0,
+                truncated: false,
+                truncation_reason: None,
+                command_count: 1,
+            },
+            2,
+        );
+        assert_eq!(cmd.command, "PING");
+        assert_eq!(cmd.kind, RedisValueKind::Simple);
+        assert_eq!(cmd.text, "PONG");
+    }
+}
