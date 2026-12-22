@@ -154,7 +154,14 @@ export function cleanupEphemeralCertDir(dir) {
   return true;
 }
 
+function assertValidStatePath(statePath) {
+  if (typeof statePath !== 'string' || !statePath.trim()) {
+    throw new Error('Invalid persisted certificate state path: path is empty.');
+  }
+}
+
 export function writeKeepCertState(certDir, statePath = defaultKeepStatePath()) {
+  assertValidStatePath(statePath);
   if (!isOwnedEphemeralCertDir(certDir)) {
     throw new Error(
       `Refusing to persist state for directory without ephemeral certificate sentinel: ${certDir}`,
@@ -170,20 +177,61 @@ export function writeKeepCertState(certDir, statePath = defaultKeepStatePath()) 
 }
 
 export function readKeepCertState(statePath = defaultKeepStatePath()) {
+  assertValidStatePath(statePath);
+
+  let raw;
   try {
-    const raw = fs.readFileSync(statePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (typeof parsed?.certDir === 'string' && parsed.certDir.trim()) {
-      return path.resolve(parsed.certDir.trim());
+    raw = fs.readFileSync(statePath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return null;
     }
-    return null;
-  } catch {
-    return null;
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to read persisted certificate state (${statePath}): ${message}`, {
+      cause: err,
+    });
   }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to parse persisted certificate state (${statePath}): ${message}`, {
+      cause: err,
+    });
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `Malformed persisted certificate state (${statePath}): expected a JSON object with a non-empty string certDir.`,
+    );
+  }
+
+  if (typeof parsed.certDir !== 'string' || !parsed.certDir.trim()) {
+    throw new Error(
+      `Malformed persisted certificate state (${statePath}): missing or non-string certDir.`,
+    );
+  }
+
+  return path.resolve(parsed.certDir.trim());
 }
 
 export function clearKeepCertState(statePath = defaultKeepStatePath()) {
-  fs.rmSync(statePath, { force: true });
+  assertValidStatePath(statePath);
+
+  try {
+    fs.unlinkSync(statePath);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return false;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to remove persisted certificate state (${statePath}): ${message}`, {
+      cause: err,
+    });
+  }
 }
 
 export function generateEphemeralCerts(options = {}) {

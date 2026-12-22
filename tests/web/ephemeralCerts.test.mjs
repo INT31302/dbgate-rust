@@ -338,4 +338,287 @@ describe('Docker teardown error handling and persisted state preservation', () =
       fs.rmSync(isolatedTmp, { recursive: true, force: true });
     }
   });
+
+  test('missing persisted state file returns null and tearDownDocker succeeds idempotently', () => {
+    const baseDir = makeTempFixtureDir('dbgate-teardown-enoent-');
+    const missingStatePath = path.join(baseDir, 'does-not-exist.json');
+
+    try {
+      assert.equal(readKeepCertState(missingStatePath), null);
+      assert.equal(clearKeepCertState(missingStatePath), false);
+      assert.equal(cleanupPersistedCertDir(missingStatePath), false);
+
+      let removeCalls = 0;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const result = tearDownDocker(null, {
+          cleanPersistedState: true,
+          statePath: missingStatePath,
+          runComposeDown: () => ({ status: 0, error: null }),
+          removeCertDir: dir => {
+            removeCalls += 1;
+            return cleanupEphemeralCertDir(dir);
+          },
+        });
+        assert.deepEqual(result, {
+          ok: true,
+          dockerDownOk: true,
+          certCleanupOk: true,
+          error: null,
+        });
+      }
+
+      assert.equal(removeCalls, 0);
+      assert.equal(fs.existsSync(missingStatePath), false);
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test('corrupt JSON and malformed persisted state throw in readKeepCertState and fail tearDownDocker while preserving state and certs', () => {
+    const baseDir = makeTempFixtureDir('dbgate-teardown-corrupt-state-');
+    const statePath = path.join(baseDir, 'keep-state.json');
+
+    try {
+      const certs = generateEphemeralCerts({ baseDir });
+
+      // Corrupt JSON payload
+      const corruptPayload = '{ "certDir": "/tmp/truncated';
+      fs.writeFileSync(statePath, corruptPayload, 'utf8');
+
+      assert.throws(
+        () => readKeepCertState(statePath),
+        /Failed to parse persisted certificate state/i,
+      );
+      assert.throws(
+        () => cleanupPersistedCertDir(statePath),
+        /Failed to parse persisted certificate state/i,
+      );
+
+      let removeCalls = 0;
+      const corruptResult = tearDownDocker(null, {
+        cleanPersistedState: true,
+        statePath,
+        runComposeDown: () => ({ status: 0, error: null }),
+        removeCertDir: dir => {
+          removeCalls += 1;
+          return cleanupEphemeralCertDir(dir);
+        },
+      });
+      assert.equal(corruptResult.ok, false);
+      assert.equal(corruptResult.dockerDownOk, true);
+      assert.equal(corruptResult.certCleanupOk, false);
+      assert.match(corruptResult.error, /Failed to parse persisted certificate state/i);
+      assert.equal(removeCalls, 0);
+      assert.equal(fs.existsSync(statePath), true);
+      assert.equal(fs.readFileSync(statePath, 'utf8'), corruptPayload);
+      assert.equal(fs.existsSync(certs.certDir), true);
+
+      // Malformed JSON schema payloads (missing/non-string/empty certDir, non-object JSON)
+      const malformedPayloads = [
+        '{}',
+        JSON.stringify({ certDir: 12345 }),
+        JSON.stringify({ certDir: '   ' }),
+        JSON.stringify({ certDir: null }),
+        'null',
+        '[]',
+        '"/tmp/some-dir"',
+      ];
+
+      for (const payload of malformedPayloads) {
+        fs.writeFileSync(statePath, payload, 'utf8');
+        assert.throws(
+          () => readKeepCertState(statePath),
+          /Malformed persisted certificate state/i,
+        );
+
+        const result = tearDownDocker(null, {
+          cleanPersistedState: true,
+          statePath,
+          runComposeDown: () => ({ status: 0, error: null }),
+          removeCertDir: dir => {
+            removeCalls += 1;
+            return cleanupEphemeralCertDir(dir);
+          },
+        });
+        assert.equal(result.ok, false);
+        assert.equal(result.dockerDownOk, true);
+        assert.equal(result.certCleanupOk, false);
+        assert.match(result.error, /Malformed persisted certificate state/i);
+        assert.equal(fs.existsSync(statePath), true);
+        assert.equal(fs.readFileSync(statePath, 'utf8'), payload);
+        assert.equal(fs.existsSync(certs.certDir), true);
+      }
+
+      assert.equal(removeCalls, 0);
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test('unreadable persisted state file or directory at state path fails tearDownDocker and preserves the path', () => {
+    const baseDir = makeTempFixtureDir('dbgate-teardown-unreadable-state-');
+    const dirStatePath = path.join(baseDir, 'state-is-directory');
+    const markerInsideDir = path.join(dirStatePath, 'keep.txt');
+    const unreadableFilePath = path.join(baseDir, 'unreadable-state.json');
+
+    try {
+      const certs = generateEphemeralCerts({ baseDir });
+
+      // Directory at state path (triggers EISDIR even as root)
+      fs.mkdirSync(dirStatePath, { recursive: true });
+      fs.writeFileSync(markerInsideDir, 'directory must survive\n', 'utf8');
+
+      assert.throws(
+        () => readKeepCertState(dirStatePath),
+        /Failed to read persisted certificate state.*EISDIR/i,
+      );
+
+      let removeCalls = 0;
+      const dirResult = tearDownDocker(null, {
+        cleanPersistedState: true,
+        statePath: dirStatePath,
+        runComposeDown: () => ({ status: 0, error: null }),
+        removeCertDir: dir => {
+          removeCalls += 1;
+          return cleanupEphemeralCertDir(dir);
+        },
+      });
+      assert.equal(dirResult.ok, false);
+      assert.equal(dirResult.dockerDownOk, true);
+      assert.equal(dirResult.certCleanupOk, false);
+      assert.match(dirResult.error, /Failed to read persisted certificate state.*EISDIR/i);
+      assert.equal(removeCalls, 0);
+      assert.equal(fs.statSync(dirStatePath).isDirectory(), true);
+      assert.equal(fs.readFileSync(markerInsideDir, 'utf8'), 'directory must survive\n');
+      assert.equal(fs.existsSync(certs.certDir), true);
+
+      // chmod 0o000 unreadable state file (triggers EACCES for non-root users)
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        writeKeepCertState(certs.certDir, unreadableFilePath);
+        fs.chmodSync(unreadableFilePath, 0o000);
+
+        assert.throws(
+          () => readKeepCertState(unreadableFilePath),
+          /Failed to read persisted certificate state.*EACCES/i,
+        );
+
+        const eaccesResult = tearDownDocker(null, {
+          cleanPersistedState: true,
+          statePath: unreadableFilePath,
+          runComposeDown: () => ({ status: 0, error: null }),
+          removeCertDir: dir => {
+            removeCalls += 1;
+            return cleanupEphemeralCertDir(dir);
+          },
+        });
+        assert.equal(eaccesResult.ok, false);
+        assert.equal(eaccesResult.dockerDownOk, true);
+        assert.equal(eaccesResult.certCleanupOk, false);
+        assert.match(eaccesResult.error, /Failed to read persisted certificate state.*EACCES/i);
+        assert.equal(removeCalls, 0);
+        assert.equal(fs.existsSync(unreadableFilePath), true);
+        assert.equal(fs.existsSync(certs.certDir), true);
+      }
+    } finally {
+      if (fs.existsSync(unreadableFilePath)) {
+        fs.chmodSync(unreadableFilePath, 0o600);
+      }
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test('clearKeepCertState and state helpers reject invalid paths and surface non-ENOENT removal errors', () => {
+    const baseDir = makeTempFixtureDir('dbgate-state-helpers-errors-');
+    const dirStatePath = path.join(baseDir, 'cannot-unlink-dir');
+    const readOnlyParent = path.join(baseDir, 'readonly-parent');
+    const lockedStatePath = path.join(readOnlyParent, 'keep-state.json');
+
+    try {
+      assert.throws(() => readKeepCertState(''), /empty/i);
+      assert.throws(() => readKeepCertState('   '), /empty/i);
+      assert.throws(() => clearKeepCertState(''), /empty/i);
+      assert.throws(() => writeKeepCertState(baseDir, ''), /empty/i);
+
+      // Directory at state path must throw instead of silently succeeding
+      fs.mkdirSync(dirStatePath, { recursive: true });
+      assert.throws(
+        () => clearKeepCertState(dirStatePath),
+        /Failed to remove persisted certificate state/i,
+      );
+      assert.equal(fs.statSync(dirStatePath).isDirectory(), true);
+
+      // Non-ENOENT removal failure inside a read-only parent directory must propagate through tearDownDocker
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const certs = generateEphemeralCerts({ baseDir });
+        fs.mkdirSync(readOnlyParent, { recursive: true });
+        writeKeepCertState(certs.certDir, lockedStatePath);
+        fs.chmodSync(readOnlyParent, 0o555);
+
+        assert.throws(
+          () => clearKeepCertState(lockedStatePath),
+          /Failed to remove persisted certificate state.*EACCES/i,
+        );
+        assert.equal(fs.existsSync(lockedStatePath), true);
+
+        const persistedResult = tearDownDocker(null, {
+          cleanPersistedState: true,
+          statePath: lockedStatePath,
+          runComposeDown: () => ({ status: 0, error: null }),
+        });
+        assert.equal(persistedResult.ok, false);
+        assert.equal(persistedResult.dockerDownOk, true);
+        assert.equal(persistedResult.certCleanupOk, false);
+        assert.match(persistedResult.error, /Failed to remove persisted certificate state.*EACCES/i);
+        assert.equal(fs.existsSync(lockedStatePath), true);
+
+        assert.throws(
+          () => cleanupPersistedCertDir(lockedStatePath),
+          /Failed to remove persisted certificate state.*EACCES/i,
+        );
+        assert.equal(fs.existsSync(lockedStatePath), true);
+      }
+    } finally {
+      if (fs.existsSync(readOnlyParent)) {
+        fs.chmodSync(readOnlyParent, 0o755);
+      }
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test('CLI --down exits non-zero and preserves corrupt persisted state even when docker compose down succeeds', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+
+    const isolatedTmp = makeTempFixtureDir('dbgate-cli-down-corrupt-');
+    const fakeBinDir = path.join(isolatedTmp, 'bin');
+    const fakeDockerPath = path.join(fakeBinDir, 'docker');
+    const statePath = defaultKeepStatePath(isolatedTmp);
+
+    try {
+      const certs = generateEphemeralCerts({ baseDir: isolatedTmp });
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      fs.writeFileSync(fakeDockerPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.writeFileSync(statePath, '{corrupt json', 'utf8');
+
+      const res = spawnSync(process.execPath, [runnerScriptPath, '--down'], {
+        env: {
+          ...process.env,
+          PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
+          TMPDIR: isolatedTmp,
+        },
+        encoding: 'utf8',
+      });
+
+      assert.notEqual(res.status, 0);
+      assert.doesNotMatch(res.stdout, /Cleanly stopped disposable Docker services/);
+      assert.match(res.stderr, /\[ERROR\]/);
+      assert.match(res.stderr, /Failed to parse persisted certificate state/i);
+      assert.equal(fs.existsSync(statePath), true);
+      assert.equal(fs.readFileSync(statePath, 'utf8'), '{corrupt json');
+      assert.equal(fs.existsSync(certs.certDir), true);
+    } finally {
+      fs.rmSync(isolatedTmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -140,12 +140,9 @@ export function cleanupPersistedCertDir(statePath = defaultKeepStatePath(), opti
   if (!savedCertDir) {
     return false;
   }
+  let removed;
   try {
-    const removed = removeCertDir(savedCertDir);
-    if (clearState) {
-      clearKeepCertState(statePath);
-    }
-    return removed;
+    removed = removeCertDir(savedCertDir);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(
@@ -156,6 +153,10 @@ export function cleanupPersistedCertDir(statePath = defaultKeepStatePath(), opti
     }
     return false;
   }
+  if (clearState) {
+    clearKeepCertState(statePath);
+  }
+  return removed;
 }
 
 export function tearDownDocker(certDir = null, options = {}) {
@@ -217,8 +218,20 @@ export function tearDownDocker(certDir = null, options = {}) {
   }
 
   if (cleanPersistedState) {
-    const savedCertDir = readKeepCertState(statePath);
+    let savedCertDir = null;
+    let persistedStateReadOk = true;
+    try {
+      savedCertDir = readKeepCertState(statePath);
+    } catch (err) {
+      persistedStateReadOk = false;
+      certCleanupOk = false;
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`[WARN] Preserving persisted certificate state (${statePath}): ${message}`);
+      errors.push(message);
+    }
+
     if (
+      persistedStateReadOk &&
       savedCertDir &&
       dockerDownOk &&
       certCleanupOk &&
@@ -238,13 +251,14 @@ export function tearDownDocker(certDir = null, options = {}) {
       }
     }
 
-    if (dockerDownOk && certCleanupOk) {
+    if (persistedStateReadOk && savedCertDir && dockerDownOk && certCleanupOk) {
       try {
         clearKeepCertState(statePath);
       } catch (err) {
         certCleanupOk = false;
         const message = err instanceof Error ? err.message : String(err);
-        errors.push(`Persisted state file cleanup failed (${statePath}): ${message}`);
+        console.warn(`[WARN] ${message}`);
+        errors.push(message);
       }
     }
   }
