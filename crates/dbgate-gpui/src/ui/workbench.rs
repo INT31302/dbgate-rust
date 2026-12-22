@@ -321,9 +321,10 @@ impl WorkbenchApp {
             t.connection_id == connection_id
                 && matches!(
                     &t.content,
-                    WorkTabContent::PgData(grid)
-                        if grid.read(cx).is_applying()
-                            || grid.read(cx).is_pending_post_apply_reload()
+                    WorkTabContent::PgData(grid) if {
+                        let g = grid.read(cx);
+                        g.is_applying() || (g.is_pending_post_apply_reload() && g.is_loading())
+                    }
                 )
         })
     }
@@ -332,9 +333,10 @@ impl WorkbenchApp {
         self.tabs.iter().any(|t| {
             matches!(
                 &t.content,
-                WorkTabContent::PgData(grid)
-                    if grid.read(cx).is_applying()
-                        || grid.read(cx).is_pending_post_apply_reload()
+                WorkTabContent::PgData(grid) if {
+                    let g = grid.read(cx);
+                    g.is_applying() || (g.is_pending_post_apply_reload() && g.is_loading())
+                }
             )
         })
     }

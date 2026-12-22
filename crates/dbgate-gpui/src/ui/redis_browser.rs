@@ -1253,6 +1253,7 @@ impl RedisBrowserView {
         cx: &mut Context<Self>,
     ) {
         let is_ttl_only = matches!(mutation, RedisKeyMutationInput::SetTtl { .. });
+        let is_list_push = matches!(mutation, RedisKeyMutationInput::ListPush { .. });
         let deleted_hash_field = match &mutation {
             RedisKeyMutationInput::HashDelete { field, .. } => Some(field.clone()),
             _ => None,
@@ -1335,6 +1336,9 @@ impl RedisBrowserView {
                             {
                                 view.editing_list_index = None;
                             }
+                        }
+                        if is_list_push {
+                            view.editing_list_index = None;
                         }
                         if let Some(deleted_field) = deleted_hash_field
                             && view.editing_hash_field.as_deref() == Some(deleted_field.as_str())

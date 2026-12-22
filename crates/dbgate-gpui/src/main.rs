@@ -1085,12 +1085,17 @@ mod tests {
         }
 
         async fn wait(&self) {
+            struct DropMark(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for DropMark {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _mark = DropMark(self.completed.clone());
             self.entered_flag
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             self.entered.notify_one();
             self.release.notified().await;
-            self.completed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn wait_until_entered(&self, vcx: &mut gpui::VisualTestContext) {
@@ -1147,6 +1152,7 @@ mod tests {
         apply_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
         apply_fail_once: std::sync::atomic::AtomicBool,
         pg_load_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
+        pg_load_error_next: std::sync::Mutex<Option<CommandError>>,
         switch_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
         switch_fail_once: std::sync::atomic::AtomicBool,
         switch_error_next: std::sync::Mutex<Option<CommandError>>,
@@ -1184,6 +1190,7 @@ mod tests {
                 apply_gate: std::sync::Mutex::new(None),
                 apply_fail_once: std::sync::atomic::AtomicBool::new(false),
                 pg_load_gate: std::sync::Mutex::new(None),
+                pg_load_error_next: std::sync::Mutex::new(None),
                 switch_gate: std::sync::Mutex::new(None),
                 switch_fail_once: std::sync::atomic::AtomicBool::new(false),
                 switch_error_next: std::sync::Mutex::new(None),
@@ -1415,6 +1422,9 @@ mod tests {
             let gate = self.pg_load_gate.lock().unwrap().take();
             if let Some(gate) = gate {
                 gate.wait().await;
+            }
+            if let Some(err) = self.pg_load_error_next.lock().unwrap().take() {
+                return Err(err);
             }
             let mut data = self
                 .inner
@@ -4764,6 +4774,25 @@ mod tests {
         );
         assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
 
+        // A successful LPUSH shifts list indices and must clear any active editing_list_index
+        // so a subsequent LSET cannot overwrite the newly prepended item at index 0.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit_list_index(0, "prepended-item".into(), window, cx);
+                v.submit_list_push(RedisListPushPosition::Head, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| view.read(cx).editing_list_index()), None);
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            String::new()
+        );
+
         // 3. Set SADD failure preserves member input.
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
@@ -5226,6 +5255,75 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+
+        // 4. If post-Apply reload fails with a non-disconnecting error (e.g. 42P01 table dropped),
+        //    stale pre-Apply rows stay strictly edit-locked (`is_pending_post_apply_reload == true`)
+        //    while closing the tab / quitting is NOT deadlocked.
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.set_inline_edit_text("edit-before-failed-post-apply-reload", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+            });
+        });
+        *harness.pg_load_error_next.lock().unwrap() = Some(CommandError::sql(
+            Some("42P01".into()),
+            "relation \"public.orders\" does not exist",
+        ));
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| g.apply_changes(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            grid.read(cx).is_applying()
+                || grid.read(cx).is_loading()
+                || !grid.read(cx).is_pending_post_apply_reload()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Stale rows remain edit-locked because reload never returned Ok.
+        assert!(vcx.update(|_, cx| grid.read(cx).is_pending_post_apply_reload()));
+        assert!(!vcx.update(|_, cx| grid.read(cx).is_loading()));
+        assert!(!vcx.update(|_, cx| grid.read(cx).is_disconnected()));
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.add_staged_insert(window, cx);
+                g.toggle_row_delete_at(0, window, cx);
+            });
+        });
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+
+        // Tab close and quit guard must NOT deadlock once post-Apply reload has finished with Err.
+        // Verify request_quit is not blocked by APPLY_IN_FLIGHT_MESSAGE (stage a draft on Redis so
+        // request_quit opens the quit-confirm modal instead of invoking cx.quit()).
+        let redis_view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            redis_view.read(cx).is_loading_detail() || redis_view.read(cx).key_detail().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.update(|window, cx| {
+            redis_view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(Some("f"), Some("v"), window, cx);
+            });
+            wb.update(cx, |app, cx| {
+                assert!(app.request_quit(cx));
+                assert_eq!(
+                    app.pending_guard_action(),
+                    Some(&dbgate_gpui::ui::workbench::PendingGuardAction::Quit)
+                );
+                app.cancel_pending_guard(cx);
+                assert!(!app.request_close_tab(&pg_tab_id, cx));
+            });
+        });
+        assert!(!vcx.update(|_, cx| wb.read(cx).open_tab_ids().contains(&pg_tab_id)));
     }
 
     #[gpui::test]
