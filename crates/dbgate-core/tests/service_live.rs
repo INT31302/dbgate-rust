@@ -1751,7 +1751,7 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
     assert_eq!(parent_data.identity_mode, PgIdentityMode::None);
     assert_eq!(
         parent_data.read_only_reason.as_deref(),
-        Some("기본 키가 없는 상속 부모 테이블은 인라인 편집을 지원하지 않습니다.")
+        Some("상속 부모 테이블은 인라인 편집을 지원하지 않습니다. 자식 테이블에서 편집하거나 SQL 탭을 사용하세요.")
     );
     assert!(parent_data.columns.iter().all(|c| !c.editable));
     assert_eq!(parent_data.rows.len(), 2);
@@ -1788,7 +1788,7 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
     assert!(!reject_ctid.disconnected);
     assert_eq!(
         reject_ctid.message,
-        "기본 키가 없는 상속 부모 테이블은 인라인 편집을 지원하지 않습니다."
+        "상속 부모 테이블은 인라인 편집을 지원하지 않습니다. 자식 테이블에서 편집하거나 SQL 탭을 사용하세요."
     );
 
     // Neither row was touched.
@@ -1814,6 +1814,152 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
     assert!(child_data.editable);
     assert_eq!(child_data.identity_mode, PgIdentityMode::Ctid);
     assert_eq!(child_data.rows.len(), 1);
+
+    svc.execute(&conn_id, &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .await
+        .unwrap();
+    svc.disconnect(&conn_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
+async fn live_service_pg_pk_inherits_parent_is_read_only_and_partitioned_pk_stays_editable() {
+    let pg_url = std::env::var("DBGATE_TEST_URL")
+        .expect("Set DBGATE_TEST_URL=postgresql://user:pass@localhost:55432/mvp_primary");
+
+    let env = IsolatedServiceEnv::new("pg_inherits_pk");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: pg_url,
+            ssh_tunnel: None,
+            ssl_certs: None,
+        }))
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Postgres { connection_id, .. } => connection_id,
+        ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
+    };
+
+    let schema = format!("dbgate_inherits_pk_live_{}", std::process::id());
+    svc.execute(
+        &conn_id,
+        &format!(
+            r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+               CREATE SCHEMA "{schema}";
+               CREATE TABLE "{schema}".inherit_pk_parent (
+                 id integer PRIMARY KEY,
+                 label text NOT NULL
+               );
+               CREATE TABLE "{schema}".inherit_pk_child ()
+                 INHERITS ("{schema}".inherit_pk_parent);
+               INSERT INTO "{schema}".inherit_pk_parent (id, label) VALUES (1, 'parent_row');
+               INSERT INTO "{schema}".inherit_pk_child (id, label) VALUES (1, 'child_row');
+
+               CREATE TABLE "{schema}".part_pk_parent (
+                 id integer PRIMARY KEY,
+                 label text NOT NULL
+               ) PARTITION BY RANGE (id);
+               CREATE TABLE "{schema}".part_pk_p1
+                 PARTITION OF "{schema}".part_pk_parent
+                 FOR VALUES FROM (1) TO (100);
+               INSERT INTO "{schema}".part_pk_parent (id, label) VALUES (1, 'part_row');"#
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Confirm regular INHERITS parent returns two colliding rows with id = 1.
+    let colliding = svc
+        .execute(
+            &conn_id,
+            &format!(
+                r#"SELECT id, label FROM "{schema}".inherit_pk_parent ORDER BY label"#
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(colliding.rows.len(), 2);
+    assert_eq!(colliding.rows[0][0].as_deref(), Some("1"));
+    assert_eq!(colliding.rows[1][0].as_deref(), Some("1"));
+
+    // PK-having INHERITS parent must be strictly read-only with PgIdentityMode::None and unique row_ids.
+    let expected_reason =
+        "상속 부모 테이블은 인라인 편집을 지원하지 않습니다. 자식 테이블에서 편집하거나 SQL 탭을 사용하세요.";
+    let parent_data = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "inherit_pk_parent",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!parent_data.editable);
+    assert_eq!(parent_data.identity_mode, PgIdentityMode::None);
+    assert_eq!(
+        parent_data.read_only_reason.as_deref(),
+        Some(expected_reason)
+    );
+    assert!(parent_data.columns.iter().all(|c| !c.editable));
+    assert_eq!(parent_data.rows.len(), 2);
+    let unique_ids: HashSet<&str> = parent_data.rows.iter().map(|r| r.row_id.as_str()).collect();
+    assert_eq!(
+        unique_ids.len(),
+        2,
+        "inherited parent rows sharing id = 1 must still have unique row_ids"
+    );
+
+    // Attempting PK-based delete against the PK-having inherited parent must be rejected.
+    let reject_pk = svc
+        .pg_apply_table_changes(
+            &conn_id,
+            &PgTableChangesInput {
+                schema: schema.clone(),
+                name: "inherit_pk_parent".into(),
+                identity_mode: PgIdentityMode::PrimaryKey,
+                inserts: vec![],
+                updates: vec![],
+                deletes: vec![PgDeleteRowInput {
+                    identity: PgRowIdentity::PrimaryKey {
+                        values: vec!["1".into()],
+                    },
+                    expected_cells: HashMap::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reject_pk.kind, ErrorKind::Validation);
+    assert!(!reject_pk.disconnected);
+    assert_eq!(reject_pk.message, expected_reason);
+
+    // Both parent and child rows with id = 1 remain completely intact.
+    let intact = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT count(*) FROM "{schema}".inherit_pk_parent"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(intact.rows[0][0].as_deref(), Some("2"));
+
+    // Declarative partitioned table ("p") with PK stays editable via PrimaryKey.
+    let part_data = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "part_pk_parent",
+            &PgTableDataQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(part_data.editable);
+    assert_eq!(part_data.identity_mode, PgIdentityMode::PrimaryKey);
+    assert_eq!(part_data.primary_key_columns, vec!["id"]);
+    assert_eq!(part_data.rows.len(), 1);
 
     svc.execute(&conn_id, &format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
         .await
@@ -2068,5 +2214,85 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
         .unwrap();
     assert_eq!(cleanup.current_db, 1);
 
+    svc.disconnect(&conn_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DBGATE_REDIS_TEST_URL pointing to a live Redis server"]
+async fn live_service_redis_switch_db_bumps_generation_when_scan_fails_after_select() {
+    let redis_url = std::env::var("DBGATE_REDIS_TEST_URL")
+        .expect("Set DBGATE_REDIS_TEST_URL=redis://:pass@127.0.0.1:56379/0");
+
+    let env = IsolatedServiceEnv::new("redis_switch_scan_fail");
+    let svc = &env.service;
+
+    let connected = svc
+        .connect(&ConnectInput::Redis(RedisConnectInput::Uri {
+            uri: redis_url,
+            tls_verify: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        }))
+        .await
+        .unwrap();
+    let conn_id = match connected {
+        ConnectResponse::Redis {
+            connection_id,
+            info,
+            ..
+        } => {
+            assert_eq!(info.db, 0);
+            connection_id
+        }
+        ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
+    };
+
+    let suffix = format!("__dbgate_nonutf8_{}", std::process::id());
+    let set_nonutf8_script = format!(
+        r#"EVAL "redis.call('SET', string.char(255, 254) .. '{suffix}', 'v') return 'OK'" 0"#
+    );
+    let del_nonutf8_script = format!(
+        r#"EVAL "return redis.call('DEL', string.char(255, 254) .. '{suffix}')" 0"#
+    );
+
+    // Seed a non-UTF-8 key in DB 1, then return cleanly to DB 0.
+    svc.redis_execute_in_db(&conn_id, Some(0), format!("SELECT 1\n{set_nonutf8_script}"))
+        .await
+        .unwrap();
+    svc.switch_database(&conn_id, "0").await.unwrap();
+
+    let gen_before = svc.session_generation(&conn_id).await.unwrap();
+    assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 0);
+
+    // Switching to DB 1 runs SELECT 1 (succeeds) followed by SCAN (fails on non-UTF-8 key).
+    let switch_res = svc.switch_database(&conn_id, "1").await;
+    let observed_db = svc.redis_current_db(&conn_id).await;
+    let gen_after = svc.session_generation(&conn_id).await;
+    let stale_db0 = svc
+        .redis_execute_in_db(&conn_id, Some(0), "PING".into())
+        .await;
+    let ok_db1 = svc
+        .redis_execute_in_db(&conn_id, Some(1), "PING".into())
+        .await;
+
+    // Always clean up the non-UTF-8 key in DB 1 before checking assertions.
+    let _ = svc
+        .redis_execute(&conn_id, &format!("SELECT 1\n{del_nonutf8_script}"))
+        .await;
+
+    let switch_err = switch_res.unwrap_err();
+    assert_eq!(switch_err.kind, ErrorKind::RedisCommand);
+    assert!(!switch_err.disconnected);
+    assert_eq!(observed_db.unwrap(), 1);
+    assert_eq!(gen_after.unwrap(), gen_before + 1);
+
+    let stale_err = stale_db0.unwrap_err();
+    assert_eq!(stale_err.kind, ErrorKind::Validation);
+    assert!(!stale_err.disconnected);
+    assert_eq!(ok_db1.unwrap().formatted, "PONG");
+
+    // After cleanup, switching back and forth between DB 0 and DB 1 succeeds cleanly.
+    svc.switch_database(&conn_id, "0").await.unwrap();
+    svc.switch_database(&conn_id, "1").await.unwrap();
     svc.disconnect(&conn_id).await.unwrap();
 }

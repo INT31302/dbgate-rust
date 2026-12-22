@@ -551,6 +551,7 @@ impl DbGateService {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
             let mut entry = entry_arc.write().await;
+            let mut db_changed = false;
             let res = match &mut entry.kind {
                 SessionKind::Postgres(db) => {
                     db.switch_database(database)
@@ -562,20 +563,27 @@ impl DbGateService {
                             databases,
                         })
                 }
-                SessionKind::Redis(r) => r.switch_database(database).await.map(|scan| {
-                    let info = r.info();
-                    let databases = r.databases();
-                    SwitchDatabaseResponse::Redis {
-                        connection_id: connection_id.to_owned(),
-                        info,
-                        keys: scan.keys,
-                        cursor: scan.cursor,
-                        has_more: scan.has_more,
-                        databases,
+                SessionKind::Redis(r) => {
+                    let before_db = r.info().db;
+                    let switch_res = r.switch_database(database).await.map(|scan| {
+                        let info = r.info();
+                        let databases = r.databases();
+                        SwitchDatabaseResponse::Redis {
+                            connection_id: connection_id.to_owned(),
+                            info,
+                            keys: scan.keys,
+                            cursor: scan.cursor,
+                            has_more: scan.has_more,
+                            databases,
+                        }
+                    });
+                    if r.info().db != before_db {
+                        db_changed = true;
                     }
-                }),
+                    switch_res
+                }
             };
-            if res.is_ok() {
+            if res.is_ok() || db_changed {
                 entry.bump_generation();
             }
             (res, entry.is_closed())
@@ -1887,5 +1895,149 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn redis_switch_database_bumps_generation_when_select_succeeds_but_scan_fails() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+            let mut header = String::new();
+            if reader.read_line(&mut header).ok()? == 0 {
+                return None;
+            }
+            let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut len_line = String::new();
+                reader.read_line(&mut len_line).ok()?;
+                let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            Some(args)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut current_db: i64 = 0;
+
+            while let Some(args) = read_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SELECT" => {
+                        if let Some(db) = args.get(1).and_then(|s| s.parse::<i64>().ok()) {
+                            if (0..16).contains(&db) {
+                                current_db = db;
+                                let _ = writer.write_all(b"+OK\r\n");
+                            } else {
+                                let _ = writer.write_all(b"-ERR DB index is out of range\r\n");
+                            }
+                        } else {
+                            let _ = writer.write_all(b"-ERR invalid DB index\r\n");
+                        }
+                    }
+                    "SCAN" => {
+                        if current_db == 1 {
+                            // Return a non-UTF-8 key name so SCAN fails after SELECT 1 succeeded.
+                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$2\r\n\xff\xfe\r\n");
+                        } else {
+                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                        }
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":0\r\n");
+                    }
+                    "PING" => {
+                        let _ = writer.write_all(b"+PONG\r\n");
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let service = DbGateService::with_profile_store(
+                None,
+                ProfileStore::with_secret_store(Arc::new(InMemorySecretStore::default())),
+            );
+            let connected = service
+                .connect(&ConnectInput::Redis(RedisConnectInput::Params {
+                    host: "127.0.0.1".into(),
+                    port: Some(port),
+                    db: Some(0),
+                    username: None,
+                    password: None,
+                    tls: Some(false),
+                    tls_verify: None,
+                    ssl_certs: None,
+                    ssh_tunnel: None,
+                }))
+                .await
+                .unwrap();
+            let conn_id = match connected {
+                ConnectResponse::Redis {
+                    connection_id,
+                    info,
+                    ..
+                } => {
+                    assert_eq!(info.db, 0);
+                    connection_id
+                }
+                ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
+            };
+            assert_eq!(service.redis_current_db(&conn_id).await.unwrap(), 0);
+            assert_eq!(service.session_generation(&conn_id).await.unwrap(), 0);
+
+            // SELECT 1 succeeds, then SCAN fails on non-UTF-8 key: DB and generation must update.
+            let switch_err = service.switch_database(&conn_id, "1").await.unwrap_err();
+            assert_eq!(switch_err.kind, ErrorKind::RedisCommand);
+            assert!(!switch_err.disconnected);
+            assert_eq!(service.redis_current_db(&conn_id).await.unwrap(), 1);
+            assert_eq!(service.session_generation(&conn_id).await.unwrap(), 1);
+
+            // Stale requests targeting DB 0 are rejected; requests targeting DB 1 succeed.
+            let stale = service
+                .redis_execute_in_db(&conn_id, Some(0), "PING".into())
+                .await
+                .unwrap_err();
+            assert_eq!(stale.kind, ErrorKind::Validation);
+            assert!(!stale.disconnected);
+            let ok_db1 = service
+                .redis_execute_in_db(&conn_id, Some(1), "PING".into())
+                .await
+                .unwrap();
+            assert_eq!(ok_db1.formatted, "PONG");
+            assert_eq!(ok_db1.current_db, 1);
+
+            // Out-of-range SELECT fails before changing DB: neither DB nor generation changes.
+            let bad_db = service.switch_database(&conn_id, "99").await.unwrap_err();
+            assert_eq!(bad_db.kind, ErrorKind::RedisCommand);
+            assert!(!bad_db.disconnected);
+            assert_eq!(service.redis_current_db(&conn_id).await.unwrap(), 1);
+            assert_eq!(service.session_generation(&conn_id).await.unwrap(), 1);
+
+            service.disconnect(&conn_id).await.unwrap();
+        });
+
+        let _ = server.join();
     }
 }

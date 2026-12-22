@@ -819,14 +819,14 @@ fn resolve_relation_editability(
         );
     }
     match relkind {
-        "r" if has_primary_key => (true, PgIdentityMode::PrimaryKey, None),
         "r" if has_children => (
             false,
             PgIdentityMode::None,
             Some(
-                "기본 키가 없는 상속 부모 테이블은 인라인 편집을 지원하지 않습니다.".into(),
+                "상속 부모 테이블은 인라인 편집을 지원하지 않습니다. 자식 테이블에서 편집하거나 SQL 탭을 사용하세요.".into(),
             ),
         ),
+        "r" if has_primary_key => (true, PgIdentityMode::PrimaryKey, None),
         "r" => (true, PgIdentityMode::Ctid, None),
         "p" if has_primary_key => (true, PgIdentityMode::PrimaryKey, None),
         "p" => (
@@ -1926,14 +1926,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_relation_editability_marks_pkless_inherited_parent_read_only() {
+    fn resolve_relation_editability_marks_all_inherited_parents_read_only() {
+        let inherited_parent_reason = Some(
+            "상속 부모 테이블은 인라인 편집을 지원하지 않습니다. 자식 테이블에서 편집하거나 SQL 탭을 사용하세요."
+                .into(),
+        );
         assert_eq!(
             resolve_relation_editability("r", true, true, false),
             (true, PgIdentityMode::PrimaryKey, None)
         );
         assert_eq!(
             resolve_relation_editability("r", true, true, true),
-            (true, PgIdentityMode::PrimaryKey, None)
+            (false, PgIdentityMode::None, inherited_parent_reason.clone())
         );
         assert_eq!(
             resolve_relation_editability("r", true, false, false),
@@ -1941,13 +1945,11 @@ mod tests {
         );
         assert_eq!(
             resolve_relation_editability("r", true, false, true),
-            (
-                false,
-                PgIdentityMode::None,
-                Some(
-                    "기본 키가 없는 상속 부모 테이블은 인라인 편집을 지원하지 않습니다.".into()
-                )
-            )
+            (false, PgIdentityMode::None, inherited_parent_reason)
+        );
+        assert_eq!(
+            resolve_relation_editability("p", true, true, true),
+            (true, PgIdentityMode::PrimaryKey, None)
         );
         assert_eq!(
             resolve_relation_editability("p", true, false, true),

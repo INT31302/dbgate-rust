@@ -1071,6 +1071,7 @@ impl RedisSession {
 
         self.info.db = target_db;
         self.spec.db = target_db;
+        self.db_size.store(0, Ordering::Relaxed);
         self.scan(None, Some(0), Some(DEFAULT_SCAN_COUNT)).await
     }
 
@@ -2730,14 +2731,20 @@ fn validate_redis_transaction_balance(commands: &[Vec<String>]) -> Result<(), Co
     Ok(())
 }
 
+fn is_redis_script_comment_or_blank(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//")
+}
+
+/// Parses a Redis console script into tokenized commands, ignoring blank lines and `#` / `//`
+/// comment lines using the same classification as history sanitization and DB-change detection.
 pub fn parse_redis_commands(script: &str) -> Result<Vec<Vec<String>>, CommandError> {
     let mut commands = Vec::new();
     for raw_line in script.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if is_redis_script_comment_or_blank(raw_line) {
             continue;
         }
-        let tokens = parse_redis_command_line(trimmed)?;
+        let tokens = parse_redis_command_line(raw_line.trim())?;
         if !tokens.is_empty() {
             commands.push(tokens);
         }
@@ -2866,13 +2873,12 @@ pub fn sanitize_redis_script_for_history(script: &str) -> String {
 
     let mut sanitized_lines = Vec::new();
     for raw_line in script.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        if is_redis_script_comment_or_blank(raw_line) {
             sanitized_lines.push(raw_line.to_owned());
             continue;
         }
 
-        let mut tokens = match parse_redis_command_line(trimmed) {
+        let mut tokens = match parse_redis_command_line(raw_line.trim()) {
             Ok(tokens) => tokens,
             Err(_) => {
                 sanitized_lines.push(REDACTED_INVALID_SYNTAX.to_owned());
@@ -2932,11 +2938,10 @@ pub fn sanitize_redis_script_for_history(script: &str) -> String {
 pub fn detect_redis_db_change_in_script(script: &str) -> Option<i64> {
     let mut commands = Vec::new();
     for raw_line in script.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        if is_redis_script_comment_or_blank(raw_line) {
             continue;
         }
-        let tokens = parse_redis_command_line(trimmed).ok()?;
+        let tokens = parse_redis_command_line(raw_line.trim()).ok()?;
         if !tokens.is_empty() {
             commands.push(tokens);
         }
@@ -2996,11 +3001,10 @@ pub fn detect_redis_db_change_in_script(script: &str) -> Option<i64> {
 /// the active Redis database index, parsed with `parse_redis_command_line`.
 pub fn script_may_change_redis_db(script: &str) -> bool {
     for raw_line in script.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        if is_redis_script_comment_or_blank(raw_line) {
             continue;
         }
-        if let Ok(tokens) = parse_redis_command_line(trimmed) {
+        if let Ok(tokens) = parse_redis_command_line(raw_line.trim()) {
             if let Some(cmd) = tokens.first() {
                 if cmd.eq_ignore_ascii_case("SELECT") || cmd.eq_ignore_ascii_case("RESET") {
                     return true;
@@ -3247,6 +3251,88 @@ mod tests {
             detect_redis_db_change_in_script("SELECT 1\nSET \"unclosed"),
             None
         );
+    }
+
+    #[test]
+    fn redis_script_comment_handling_is_consistent_across_parser_sanitizer_and_detectors() {
+        // Both `#` and `//` lines (including indented lines and lines containing quotes or
+        // command keywords) are classified identically as comments across all four entry points.
+        for prefix in ["#", "//", "   #", "\t//", "\u{3000}//"] {
+            let commented_select = format!("{prefix} SELECT 3\n{prefix} RESET\nPING");
+            assert_eq!(
+                parse_redis_commands(&commented_select).unwrap(),
+                vec![vec!["PING"]],
+                "prefix: {prefix:?}"
+            );
+            assert_eq!(
+                sanitize_redis_script_for_history(&commented_select),
+                commented_select,
+                "prefix: {prefix:?}"
+            );
+            assert_eq!(
+                detect_redis_db_change_in_script(&commented_select),
+                None,
+                "prefix: {prefix:?}"
+            );
+            assert!(
+                !script_may_change_redis_db(&commented_select),
+                "prefix: {prefix:?}"
+            );
+
+            // Unclosed quotes inside comment lines do not trigger syntax errors or redaction.
+            let commented_unclosed = format!("{prefix} \"unclosed note\nSELECT 2");
+            assert_eq!(
+                parse_redis_commands(&commented_unclosed).unwrap(),
+                vec![vec!["SELECT", "2"]],
+                "prefix: {prefix:?}"
+            );
+            assert_eq!(
+                sanitize_redis_script_for_history(&commented_unclosed),
+                commented_unclosed,
+                "prefix: {prefix:?}"
+            );
+            assert_eq!(
+                detect_redis_db_change_in_script(&commented_unclosed),
+                Some(2),
+                "prefix: {prefix:?}"
+            );
+            assert!(
+                script_may_change_redis_db(&commented_unclosed),
+                "prefix: {prefix:?}"
+            );
+
+            // Comment-only scripts yield zero commands and no DB changes.
+            let comment_only = format!("{prefix} AUTH s3cr3t\n   \n");
+            assert!(
+                parse_redis_commands(&comment_only).unwrap().is_empty(),
+                "prefix: {prefix:?}"
+            );
+            assert_eq!(
+                detect_redis_db_change_in_script(&comment_only),
+                None,
+                "prefix: {prefix:?}"
+            );
+            assert!(
+                !script_may_change_redis_db(&comment_only),
+                "prefix: {prefix:?}"
+            );
+        }
+
+        // Single `/` is NOT a comment line in any of the four functions.
+        assert_eq!(
+            parse_redis_commands("/ foo").unwrap(),
+            vec![vec!["/", "foo"]]
+        );
+        assert!(parse_redis_commands("/ \"unclosed").is_err());
+        assert_eq!(
+            sanitize_redis_script_for_history("/ \"unclosed"),
+            "<redacted: invalid command syntax>"
+        );
+        assert_eq!(
+            detect_redis_db_change_in_script("/ \"unclosed\nSELECT 2"),
+            None
+        );
+        assert!(!script_may_change_redis_db("/ SELECT 2"));
     }
 
     #[test]
