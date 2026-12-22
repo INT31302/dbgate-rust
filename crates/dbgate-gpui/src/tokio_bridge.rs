@@ -77,8 +77,8 @@ impl TokioBridge {
             let _ = tx.send(result);
         });
 
+        let mut guard = AbortOnDrop::new(join_handle);
         cx.background_executor().spawn(async move {
-            let mut guard = AbortOnDrop::new(join_handle);
             let output = rx.await.map_err(|_| {
                 CommandError::connection_closed(
                     None,
@@ -104,8 +104,8 @@ impl TokioBridge {
             let _ = tx.send(value);
         });
 
+        let mut guard = AbortOnDrop::new(join_handle);
         cx.background_executor().spawn(async move {
-            let mut guard = AbortOnDrop::new(join_handle);
             let output = rx.await.ok();
             guard.disarm();
             output

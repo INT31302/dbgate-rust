@@ -148,6 +148,8 @@ pub struct ConnectionEndpoint {
     pub host: String,
     pub port: u16,
     pub user: Option<String>,
+    pub configured_database: Option<String>,
+    pub configured_db: Option<i64>,
     pub ssh_host: Option<String>,
     pub ssh_port: Option<u16>,
     pub ssh_user: Option<String>,
@@ -191,6 +193,8 @@ impl ConnectionEndpoint {
             host: normalize_host(&info.host),
             port: info.port,
             user: normalize_optional_str(Some(&info.user)),
+            configured_database: normalize_optional_str(Some(&info.database)),
+            configured_db: None,
             ssh_host: info.ssh_tunnel.as_ref().map(|s| normalize_host(&s.host)),
             ssh_port: info.ssh_tunnel.as_ref().map(|s| s.port),
             ssh_user: info
@@ -215,6 +219,8 @@ impl ConnectionEndpoint {
             host: normalize_host(&info.host),
             port: info.port,
             user: normalize_optional_str(info.username.as_deref()),
+            configured_database: None,
+            configured_db: Some(info.db),
             ssh_host: info.ssh_tunnel.as_ref().map(|s| normalize_host(&s.host)),
             ssh_port: info.ssh_tunnel.as_ref().map(|s| s.port),
             ssh_user: info
@@ -234,9 +240,11 @@ impl ConnectionEndpoint {
     }
 
     pub fn from_saved_profile(profile: &SavedConnectionProfile) -> Self {
-        let (user, ssl_mode) = match profile.engine {
+        let (user, configured_database, configured_db, ssl_mode) = match profile.engine {
             EngineKind::Postgres => (
                 normalize_optional_str(profile.user.as_deref()),
+                normalize_optional_str(profile.database.as_deref()),
+                None,
                 normalize_pg_ssl_mode(profile.ssl_mode.as_deref()),
             ),
             EngineKind::Redis => {
@@ -244,6 +252,8 @@ impl ConnectionEndpoint {
                 let tls_verify = profile.tls_verify.unwrap_or(true);
                 (
                     normalize_optional_str(profile.username.as_deref()),
+                    None,
+                    Some(profile.db.unwrap_or(0)),
                     normalize_redis_ssl_mode(tls, tls_verify),
                 )
             }
@@ -253,6 +263,8 @@ impl ConnectionEndpoint {
             host: normalize_host(&profile.host),
             port: profile.port,
             user,
+            configured_database,
+            configured_db,
             ssh_host: profile.ssh_tunnel.as_ref().map(|s| normalize_host(&s.host)),
             ssh_port: profile.ssh_tunnel.as_ref().map(|s| s.port),
             ssh_user: profile
@@ -1008,7 +1020,7 @@ mod tests {
             engine: EngineKind::Postgres,
             host: "shop-db.prod.internal".into(),
             port: 5432,
-            database: Some("other_db".into()),
+            database: Some("commerce".into()),
             user: Some("commerce_admin".into()),
             ssl_mode: Some("VERIFY-FULL".into()),
             ssh_tunnel: Some(SavedSshTunnelProfile {
@@ -1041,6 +1053,15 @@ mod tests {
         let live_ep = ConnectionEndpoint::from_pg_info(&pg_info);
         assert_eq!(live_ep, ConnectionEndpoint::from_saved_profile(&profile));
 
+        // Changing default database on the same host/port/user alters the PG endpoint.
+        let mut db_changed = profile.clone();
+        db_changed.database = Some("dev_db".into());
+        assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&db_changed));
+
+        let mut db_cleared = profile.clone();
+        db_cleared.database = None;
+        assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&db_cleared));
+
         // Changing host, port, user, ssh host, ssl mode, or cert path alters the endpoint.
         let mut host_changed = profile.clone();
         host_changed.host = "dev-db.local".into();
@@ -1064,5 +1085,55 @@ mod tests {
 
         profile.ssh_tunnel = None;
         assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&profile));
+
+        // Redis endpoints also detect default DB index drift on the same host/port/user.
+        let redis_info = RedisConnectionInfo {
+            host: "cache.prod.internal".into(),
+            port: 6379,
+            db: 0,
+            username: Some("default".into()),
+            tls_active: true,
+            tls_verified: true,
+            server_version: "7.4.1".into(),
+            db_size: 42,
+            ssh_tunnel: None,
+            ssl_certs: None,
+        };
+        let redis_profile = SavedConnectionProfile {
+            id: "prof-redis-1".into(),
+            name: "Cache".into(),
+            engine: EngineKind::Redis,
+            host: "CACHE.PROD.INTERNAL".into(),
+            port: 6379,
+            database: None,
+            user: None,
+            ssl_mode: None,
+            ssh_tunnel: None,
+            db: None,
+            username: Some("default".into()),
+            tls: Some(true),
+            tls_verify: Some(true),
+            ssl_certs: None,
+            folder_id: None,
+            sort_order: 0,
+            save_secrets: true,
+            has_saved_password: true,
+            has_saved_ssh_password: false,
+            has_saved_ssh_passphrase: false,
+            has_saved_client_key_password: false,
+            updated_at: 0,
+        };
+        let redis_live_ep = ConnectionEndpoint::from_redis_info(&redis_info);
+        assert_eq!(
+            redis_live_ep,
+            ConnectionEndpoint::from_saved_profile(&redis_profile),
+            "unset Redis db defaults to 0"
+        );
+        let mut redis_db_changed = redis_profile.clone();
+        redis_db_changed.db = Some(1);
+        assert_ne!(
+            redis_live_ep,
+            ConnectionEndpoint::from_saved_profile(&redis_db_changed)
+        );
     }
 }

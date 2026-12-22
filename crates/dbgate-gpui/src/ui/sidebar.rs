@@ -185,13 +185,55 @@ impl ConnectionSidebar {
         cx.notify();
     }
 
-    fn session_for_profile(&self, profile_id: &str) -> Option<&ConnectSession> {
+    fn primary_session_for_profile(&self, profile_id: &str) -> Option<&ConnectSession> {
         self.sessions
             .iter()
-            .find(|s| s.profile_id() == Some(profile_id))
+            .rev()
+            .find(|s| s.profile_id() == Some(profile_id) && !s.reconnect_required())
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .rev()
+                    .find(|s| s.profile_id() == Some(profile_id))
+            })
     }
 
-    fn render_adhoc_session_card(
+    pub fn primary_session_id_for_profile(&self, profile_id: &str) -> Option<String> {
+        self.primary_session_for_profile(profile_id)
+            .map(|s| s.connection_id().to_owned())
+    }
+
+    pub fn visible_session_ids(&self) -> Vec<String> {
+        let primary_ids: HashSet<&str> = self
+            .profiles
+            .iter()
+            .filter_map(|p| self.primary_session_for_profile(p.id()))
+            .map(ConnectSession::connection_id)
+            .collect();
+        let mut ids = Vec::new();
+        for sess in &self.sessions {
+            if !primary_ids.contains(sess.connection_id()) {
+                ids.push(sess.connection_id().to_owned());
+            }
+        }
+        let (root_profiles, folder_groups) =
+            partition_profiles_by_folder(&self.folders, &self.profiles);
+        for profile in root_profiles {
+            if let Some(sess) = self.primary_session_for_profile(profile.id()) {
+                ids.push(sess.connection_id().to_owned());
+            }
+        }
+        for (_, folder_profiles) in folder_groups {
+            for profile in folder_profiles {
+                if let Some(sess) = self.primary_session_for_profile(profile.id()) {
+                    ids.push(sess.connection_id().to_owned());
+                }
+            }
+        }
+        ids
+    }
+
+    fn render_standalone_session_card(
         &self,
         session: &ConnectSession,
         query: &str,
@@ -213,6 +255,7 @@ impl ConnectionSidebar {
         let cid_new = cid.clone();
         let cid_refresh = cid.clone();
         let cid_disc = cid.clone();
+        let reconnect_required = session.reconnect_required();
 
         v_flex()
             .p_2()
@@ -220,7 +263,11 @@ impl ConnectionSidebar {
             .rounded(px(6.))
             .bg(palette.panel)
             .border_1()
-            .border_color(palette.line)
+            .border_color(if reconnect_required {
+                palette.dirty_border
+            } else {
+                palette.line
+            })
             .child(
                 h_flex()
                     .items_center()
@@ -269,6 +316,19 @@ impl ConnectionSidebar {
                                         .text_size(px(10.))
                                         .text_color(palette.prod_fg)
                                         .child("▲ 운영"),
+                                )
+                            })
+                            .when(reconnect_required, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(palette.dirty_bg)
+                                        .text_color(palette.dirty_fg)
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("재연결 필요"),
                                 )
                             }),
                     )
@@ -324,6 +384,20 @@ impl ConnectionSidebar {
                             ),
                     ),
             )
+            .when(reconnect_required, |card| {
+                card.child(
+                    div()
+                        .px_1p5()
+                        .py_1()
+                        .rounded(px(4.))
+                        .bg(palette.dirty_bg)
+                        .border_1()
+                        .border_color(palette.dirty_border)
+                        .text_color(palette.dirty_fg)
+                        .text_size(px(10.5))
+                        .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                )
+            })
             .child(match session {
                 ConnectSession::Postgres {
                     connection_id,
@@ -373,7 +447,7 @@ impl ConnectionSidebar {
         cx: &mut Context<Self>,
     ) -> Div {
         let pid = profile.id();
-        let session = self.session_for_profile(pid);
+        let session = self.primary_session_for_profile(pid);
         let is_connecting = self.connecting_profiles.contains(pid);
         let profile_error = self.profile_errors.get(pid).cloned();
         let is_pg = profile.engine() == EngineKind::Postgres;
@@ -1137,13 +1211,16 @@ impl Render for ConnectionSidebar {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
         let (root_profiles, folder_groups) =
             partition_profiles_by_folder(&self.folders, &self.profiles);
-        let adhoc_sessions: Vec<&ConnectSession> = self
+        let primary_session_ids: HashSet<&str> = self
+            .profiles
+            .iter()
+            .filter_map(|p| self.primary_session_for_profile(p.id()))
+            .map(ConnectSession::connection_id)
+            .collect();
+        let extra_sessions: Vec<&ConnectSession> = self
             .sessions
             .iter()
-            .filter(|s| {
-                s.profile_id()
-                    .is_none_or(|pid| !self.profiles.iter().any(|p| p.id() == pid))
-            })
+            .filter(|s| !primary_session_ids.contains(s.connection_id()))
             .collect();
 
         v_flex()
@@ -1272,7 +1349,7 @@ impl Render for ConnectionSidebar {
                             .when(
                                 self.profiles.is_empty()
                                     && self.folders.is_empty()
-                                    && adhoc_sessions.is_empty(),
+                                    && extra_sessions.is_empty(),
                                 |tree| {
                                     tree.child(
                                         v_flex()
@@ -1302,9 +1379,9 @@ impl Render for ConnectionSidebar {
                                     )
                                 },
                             )
-                            .when(!adhoc_sessions.is_empty(), |tree| {
-                                tree.children(adhoc_sessions.into_iter().map(|sess| {
-                                    self.render_adhoc_session_card(sess, &query, palette, cx)
+                            .when(!extra_sessions.is_empty(), |tree| {
+                                tree.children(extra_sessions.into_iter().map(|sess| {
+                                    self.render_standalone_session_card(sess, &query, palette, cx)
                                 }))
                             })
                             .when(!root_profiles.is_empty(), |tree| {
@@ -1318,7 +1395,7 @@ impl Render for ConnectionSidebar {
                                     self.collapsed_folders.contains(&fid) && query.is_empty();
                                 let connected_count = folder_profiles
                                     .iter()
-                                    .filter(|p| self.session_for_profile(p.id()).is_some())
+                                    .filter(|p| self.primary_session_for_profile(p.id()).is_some())
                                     .count();
                                 let fid_toggle = fid.clone();
                                 let fid_delete = fid.clone();

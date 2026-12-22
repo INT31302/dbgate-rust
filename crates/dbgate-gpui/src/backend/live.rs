@@ -774,12 +774,17 @@ impl DbGateBackend for CoreBackend {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| derive_connect_label(&resp, None));
 
+        let endpoint = saved_profile
+            .as_ref()
+            .map(ConnectionEndpoint::from_saved_profile)
+            .unwrap_or_else(|| endpoint_from_connect_response(&resp));
+
         let meta = SessionMeta {
             profile_id: Some(profile_id.to_owned()),
             profile_name,
             is_production: app.is_production,
             accent_hex: app.accent_hex,
-            endpoint: endpoint_from_connect_response(&resp),
+            endpoint,
             reconnect_required: false,
         };
         let session = convert_connect_response(resp, &meta);
@@ -1729,6 +1734,141 @@ mod tests {
         assert!(meta_after_revert.is_production);
         assert_eq!(meta_after_revert.accent_hex, 0xbf9cff);
         assert!(!meta_after_revert.reconnect_required);
+
+        // Changing ONLY the saved default database on the same host/port/user + unchecking PROD
+        // must also mark reconnect_required = true and keep live SessionMeta locked to PROD.
+        backend
+            .save_connection(SaveConnectionInput {
+                id: Some(saved.id().to_owned()),
+                name: Some("Dev Orders Same Host".into()),
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "prod-db.internal".into(),
+                    port: Some(5432),
+                    database: Some("dev_db".into()),
+                    user: "admin".into(),
+                    password: None,
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                folder_id: None,
+                save_secrets: false,
+                keep_existing_secrets: true,
+            })
+            .await
+            .unwrap();
+        backend
+            .set_profile_appearance(
+                saved.id(),
+                ProfileAppearance {
+                    is_production: false,
+                    accent_hex: 0x60d6b0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let meta_after_db_drift = backend
+            .session_meta
+            .read()
+            .await
+            .get("conn-live-prod")
+            .cloned()
+            .unwrap();
+        assert_eq!(meta_after_db_drift.profile_name, "Prod Orders Primary");
+        assert!(meta_after_db_drift.is_production);
+        assert_eq!(meta_after_db_drift.accent_hex, 0xbf9cff);
+        assert!(meta_after_db_drift.reconnect_required);
+        assert_eq!(meta_after_db_drift.endpoint, prod_endpoint);
+
+        // Same check for Redis default DB index drift (db0 -> db1 on identical host/port/user).
+        let saved_redis = backend
+            .save_connection(SaveConnectionInput {
+                id: None,
+                name: Some("Prod Cache".into()),
+                connect_input: ConnectInput::Redis(RedisConnectInput::Params {
+                    host: "cache.prod.internal".into(),
+                    port: Some(6379),
+                    db: Some(0),
+                    username: None,
+                    password: None,
+                    tls: Some(true),
+                    tls_verify: Some(true),
+                    ssl_certs: None,
+                    ssh_tunnel: None,
+                }),
+                folder_id: None,
+                save_secrets: false,
+                keep_existing_secrets: false,
+            })
+            .await
+            .unwrap();
+        backend
+            .set_profile_appearance(
+                saved_redis.id(),
+                ProfileAppearance {
+                    is_production: true,
+                    accent_hex: 0xff8585,
+                },
+            )
+            .await
+            .unwrap();
+        let prod_redis_ep = ConnectionEndpoint::from_saved_profile(&saved_redis.profile);
+        backend.session_meta.write().await.insert(
+            "conn-live-redis-prod".into(),
+            SessionMeta {
+                profile_id: Some(saved_redis.id().to_owned()),
+                profile_name: "Prod Cache".into(),
+                is_production: true,
+                accent_hex: 0xff8585,
+                endpoint: prod_redis_ep.clone(),
+                reconnect_required: false,
+            },
+        );
+        backend
+            .save_connection(SaveConnectionInput {
+                id: Some(saved_redis.id().to_owned()),
+                name: Some("Dev Cache".into()),
+                connect_input: ConnectInput::Redis(RedisConnectInput::Params {
+                    host: "cache.prod.internal".into(),
+                    port: Some(6379),
+                    db: Some(1),
+                    username: None,
+                    password: None,
+                    tls: Some(true),
+                    tls_verify: Some(true),
+                    ssl_certs: None,
+                    ssh_tunnel: None,
+                }),
+                folder_id: None,
+                save_secrets: false,
+                keep_existing_secrets: true,
+            })
+            .await
+            .unwrap();
+        backend
+            .set_profile_appearance(
+                saved_redis.id(),
+                ProfileAppearance {
+                    is_production: false,
+                    accent_hex: 0x60d6b0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let redis_meta_after_drift = backend
+            .session_meta
+            .read()
+            .await
+            .get("conn-live-redis-prod")
+            .cloned()
+            .unwrap();
+        assert_eq!(redis_meta_after_drift.profile_name, "Prod Cache");
+        assert!(redis_meta_after_drift.is_production);
+        assert_eq!(redis_meta_after_drift.accent_hex, 0xff8585);
+        assert!(redis_meta_after_drift.reconnect_required);
+        assert_eq!(redis_meta_after_drift.endpoint, prod_redis_ep);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

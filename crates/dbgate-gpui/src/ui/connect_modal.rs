@@ -21,13 +21,13 @@ use std::sync::Arc;
 pub enum ConnectModalEvent {
     Close,
     Saved {
-        profile: SavedProfile,
+        profile: Box<SavedProfile>,
     },
     ProfilePersisted {
         profile_id: String,
     },
     Connected {
-        session: ConnectSession,
+        session: Box<ConnectSession>,
         reload_layout: bool,
     },
 }
@@ -630,6 +630,30 @@ impl ConnectModal {
         cx.notify();
     }
 
+    pub fn set_database(
+        &mut self,
+        database: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = database.into();
+        self.database_input
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        cx.notify();
+    }
+
+    pub fn set_redis_db(
+        &mut self,
+        db: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = db.into();
+        self.redis_db_input
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        cx.notify();
+    }
+
     /// Returns `true` if any text input inside the modal currently has an active IME preedit
     /// composition (so `Escape` cancels composition rather than closing the modal).
     pub fn has_active_ime_composition(
@@ -843,7 +867,7 @@ impl ConnectModal {
                 modal.busy = false;
                 match res {
                     Ok(SaveOutcome::Saved(profile)) => {
-                        cx.emit(ConnectModalEvent::Saved { profile: *profile });
+                        cx.emit(ConnectModalEvent::Saved { profile });
                     }
                     Ok(SaveOutcome::SavedButAppearanceFailed { profile, error }) => {
                         let profile_id = profile.profile.id.clone();
@@ -940,7 +964,7 @@ impl ConnectModal {
                     match res {
                         Ok(SaveConnectOutcome::Connected(session)) => {
                             cx.emit(ConnectModalEvent::Connected {
-                                session: *session,
+                                session,
                                 reload_layout: true,
                             });
                         }
@@ -1000,7 +1024,7 @@ impl ConnectModal {
                     match res {
                         Ok((session, reload_layout)) => {
                             cx.emit(ConnectModalEvent::Connected {
-                                session,
+                                session: Box::new(session),
                                 reload_layout,
                             });
                         }

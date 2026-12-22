@@ -323,6 +323,38 @@ impl MockBackend {
         );
     }
 
+    pub async fn seed_redis_set(&self, key: impl Into<String>, members: Vec<String>) {
+        let key = key.into();
+        let mut state = self.state.write().await;
+        if !state.redis_store.contains_key(&key) {
+            state.redis_keys.insert(0, key.clone());
+        }
+        state.redis_store.insert(
+            key,
+            MockRedisEntry {
+                key_type: RedisKeyType::Set,
+                ttl_seconds: None,
+                payload: RedisValuePayload::Set(members),
+            },
+        );
+    }
+
+    pub async fn seed_redis_zset(&self, key: impl Into<String>, members: Vec<(String, String)>) {
+        let key = key.into();
+        let mut state = self.state.write().await;
+        if !state.redis_store.contains_key(&key) {
+            state.redis_keys.insert(0, key.clone());
+        }
+        state.redis_store.insert(
+            key,
+            MockRedisEntry {
+                key_type: RedisKeyType::ZSet,
+                ttl_seconds: None,
+                payload: RedisValuePayload::ZSet(members),
+            },
+        );
+    }
+
     fn relations_for_state(state: &MockState) -> Vec<PgRelation> {
         let order = [
             ("public", "orders"),
@@ -1774,15 +1806,25 @@ impl DbGateBackend for MockBackend {
             .ok_or_else(|| {
                 CommandError::validation(format!("알 수 없는 프로필입니다: {profile_id}"), false)
             })?;
-        let connection_id = format!("conn-{}", profile.profile.id);
+        let base_id = format!("conn-{}", profile.profile.id);
+        let connection_id = if state.live_sessions.contains_key(&base_id) {
+            let seq = state.next_seq;
+            state.next_seq += 1;
+            format!("{base_id}-{seq}")
+        } else {
+            base_id
+        };
+        let endpoint = ConnectionEndpoint::from_saved_profile(&profile.profile);
 
         match profile.profile.engine {
             EngineKind::Postgres => {
                 let db_name = database_override
                     .map(str::to_owned)
-                    .or_else(|| state.active_dbs.get(&connection_id).cloned())
                     .or_else(|| profile.profile.database.clone())
                     .unwrap_or_else(|| "postgres".into());
+                state
+                    .active_dbs
+                    .insert(connection_id.clone(), db_name.clone());
                 let info = ConnectionInfo {
                     host: profile.profile.host,
                     port: profile.profile.port,
@@ -1802,7 +1844,6 @@ impl DbGateBackend for MockBackend {
                     }),
                     ssl_certs: profile.profile.ssl_certs,
                 };
-                let endpoint = ConnectionEndpoint::from_pg_info(&info);
                 state.live_sessions.insert(
                     connection_id.clone(),
                     MockSessionMeta {
@@ -1836,14 +1877,11 @@ impl DbGateBackend for MockBackend {
             EngineKind::Redis => {
                 let db_idx = database_override
                     .and_then(|s| s.parse::<i64>().ok())
-                    .or_else(|| {
-                        state
-                            .active_dbs
-                            .get(&connection_id)
-                            .and_then(|s| s.parse::<i64>().ok())
-                    })
                     .or(profile.profile.db)
                     .unwrap_or(0);
+                state
+                    .active_dbs
+                    .insert(connection_id.clone(), db_idx.to_string());
                 let all_keys = Self::redis_entries(&state);
                 let total = all_keys.len() as u64;
                 let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
@@ -1865,7 +1903,6 @@ impl DbGateBackend for MockBackend {
                     }),
                     ssl_certs: profile.profile.ssl_certs,
                 };
-                let endpoint = ConnectionEndpoint::from_redis_info(&info);
                 state.live_sessions.insert(
                     connection_id.clone(),
                     MockSessionMeta {
@@ -1900,6 +1937,7 @@ impl DbGateBackend for MockBackend {
         let mut state = self.state.write().await;
         state.ad_hoc_sessions.remove(connection_id);
         state.live_sessions.remove(connection_id);
+        state.active_dbs.remove(connection_id);
         Ok(())
     }
 
@@ -1907,6 +1945,7 @@ impl DbGateBackend for MockBackend {
         let mut state = self.state.write().await;
         state.ad_hoc_sessions.clear();
         state.live_sessions.clear();
+        state.active_dbs.clear();
         Ok(())
     }
 
@@ -2025,45 +2064,143 @@ impl DbGateBackend for MockBackend {
             };
         }
 
-        let profile_id = connection_id
-            .strip_prefix("conn-")
-            .unwrap_or(connection_id)
-            .to_string();
-        let mut session = self
-            .connect_saved_connection(&profile_id, None, Some(database))
-            .await?;
-        if let Some(meta) = live_meta {
-            match &mut session {
-                ConnectSession::Postgres {
+        let state = self.state.read().await;
+        let profile_id = live_meta
+            .as_ref()
+            .and_then(|m| m.profile_id.clone())
+            .unwrap_or_else(|| {
+                connection_id
+                    .strip_prefix("conn-")
+                    .unwrap_or(connection_id)
+                    .to_string()
+            });
+        let saved_profile = state
+            .profiles
+            .iter()
+            .find(|p| p.profile.id == profile_id)
+            .cloned();
+
+        let (engine, profile_name, is_production, accent_hex, endpoint, reconnect_required) =
+            if let Some(meta) = live_meta {
+                (
+                    meta.endpoint.engine,
+                    meta.profile_name,
+                    meta.is_production,
+                    meta.accent_hex,
+                    meta.endpoint,
+                    meta.reconnect_required,
+                )
+            } else if let Some(ref p) = saved_profile {
+                (
+                    p.profile.engine,
+                    p.profile.name.clone(),
+                    p.is_production,
+                    p.accent_hex,
+                    ConnectionEndpoint::from_saved_profile(&p.profile),
+                    false,
+                )
+            } else {
+                return Err(CommandError::validation(
+                    format!("알 수 없는 연결입니다: {connection_id}"),
+                    false,
+                ));
+            };
+
+        let ssh_tunnel = saved_profile
+            .as_ref()
+            .and_then(|p| p.profile.ssh_tunnel.as_ref())
+            .map(|s| SshTunnelInfo {
+                host: s.host.clone(),
+                port: s.port,
+                user: s.user.clone(),
+                auth_mode: s.auth_mode,
+            })
+            .or_else(|| {
+                endpoint.ssh_host.as_ref().map(|h| SshTunnelInfo {
+                    host: h.clone(),
+                    port: endpoint.ssh_port.unwrap_or(22),
+                    user: endpoint.ssh_user.clone().unwrap_or_default(),
+                    auth_mode: SshAuthMode::KeyFile,
+                })
+            });
+        let ssl_certs = saved_profile
+            .as_ref()
+            .and_then(|p| p.profile.ssl_certs.clone());
+
+        match engine {
+            EngineKind::Postgres => {
+                let info = ConnectionInfo {
+                    host: endpoint.host.clone(),
+                    port: endpoint.port,
+                    database: database.to_owned(),
+                    user: endpoint
+                        .user
+                        .clone()
+                        .unwrap_or_else(|| "postgres".into()),
+                    ssl_mode: endpoint
+                        .ssl_mode
+                        .clone()
+                        .unwrap_or_else(|| "prefer".into()),
+                    ssl_active: is_production,
+                    server_version: "PostgreSQL 16.4 (Mock)".into(),
+                    ssh_tunnel,
+                    ssl_certs,
+                };
+                Ok(ConnectSession::Postgres {
+                    connection_id: connection_id.to_owned(),
+                    profile_id: Some(profile_id),
                     profile_name,
                     is_production,
                     accent_hex,
                     endpoint,
                     reconnect_required,
-                    ..
-                }
-                | ConnectSession::Redis {
-                    profile_name,
-                    is_production,
-                    accent_hex,
-                    endpoint,
-                    reconnect_required,
-                    ..
-                } => {
-                    *profile_name = meta.profile_name.clone();
-                    *is_production = meta.is_production;
-                    *accent_hex = meta.accent_hex;
-                    *endpoint = meta.endpoint.clone();
-                    *reconnect_required = meta.reconnect_required;
-                }
+                    info,
+                    relations: Self::relations_for_state(&state),
+                    databases: vec![
+                        "commerce".into(),
+                        "warehouse".into(),
+                        "billing".into(),
+                        "postgres".into(),
+                    ],
+                })
             }
-            self.state
-                .write()
-                .await
-                .live_sessions
-                .insert(connection_id.to_owned(), meta);
+            EngineKind::Redis => {
+                let db_idx = database.parse::<i64>().unwrap_or(0);
+                let all_keys = Self::redis_entries(&state);
+                let total = all_keys.len() as u64;
+                let page_keys: Vec<RedisKeyEntry> = all_keys.into_iter().take(200).collect();
+                let has_more = (page_keys.len() as u64) < total;
+                let tls_active = endpoint.ssl_mode.as_deref() != Some("plain");
+                let tls_verified = endpoint.ssl_mode.as_deref() == Some("tls-verify");
+                let info = RedisConnectionInfo {
+                    host: endpoint.host.clone(),
+                    port: endpoint.port,
+                    db: db_idx,
+                    username: endpoint.user.clone(),
+                    tls_active,
+                    tls_verified,
+                    server_version: "Redis 7.4.1 (Mock)".into(),
+                    db_size: total,
+                    ssh_tunnel,
+                    ssl_certs,
+                };
+                Ok(ConnectSession::Redis {
+                    connection_id: connection_id.to_owned(),
+                    profile_id: Some(profile_id),
+                    profile_name,
+                    is_production,
+                    accent_hex,
+                    endpoint,
+                    reconnect_required,
+                    keys_stale: false,
+                    info,
+                    keys: page_keys,
+                    cursor: if has_more { 200 } else { 0 },
+                    has_more,
+                    databases: (0..16).collect(),
+                })
+            }
         }
-        Ok(session)
     }
 
     async fn execute(&self, _connection_id: &str, sql: &str) -> BackendResult<PgQueryResult> {

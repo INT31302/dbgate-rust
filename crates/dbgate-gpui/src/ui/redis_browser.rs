@@ -18,6 +18,10 @@ use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const REDIS_MUTATION_IN_FLIGHT_NOTICE: &str =
+    "진행 중인 Redis 변경 작업이 완료된 뒤 다시 시도해 주세요.";
 
 #[derive(Clone, Debug)]
 pub enum RedisBrowserEvent {
@@ -48,6 +52,18 @@ pub enum RedisBrowserEvent {
         cursor: u64,
         has_more: bool,
         total_db_keys: u64,
+        generation: u64,
+        shared_scan_seq: u64,
+    },
+    KeysRefreshFailed {
+        connection_id: String,
+        db: i64,
+        generation: u64,
+        shared_scan_seq: u64,
+    },
+    FilteredScanSucceeded {
+        connection_id: String,
+        db: i64,
         generation: u64,
     },
 }
@@ -125,6 +141,7 @@ pub struct RedisBrowserView {
     disconnected: bool,
     pending_local_action: Option<PendingRedisLocalAction>,
     session_generation: u64,
+    shared_keys_issued_seq: Arc<AtomicU64>,
     scan_seq: u64,
     key_load_seq: u64,
     settled_key_loads: u64,
@@ -173,6 +190,7 @@ impl RedisBrowserView {
             initial_key,
             false,
             0,
+            Arc::new(AtomicU64::new(0)),
             window,
             cx,
         )
@@ -190,6 +208,7 @@ impl RedisBrowserView {
         initial_key: Option<String>,
         initial_db_switching: bool,
         initial_session_generation: u64,
+        shared_keys_issued_seq: Arc<AtomicU64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -264,6 +283,7 @@ impl RedisBrowserView {
             disconnected: false,
             pending_local_action: None,
             session_generation: initial_session_generation,
+            shared_keys_issued_seq,
             scan_seq: 0,
             key_load_seq: 0,
             settled_key_loads: 0,
@@ -331,6 +351,22 @@ impl RedisBrowserView {
 
     pub fn error_message(&self) -> Option<&str> {
         self.error_message.as_deref()
+    }
+
+    pub fn status_notice(&self) -> Option<&str> {
+        self.status_notice.as_deref()
+    }
+
+    pub fn set_pattern(
+        &mut self,
+        pattern: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = pattern.into();
+        self.pattern_input
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        cx.notify();
     }
 
     pub fn string_draft_recovery_notice(&self) -> Option<&str> {
@@ -732,6 +768,27 @@ impl RedisBrowserView {
         );
     }
 
+    pub fn submit_set_remove(
+        &mut self,
+        member: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(key) = self.selected_key.clone() else {
+            return;
+        };
+        self.run_mutation(
+            RedisKeyMutationInput::SetRemove { key, member },
+            "Set 멤버를 제거했습니다 (SREM).",
+            None,
+            window,
+            cx,
+        );
+    }
+
     pub fn submit_zset_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mutations_disabled() {
             return;
@@ -760,6 +817,27 @@ impl RedisBrowserView {
             RedisKeyMutationInput::ZsetAdd { key, member, score },
             "ZSet 멤버를 추가/갱신했습니다 (ZADD).",
             Some(submitted),
+            window,
+            cx,
+        );
+    }
+
+    pub fn submit_zset_remove(
+        &mut self,
+        member: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(key) = self.selected_key.clone() else {
+            return;
+        };
+        self.run_mutation(
+            RedisKeyMutationInput::ZsetRemove { key, member },
+            "ZSet 멤버를 제거했습니다 (ZREM).",
+            None,
             window,
             cx,
         );
@@ -835,6 +913,11 @@ impl RedisBrowserView {
     }
 
     pub fn discard_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
+            return;
+        }
         if let Some(loaded) = self.loaded_string_value.clone() {
             self.string_editor.update(cx, |editor, cx| {
                 editor.set_value(loaded, window, cx);
@@ -843,7 +926,11 @@ impl RedisBrowserView {
                 self.loaded_string_value = None;
             }
         }
-        self.string_draft_recovery_notice = None;
+        if let Some(recovery_notice) = self.string_draft_recovery_notice.take()
+            && self.error_message.as_deref() == Some(recovery_notice.as_str())
+        {
+            self.error_message = None;
+        }
         self.editing_hash_field = None;
         self.editing_list_index = None;
         self.pending_local_action = None;
@@ -861,6 +948,11 @@ impl RedisBrowserView {
     }
 
     pub fn confirm_pending_local_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
+            return;
+        }
         let Some(action) = self.pending_local_action.take() else {
             return;
         };
@@ -883,16 +975,27 @@ impl RedisBrowserView {
     }
 
     pub fn request_switch_db(&mut self, db: i64, cx: &mut Context<Self>) {
-        if db != self.current_db && !self.db_switching && !self.disconnected {
-            cx.emit(RedisBrowserEvent::RequestSwitchDatabase {
-                connection_id: self.connection_id.clone(),
-                db,
-            });
+        if db == self.current_db || self.db_switching || self.disconnected {
+            return;
         }
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
+            return;
+        }
+        cx.emit(RedisBrowserEvent::RequestSwitchDatabase {
+            connection_id: self.connection_id.clone(),
+            db,
+        });
     }
 
     pub fn request_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.db_switching || self.disconnected {
+            return;
+        }
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
             return;
         }
         if self.has_unsaved_draft(cx) {
@@ -954,9 +1057,9 @@ impl RedisBrowserView {
         generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.reset_state_for_db(db, databases, generation, window, cx);
-        self.scan_keys_now(true, window, cx);
+        self.scan_keys_now(true, window, cx)
     }
 
     pub fn sync_db_state_without_scan(
@@ -977,6 +1080,11 @@ impl RedisBrowserView {
         if self.db_switching || self.disconnected {
             return;
         }
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
+            return;
+        }
         if self.has_unsaved_draft(cx) {
             self.pending_local_action = Some(PendingRedisLocalAction::SelectKey(key));
             cx.notify();
@@ -987,6 +1095,11 @@ impl RedisBrowserView {
 
     fn select_key_confirmed(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.db_switching || self.disconnected {
+            return;
+        }
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
             return;
         }
         self.mode = RedisViewMode::KeyBrowser;
@@ -1006,10 +1119,8 @@ impl RedisBrowserView {
         self.add_value_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.loading_detail = true;
-        self.mutating = false;
         self.error_message = None;
         self.key_load_seq = self.key_load_seq.wrapping_add(1);
-        self.key_mutate_seq = self.key_mutate_seq.wrapping_add(1);
         cx.emit(RedisBrowserEvent::SelectedKeyChanged { key: key.clone() });
         let req_seq = self.key_load_seq;
         let expected_gen = self.session_generation;
@@ -1165,6 +1276,11 @@ impl RedisBrowserView {
         if self.db_switching || self.disconnected {
             return;
         }
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
+            return;
+        }
         if reset && self.has_unsaved_draft(cx) {
             self.pending_local_action = Some(PendingRedisLocalAction::Refresh);
             cx.notify();
@@ -1173,9 +1289,9 @@ impl RedisBrowserView {
         self.scan_keys_now(reset, window, cx);
     }
 
-    fn scan_keys_now(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn scan_keys_now(&mut self, reset: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.db_switching || self.disconnected {
-            return;
+            return false;
         }
         self.loading_keys = true;
         self.scan_seq = self.scan_seq.wrapping_add(1);
@@ -1191,6 +1307,9 @@ impl RedisBrowserView {
             Some(raw_pat)
         };
         let is_unfiltered_reset = reset && pattern.is_none();
+        let is_filtered_reset = reset && pattern.is_some();
+        let shared_scan_seq = is_unfiltered_reset
+            .then(|| self.shared_keys_issued_seq.fetch_add(1, Ordering::SeqCst) + 1);
         let cursor = if reset { Some(0) } else { Some(self.scan_cursor) };
         let count = Some(self.scan_count);
 
@@ -1230,7 +1349,7 @@ impl RedisBrowserView {
                         view.scan_has_more = page.has_more;
                         view.total_db_keys = page.total_db_keys;
                         view.scan_elapsed_ms = page.elapsed_ms;
-                        if is_unfiltered_reset {
+                        if let Some(shared_scan_seq) = shared_scan_seq {
                             cx.emit(RedisBrowserEvent::KeysRefreshed {
                                 connection_id: view.connection_id.clone(),
                                 db: view.current_db,
@@ -1239,18 +1358,37 @@ impl RedisBrowserView {
                                 has_more: view.scan_has_more,
                                 total_db_keys: view.total_db_keys,
                                 generation: view.session_generation,
+                                shared_scan_seq,
+                            });
+                        } else if is_filtered_reset {
+                            cx.emit(RedisBrowserEvent::FilteredScanSucceeded {
+                                connection_id: view.connection_id.clone(),
+                                db: view.current_db,
+                                generation: view.session_generation,
                             });
                         }
                         if reset
                             && view.mode == RedisViewMode::KeyBrowser
                             && view.selected_key.is_none()
+                            && !view.mutating
                             && let Some(first) = view.keys.first().map(|k| k.key.clone())
                         {
                             view.select_key_confirmed(first, window, cx);
                         }
                     }
                     Err(err) => {
+                        let disconnected = err.disconnected;
                         view.error_message = Some(format!("SCAN 실패: {}", err.message));
+                        if !disconnected
+                            && let Some(shared_scan_seq) = shared_scan_seq
+                        {
+                            cx.emit(RedisBrowserEvent::KeysRefreshFailed {
+                                connection_id: view.connection_id.clone(),
+                                db: view.current_db,
+                                generation: view.session_generation,
+                                shared_scan_seq,
+                            });
+                        }
                         cx.emit(RedisBrowserEvent::BackendError {
                             connection_id: view.connection_id.clone(),
                             error: err,
@@ -1262,6 +1400,7 @@ impl RedisBrowserView {
         })
         .detach();
         cx.notify();
+        is_unfiltered_reset
     }
 
     pub fn switch_db(&mut self, db: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1269,8 +1408,12 @@ impl RedisBrowserView {
             || self.db_switching
             || self.disconnected
             || self.console_running
-            || self.mutating
         {
+            return;
+        }
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
             return;
         }
         self.db_switching = true;
@@ -1632,6 +1775,11 @@ impl RedisBrowserView {
         if self.db_switching || self.console_running || self.disconnected {
             return;
         }
+        if self.mutating {
+            self.status_notice = Some(REDIS_MUTATION_IN_FLIGHT_NOTICE.into());
+            cx.notify();
+            return;
+        }
         let cmd = self.active_console_command(cx);
         if cmd.is_empty() {
             return;
@@ -1652,7 +1800,7 @@ impl RedisBrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.db_switching || self.console_running || self.disconnected {
+        if self.db_switching || self.console_running || self.disconnected || self.mutating {
             return;
         }
         let cmd = cmd.trim().to_owned();
@@ -1773,7 +1921,10 @@ impl RedisBrowserView {
                                     .label("스캔")
                                     .xsmall()
                                     .disabled(
-                                        self.loading_keys || self.db_switching || self.disconnected,
+                                        self.loading_keys
+                                            || self.db_switching
+                                            || self.disconnected
+                                            || self.mutating,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.scan_keys(true, window, cx);
@@ -1937,7 +2088,10 @@ impl RedisBrowserView {
                                 })
                                 .xsmall()
                                 .disabled(
-                                    self.loading_keys || self.db_switching || self.disconnected,
+                                    self.loading_keys
+                                        || self.db_switching
+                                        || self.disconnected
+                                        || self.mutating,
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.scan_keys(false, window, cx);
@@ -2035,6 +2189,7 @@ impl RedisBrowserView {
                                                 .label("초안 폐기")
                                                 .xsmall()
                                                 .ghost()
+                                                .disabled(self.mutating)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.discard_draft(window, cx);
                                                 })),
@@ -2044,7 +2199,11 @@ impl RedisBrowserView {
                                         Button::new("refresh-redis-key-recovery")
                                             .label("새로고침")
                                             .xsmall()
-                                            .disabled(self.db_switching || self.disconnected)
+                                            .disabled(
+                                                self.db_switching
+                                                    || self.disconnected
+                                                    || self.mutating,
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.request_refresh(window, cx);
                                             })),
@@ -2298,7 +2457,9 @@ impl RedisBrowserView {
                                 Button::new("refresh-redis-key")
                                     .label("새로고침")
                                     .xsmall()
-                                    .disabled(self.db_switching || self.disconnected)
+                                    .disabled(
+                                        self.db_switching || self.disconnected || self.mutating,
+                                    )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.request_refresh(window, cx);
                                     })),
@@ -2332,7 +2493,6 @@ impl RedisBrowserView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = DbGatePalette::for_cx(cx);
-        let key = detail.key.clone();
         let mutations_disabled = self.mutations_disabled();
 
         match detail.payload {
@@ -2689,7 +2849,6 @@ impl RedisBrowserView {
                             .overflow_y_scroll()
                             .children(members.into_iter().enumerate().map(|(ix, member)| {
                                 let m_del = member.clone();
-                                let key_del = key.clone();
                                 h_flex()
                                     .px_3()
                                     .py_1p5()
@@ -2711,16 +2870,7 @@ impl RedisBrowserView {
                                             .ghost()
                                             .disabled(mutations_disabled)
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.run_mutation(
-                                                    RedisKeyMutationInput::SetRemove {
-                                                        key: key_del.clone(),
-                                                        member: m_del.clone(),
-                                                    },
-                                                    "Set 멤버를 제거했습니다 (SREM).",
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                );
+                                                this.submit_set_remove(m_del.clone(), window, cx);
                                             })),
                                     )
                             })),
@@ -2787,7 +2937,6 @@ impl RedisBrowserView {
                             .overflow_y_scroll()
                             .children(members.into_iter().enumerate().map(|(ix, (member, score))| {
                                 let m_del = member.clone();
-                                let key_del = key.clone();
                                 h_flex()
                                     .px_3()
                                     .py_1p5()
@@ -2826,13 +2975,8 @@ impl RedisBrowserView {
                                                 .disabled(mutations_disabled)
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
-                                                        this.run_mutation(
-                                                            RedisKeyMutationInput::ZsetRemove {
-                                                                key: key_del.clone(),
-                                                                member: m_del.clone(),
-                                                            },
-                                                            "ZSet 멤버를 제거했습니다 (ZREM).",
-                                                            None,
+                                                        this.submit_zset_remove(
+                                                            m_del.clone(),
                                                             window,
                                                             cx,
                                                         );
@@ -3237,7 +3381,9 @@ impl Render for RedisBrowserView {
                                     .xsmall()
                                     .when(active, |b| b.primary())
                                     .when(!active, |b| b.ghost())
-                                    .disabled(self.db_switching || self.disconnected)
+                                    .disabled(
+                                        self.db_switching || self.disconnected || self.mutating,
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.request_switch_db(db, cx);
                                     }))
