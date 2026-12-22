@@ -135,6 +135,10 @@ impl ConnectionSidebar {
         cx.notify();
     }
 
+    pub fn active_target(&self) -> Option<&str> {
+        self.active_target.as_deref()
+    }
+
     pub fn set_profile_connecting(
         &mut self,
         profile_id: &str,

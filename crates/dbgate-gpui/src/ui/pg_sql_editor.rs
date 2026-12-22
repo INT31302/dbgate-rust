@@ -411,8 +411,29 @@ impl PgSqlEditorView {
         &self.connection_id
     }
 
+    pub fn is_production(&self) -> bool {
+        self.is_production
+    }
+
+    pub fn target_label(&self) -> &str {
+        &self.target_label
+    }
+
     pub fn available_pg_targets(&self) -> &[PgRebindTarget] {
         &self.available_pg_targets
+    }
+
+    /// Updates display metadata (profile name label and production flag) without disturbing
+    /// query results, editor state, or in-flight execution.
+    pub fn update_session_metadata(
+        &mut self,
+        target_label: String,
+        is_production: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.target_label = target_label;
+        self.is_production = is_production;
+        cx.notify();
     }
 
     pub fn set_available_pg_targets(

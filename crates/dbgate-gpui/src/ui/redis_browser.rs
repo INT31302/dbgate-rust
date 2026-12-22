@@ -1,8 +1,9 @@
 use crate::backend::{
-    CommandError, ConnectSession, DbGateBackend, RedisCommandOutput, RedisKeyDetail, RedisKeyEntry,
-    RedisKeyMutationInput, RedisKeyType, RedisListPushPosition, RedisValuePayload,
-    detect_redis_db_change_in_script, format_ttl_full, format_ttl_short,
-    normalized_redis_databases, sanitize_redis_command_for_history, script_may_change_redis_db,
+    CommandError, ConnectSession, DbGateBackend, EngineKind, RedisCommandOutput, RedisKeyDetail,
+    RedisKeyEntry, RedisKeyMutationInput, RedisKeyType, RedisListPushPosition, RedisValuePayload,
+    default_accent_for_engine, detect_redis_db_change_in_script, format_ttl_full,
+    format_ttl_short, normalized_redis_databases, sanitize_redis_command_for_history,
+    script_may_change_redis_db,
 };
 use crate::theme::DbGatePalette;
 use crate::tokio_bridge::TokioBridge;
@@ -29,6 +30,9 @@ pub enum RedisBrowserEvent {
         connection_id: String,
         db: i64,
     },
+    SelectedKeyChanged {
+        key: String,
+    },
     RequestSwitchDatabase {
         connection_id: String,
         db: i64,
@@ -37,6 +41,14 @@ pub enum RedisBrowserEvent {
         connection_id: String,
         script: String,
     },
+}
+
+#[derive(Clone, Debug)]
+struct SubmittedCollectionDraft {
+    field_text: Option<String>,
+    value_text: Option<String>,
+    editing_hash_field: Option<String>,
+    editing_list_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +89,8 @@ impl RedisTypeFilter {
 pub struct RedisBrowserView {
     backend: Arc<dyn DbGateBackend>,
     connection_id: String,
+    is_production: bool,
+    accent_hex: u32,
     current_db: i64,
     databases: Vec<i64>,
     mode: RedisViewMode,
@@ -139,6 +153,8 @@ impl RedisBrowserView {
         Self::new_with_session_state(
             backend,
             connection_id,
+            false,
+            default_accent_for_engine(EngineKind::Redis, false),
             current_db,
             databases,
             initial_mode,
@@ -154,6 +170,8 @@ impl RedisBrowserView {
     pub fn new_with_session_state(
         backend: Arc<dyn DbGateBackend>,
         connection_id: String,
+        is_production: bool,
+        accent_hex: u32,
         current_db: i64,
         databases: Vec<i64>,
         initial_mode: RedisViewMode,
@@ -207,6 +225,8 @@ impl RedisBrowserView {
         let mut view = Self {
             backend,
             connection_id,
+            is_production,
+            accent_hex,
             current_db,
             databases: normalized_redis_databases(&databases, current_db),
             mode: initial_mode,
@@ -278,6 +298,51 @@ impl RedisBrowserView {
         self.disconnected
     }
 
+    pub fn is_production(&self) -> bool {
+        self.is_production
+    }
+
+    pub fn accent_hex(&self) -> u32 {
+        self.accent_hex
+    }
+
+    pub fn update_session_metadata(
+        &mut self,
+        is_production: bool,
+        accent_hex: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_production = is_production;
+        self.accent_hex = accent_hex;
+        cx.notify();
+    }
+
+    pub fn set_console_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        self.console_running = running;
+        if running {
+            self.error_message = None;
+        }
+        cx.notify();
+    }
+
+    pub fn apply_workbench_console_output(
+        &mut self,
+        mut out: RedisCommandOutput,
+        cx: &mut Context<Self>,
+    ) {
+        self.console_running = false;
+        out.command = sanitize_redis_command_for_history(&out.command);
+        self.console_history.insert(0, out);
+        self.error_message = None;
+        cx.notify();
+    }
+
+    pub fn apply_workbench_console_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.console_running = false;
+        self.error_message = Some(format!("명령 실행 실패: {message}"));
+        cx.notify();
+    }
+
     pub fn pending_local_action(&self) -> Option<&PendingRedisLocalAction> {
         self.pending_local_action.as_ref()
     }
@@ -291,7 +356,7 @@ impl RedisBrowserView {
     }
 
     pub fn is_string_editor_readonly(&self) -> bool {
-        if self.disconnected || self.db_switching || self.mutating {
+        if self.mutations_disabled() {
             return true;
         }
         match self.key_detail.as_ref() {
@@ -361,6 +426,21 @@ impl RedisBrowserView {
         cx.notify();
     }
 
+    pub fn collection_draft_inputs(&self, cx: &App) -> (String, String) {
+        (
+            self.add_field_input.read(cx).value().to_string(),
+            self.add_value_input.read(cx).value().to_string(),
+        )
+    }
+
+    pub fn editing_hash_field(&self) -> Option<&str> {
+        self.editing_hash_field.as_deref()
+    }
+
+    pub fn editing_list_index(&self) -> Option<usize> {
+        self.editing_list_index
+    }
+
     pub fn set_collection_draft_inputs(
         &mut self,
         field: Option<&str>,
@@ -368,6 +448,9 @@ impl RedisBrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mutations_disabled() {
+            return;
+        }
         if let Some(f) = field {
             let owned = f.to_owned();
             self.add_field_input
@@ -379,6 +462,207 @@ impl RedisBrowserView {
                 .update(cx, |i, cx| i.set_value(owned, window, cx));
         }
         cx.notify();
+    }
+
+    pub fn begin_edit_hash_field(
+        &mut self,
+        field: String,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mutations_disabled() {
+            return;
+        }
+        self.editing_hash_field = Some(field.clone());
+        self.add_field_input
+            .update(cx, |i, cx| i.set_value(field, window, cx));
+        self.add_value_input.update(cx, |i, cx| {
+            i.set_value(value, window, cx);
+            i.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn begin_edit_list_index(
+        &mut self,
+        index: usize,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mutations_disabled() {
+            return;
+        }
+        self.editing_list_index = Some(index);
+        self.add_value_input.update(cx, |i, cx| {
+            i.set_value(value, window, cx);
+            i.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn submit_hash_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(key) = self.selected_key.clone() else {
+            return;
+        };
+        let raw_field = self.add_field_input.read(cx).value().to_string();
+        let field = raw_field.trim().to_string();
+        if field.is_empty() {
+            return;
+        }
+        let value = self.add_value_input.read(cx).value().to_string();
+        let orig = self.editing_hash_field.clone();
+        let submitted = SubmittedCollectionDraft {
+            field_text: Some(raw_field),
+            value_text: Some(value.clone()),
+            editing_hash_field: orig.clone(),
+            editing_list_index: None,
+        };
+        self.run_mutation(
+            RedisKeyMutationInput::HashSet {
+                key,
+                field,
+                value,
+                original_field: orig,
+            },
+            "Hash 필드를 저장했습니다 (HSET).",
+            Some(submitted),
+            window,
+            cx,
+        );
+    }
+
+    pub fn submit_list_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(key) = self.selected_key.clone() else {
+            return;
+        };
+        let Some(ix) = self.editing_list_index else {
+            return;
+        };
+        let value = self.add_value_input.read(cx).value().to_string();
+        let submitted = SubmittedCollectionDraft {
+            field_text: None,
+            value_text: Some(value.clone()),
+            editing_hash_field: None,
+            editing_list_index: Some(ix),
+        };
+        self.run_mutation(
+            RedisKeyMutationInput::ListSet {
+                key,
+                index: ix as i64,
+                value,
+            },
+            "List 항목을 수정했습니다 (LSET).",
+            Some(submitted),
+            window,
+            cx,
+        );
+    }
+
+    pub fn submit_list_push(
+        &mut self,
+        position: RedisListPushPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(key) = self.selected_key.clone() else {
+            return;
+        };
+        let value = self.add_value_input.read(cx).value().to_string();
+        if value.is_empty() {
+            return;
+        }
+        let notice = match position {
+            RedisListPushPosition::Head => "List 앞에 추가했습니다 (LPUSH).",
+            RedisListPushPosition::Tail => "List 뒤에 추가했습니다 (RPUSH).",
+        };
+        let submitted = SubmittedCollectionDraft {
+            field_text: None,
+            value_text: Some(value.clone()),
+            editing_hash_field: None,
+            editing_list_index: None,
+        };
+        self.run_mutation(
+            RedisKeyMutationInput::ListPush {
+                key,
+                value,
+                position: Some(position),
+            },
+            notice,
+            Some(submitted),
+            window,
+            cx,
+        );
+    }
+
+    pub fn submit_set_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(key) = self.selected_key.clone() else {
+            return;
+        };
+        let raw_member = self.add_value_input.read(cx).value().to_string();
+        let member = raw_member.trim().to_string();
+        if member.is_empty() {
+            return;
+        }
+        let submitted = SubmittedCollectionDraft {
+            field_text: None,
+            value_text: Some(raw_member),
+            editing_hash_field: None,
+            editing_list_index: None,
+        };
+        self.run_mutation(
+            RedisKeyMutationInput::SetAdd { key, member },
+            "Set 멤버를 추가했습니다 (SADD).",
+            Some(submitted),
+            window,
+            cx,
+        );
+    }
+
+    pub fn submit_zset_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mutations_disabled() {
+            return;
+        }
+        let Some(key) = self.selected_key.clone() else {
+            return;
+        };
+        let raw_score = self.add_field_input.read(cx).value().to_string();
+        let Ok(score) = raw_score.trim().parse::<f64>() else {
+            self.error_message = Some("유효한 숫자 점수(Score)를 입력하세요.".into());
+            cx.notify();
+            return;
+        };
+        let raw_member = self.add_value_input.read(cx).value().to_string();
+        let member = raw_member.trim().to_string();
+        if member.is_empty() {
+            return;
+        }
+        let submitted = SubmittedCollectionDraft {
+            field_text: Some(raw_score),
+            value_text: Some(raw_member),
+            editing_hash_field: None,
+            editing_list_index: None,
+        };
+        self.run_mutation(
+            RedisKeyMutationInput::ZsetAdd { key, member, score },
+            "ZSet 멤버를 추가/갱신했습니다 (ZADD).",
+            Some(submitted),
+            window,
+            cx,
+        );
     }
 
     pub fn active_console_command(&self, cx: &App) -> String {
@@ -544,7 +828,7 @@ impl RedisBrowserView {
         }
     }
 
-    pub fn sync_db_state(
+    fn reset_state_for_db(
         &mut self,
         db: i64,
         databases: Vec<i64>,
@@ -565,6 +849,7 @@ impl RedisBrowserView {
         self.loaded_string_value = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
+        self.loading_keys = false;
         self.loading_detail = false;
         self.mutating = false;
         self.console_running = false;
@@ -572,6 +857,7 @@ impl RedisBrowserView {
         self.keys.clear();
         self.scan_cursor = 0;
         self.scan_has_more = false;
+        self.total_db_keys = 0;
         self.ttl_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.string_editor
@@ -580,7 +866,32 @@ impl RedisBrowserView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.add_value_input
             .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    pub fn sync_db_state(
+        &mut self,
+        db: i64,
+        databases: Vec<i64>,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_state_for_db(db, databases, generation, window, cx);
         self.scan_keys_now(true, window, cx);
+    }
+
+    pub fn sync_db_state_without_scan(
+        &mut self,
+        db: i64,
+        databases: Vec<i64>,
+        generation: u64,
+        error_message: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_state_for_db(db, databases, generation, window, cx);
+        self.error_message = error_message;
+        cx.notify();
     }
 
     pub fn select_key(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -601,10 +912,15 @@ impl RedisBrowserView {
         }
         self.mode = RedisViewMode::KeyBrowser;
         self.selected_key = Some(key.clone());
+        self.key_detail = None;
         self.pending_local_action = None;
         self.editing_hash_field = None;
         self.editing_list_index = None;
         self.loaded_string_value = None;
+        self.ttl_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.string_editor
+            .update(cx, |editor, cx| editor.set_value("", window, cx));
         self.add_field_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.add_value_input
@@ -614,6 +930,7 @@ impl RedisBrowserView {
         self.error_message = None;
         self.key_load_seq = self.key_load_seq.wrapping_add(1);
         self.key_mutate_seq = self.key_mutate_seq.wrapping_add(1);
+        cx.emit(RedisBrowserEvent::SelectedKeyChanged { key: key.clone() });
         let req_seq = self.key_load_seq;
         let expected_gen = self.session_generation;
         let expected_db = self.current_db;
@@ -638,9 +955,10 @@ impl RedisBrowserView {
                 view.loading_detail = false;
                 match res {
                     Ok(detail) => {
-                        view.apply_loaded_detail(detail, false, window, cx);
+                        view.apply_loaded_detail(detail, false, true, window, cx);
                     }
                     Err(err) => {
+                        view.key_detail = None;
                         view.error_message = Some(format!("키 조회 실패: {}", err.message));
                         cx.emit(RedisBrowserEvent::BackendError {
                             connection_id: view.connection_id.clone(),
@@ -659,6 +977,7 @@ impl RedisBrowserView {
         &mut self,
         detail: RedisKeyDetail,
         preserve_string_draft: bool,
+        clear_collection_targets: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -695,7 +1014,7 @@ impl RedisBrowserView {
             .update(cx, |input, cx| input.set_placeholder(field_ph, window, cx));
         self.add_value_input
             .update(cx, |input, cx| input.set_placeholder(val_ph, window, cx));
-        if !preserve_string_draft {
+        if clear_collection_targets {
             self.editing_hash_field = None;
             self.editing_list_index = None;
         }
@@ -805,11 +1124,17 @@ impl RedisBrowserView {
         self.key_mutate_seq = self.key_mutate_seq.wrapping_add(1);
         self.console_seq = self.console_seq.wrapping_add(1);
         let expected_gen = self.session_generation;
+        let previous_db = self.current_db;
         let backend = self.backend.clone();
         let conn_id = self.connection_id.clone();
         let db_str = db.to_string();
         let task = TokioBridge::spawn(cx, async move {
-            backend.switch_database(&conn_id, &db_str).await
+            let res = backend.switch_database(&conn_id, &db_str).await;
+            let observed_db = match &res {
+                Err(err) if !err.disconnected => backend.redis_current_db(&conn_id).await.ok(),
+                _ => None,
+            };
+            Ok((res, observed_db))
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -820,7 +1145,11 @@ impl RedisBrowserView {
                 }
                 view.db_switching = false;
                 view.loading_keys = false;
-                match res {
+                let (switch_res, observed_db) = match res {
+                    Ok(pair) => pair,
+                    Err(err) => (Err(err), None),
+                };
+                match switch_res {
                     Ok(session) => {
                         if let ConnectSession::Redis {
                             ref info,
@@ -858,7 +1187,29 @@ impl RedisBrowserView {
                         cx.emit(RedisBrowserEvent::SessionUpdated(Box::new(session)));
                     }
                     Err(err) => {
-                        view.error_message = Some(format!("DB 전환 실패: {}", err.message));
+                        if !err.disconnected
+                            && let Some(actual_db) = observed_db
+                            && actual_db != previous_db
+                        {
+                            let dbs = normalized_redis_databases(&view.databases, actual_db);
+                            view.sync_db_state_without_scan(
+                                actual_db,
+                                dbs,
+                                expected_gen,
+                                Some(format!(
+                                    "db{actual_db} 로 전환되었으나 키 조회에 실패했습니다: {}",
+                                    err.message
+                                )),
+                                window,
+                                cx,
+                            );
+                            cx.emit(RedisBrowserEvent::ConsoleDbChanged {
+                                connection_id: view.connection_id.clone(),
+                                db: actual_db,
+                            });
+                        } else {
+                            view.error_message = Some(format!("DB 전환 실패: {}", err.message));
+                        }
                         cx.emit(RedisBrowserEvent::BackendError {
                             connection_id: view.connection_id.clone(),
                             error: err,
@@ -887,6 +1238,7 @@ impl RedisBrowserView {
         self.run_mutation(
             RedisKeyMutationInput::SetTtl { key, ttl_seconds },
             notice,
+            None,
             window,
             cx,
         );
@@ -896,10 +1248,15 @@ impl RedisBrowserView {
         &mut self,
         mutation: RedisKeyMutationInput,
         notice: &'static str,
+        submitted_draft: Option<SubmittedCollectionDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let is_ttl_only = matches!(mutation, RedisKeyMutationInput::SetTtl { .. });
+        let deleted_hash_field = match &mutation {
+            RedisKeyMutationInput::HashDelete { field, .. } => Some(field.clone()),
+            _ => None,
+        };
         let target_key = match &mutation {
             RedisKeyMutationInput::StringSet { key, .. }
             | RedisKeyMutationInput::SetTtl { key, .. }
@@ -953,11 +1310,38 @@ impl RedisBrowserView {
                     Ok(detail) => {
                         view.status_notice = Some(notice.to_string());
                         view.error_message = None;
-                        if !is_ttl_only {
-                            view.editing_hash_field = None;
-                            view.editing_list_index = None;
+                        if let Some(submitted) = submitted_draft {
+                            if let Some(expected_field) = submitted.field_text
+                                && view.add_field_input.read(cx).value().as_str()
+                                    == expected_field.as_str()
+                            {
+                                view.add_field_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                            }
+                            if let Some(expected_value) = submitted.value_text
+                                && view.add_value_input.read(cx).value().as_str()
+                                    == expected_value.as_str()
+                            {
+                                view.add_value_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                            }
+                            if submitted.editing_hash_field.is_some()
+                                && view.editing_hash_field == submitted.editing_hash_field
+                            {
+                                view.editing_hash_field = None;
+                            }
+                            if submitted.editing_list_index.is_some()
+                                && view.editing_list_index == submitted.editing_list_index
+                            {
+                                view.editing_list_index = None;
+                            }
                         }
-                        view.apply_loaded_detail(detail, is_ttl_only, window, cx);
+                        if let Some(deleted_field) = deleted_hash_field
+                            && view.editing_hash_field.as_deref() == Some(deleted_field.as_str())
+                        {
+                            view.editing_hash_field = None;
+                        }
+                        view.apply_loaded_detail(detail, is_ttl_only, false, window, cx);
                         view.scan_keys_now(true, window, cx);
                     }
                     Err(err) => {
@@ -1331,12 +1715,19 @@ impl RedisBrowserView {
     fn render_key_detail(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
         let Some(detail) = self.key_detail.clone() else {
+            let empty_msg = if self.loading_detail {
+                "키 세부 정보를 불러오는 중..."
+            } else if self.selected_key.is_some() && self.error_message.is_some() {
+                "키 정보를 불러오지 못했습니다. 새로고침하여 다시 시도하세요."
+            } else {
+                "좌측 목록에서 Redis 키를 선택하세요."
+            };
             return v_flex()
                 .size_full()
                 .items_center()
                 .justify_center()
                 .text_color(palette.text_muted)
-                .child("좌측 목록에서 Redis 키를 선택하세요.")
+                .child(empty_msg)
                 .into_any_element();
         };
         if !detail.exists {
@@ -1421,7 +1812,13 @@ impl RedisBrowserView {
                                     .text_color(palette.text_secondary)
                                     .child(format_ttl_full(detail.ttl_seconds)),
                             )
-                            .child(div().w(px(76.)).child(Input::new(&self.ttl_input).xsmall()))
+                            .child(
+                                div().w(px(76.)).child(
+                                    Input::new(&self.ttl_input)
+                                        .xsmall()
+                                        .disabled(mutations_disabled),
+                                ),
+                            )
                             .child(
                                 Button::new("apply-ttl")
                                     .label("TTL")
@@ -1566,6 +1963,7 @@ impl RedisBrowserView {
                                                 ttl_seconds: None,
                                             },
                                             "String 값을 저장했습니다 (SET).",
+                                            None,
                                             window,
                                             cx,
                                         );
@@ -1583,7 +1981,6 @@ impl RedisBrowserView {
             }
 
             RedisValuePayload::Hash(pairs) => {
-                let key_add = key.clone();
                 let editing_field = self.editing_hash_field.clone();
                 v_flex()
                     .size_full()
@@ -1596,14 +1993,18 @@ impl RedisBrowserView {
                             .border_b_1()
                             .border_color(palette.line)
                             .child(
-                                div()
-                                    .w(px(220.))
-                                    .child(Input::new(&self.add_field_input).small()),
+                                div().w(px(220.)).child(
+                                    Input::new(&self.add_field_input)
+                                        .small()
+                                        .disabled(mutations_disabled),
+                                ),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.add_value_input).small()),
+                                div().flex_1().child(
+                                    Input::new(&self.add_value_input)
+                                        .small()
+                                        .disabled(mutations_disabled),
+                                ),
                             )
                             .child(
                                 Button::new("hash-save")
@@ -1616,36 +2017,7 @@ impl RedisBrowserView {
                                     .primary()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.mutations_disabled() {
-                                            return;
-                                        }
-                                        let field = this
-                                            .add_field_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_string();
-                                        let value =
-                                            this.add_value_input.read(cx).value().to_string();
-                                        if field.is_empty() {
-                                            return;
-                                        }
-                                        let orig = this.editing_hash_field.clone();
-                                        this.add_field_input
-                                            .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.add_value_input
-                                            .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.run_mutation(
-                                            RedisKeyMutationInput::HashSet {
-                                                key: key_add.clone(),
-                                                field,
-                                                value,
-                                                original_field: orig,
-                                            },
-                                            "Hash 필드를 저장했습니다 (HSET).",
-                                            window,
-                                            cx,
-                                        );
+                                        this.submit_hash_save(window, cx);
                                     })),
                             ),
                     )
@@ -1719,30 +2091,12 @@ impl RedisBrowserView {
                                                     .disabled(mutations_disabled)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            this.editing_hash_field =
-                                                                Some(f_edit.clone());
-                                                            this.add_field_input.update(
+                                                            this.begin_edit_hash_field(
+                                                                f_edit.clone(),
+                                                                v_edit.clone(),
+                                                                window,
                                                                 cx,
-                                                                |i, cx| {
-                                                                    i.set_value(
-                                                                        f_edit.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    )
-                                                                },
                                                             );
-                                                            this.add_value_input.update(
-                                                                cx,
-                                                                |i, cx| {
-                                                                    i.set_value(
-                                                                        v_edit.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                    i.focus(window, cx);
-                                                                },
-                                                            );
-                                                            cx.notify();
                                                         },
                                                     )),
                                             )
@@ -1760,6 +2114,7 @@ impl RedisBrowserView {
                                                                     field: f_del.clone(),
                                                                 },
                                                                 "Hash 필드를 삭제했습니다 (HDEL).",
+                                                                None,
                                                                 window,
                                                                 cx,
                                                             );
@@ -1773,9 +2128,6 @@ impl RedisBrowserView {
             }
 
             RedisValuePayload::List(items) => {
-                let key_lpush = key.clone();
-                let key_rpush = key.clone();
-                let key_lset = key.clone();
                 let editing_ix = self.editing_list_index;
                 v_flex()
                     .size_full()
@@ -1788,9 +2140,11 @@ impl RedisBrowserView {
                             .border_b_1()
                             .border_color(palette.line)
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.add_value_input).small()),
+                                div().flex_1().child(
+                                    Input::new(&self.add_value_input)
+                                        .small()
+                                        .disabled(mutations_disabled),
+                                ),
                             )
                             .when_some(editing_ix, |row, ix| {
                                 row.child(
@@ -1800,26 +2154,7 @@ impl RedisBrowserView {
                                         .primary()
                                         .disabled(mutations_disabled)
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            if this.mutations_disabled() {
-                                                return;
-                                            }
-                                            let val = this
-                                                .add_value_input
-                                                .read(cx)
-                                                .value()
-                                                .to_string();
-                                            this.add_value_input
-                                                .update(cx, |i, cx| i.set_value("", window, cx));
-                                            this.run_mutation(
-                                                RedisKeyMutationInput::ListSet {
-                                                    key: key_lset.clone(),
-                                                    index: ix as i64,
-                                                    value: val,
-                                                },
-                                                "List 항목을 수정했습니다 (LSET).",
-                                                window,
-                                                cx,
-                                            );
+                                            this.submit_list_edit(window, cx);
                                         })),
                                 )
                             })
@@ -1829,23 +2164,8 @@ impl RedisBrowserView {
                                     .xsmall()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.mutations_disabled() {
-                                            return;
-                                        }
-                                        let val =
-                                            this.add_value_input.read(cx).value().to_string();
-                                        if val.is_empty() {
-                                            return;
-                                        }
-                                        this.add_value_input
-                                            .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.run_mutation(
-                                            RedisKeyMutationInput::ListPush {
-                                                key: key_lpush.clone(),
-                                                value: val,
-                                                position: Some(RedisListPushPosition::Head),
-                                            },
-                                            "List 앞에 추가했습니다 (LPUSH).",
+                                        this.submit_list_push(
+                                            RedisListPushPosition::Head,
                                             window,
                                             cx,
                                         );
@@ -1858,23 +2178,8 @@ impl RedisBrowserView {
                                     .primary()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.mutations_disabled() {
-                                            return;
-                                        }
-                                        let val =
-                                            this.add_value_input.read(cx).value().to_string();
-                                        if val.is_empty() {
-                                            return;
-                                        }
-                                        this.add_value_input
-                                            .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.run_mutation(
-                                            RedisKeyMutationInput::ListPush {
-                                                key: key_rpush.clone(),
-                                                value: val,
-                                                position: Some(RedisListPushPosition::Tail),
-                                            },
-                                            "List 뒤에 추가했습니다 (RPUSH).",
+                                        this.submit_list_push(
+                                            RedisListPushPosition::Tail,
                                             window,
                                             cx,
                                         );
@@ -1918,12 +2223,12 @@ impl RedisBrowserView {
                                             .xsmall()
                                             .disabled(mutations_disabled)
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.editing_list_index = Some(ix);
-                                                this.add_value_input.update(cx, |i, cx| {
-                                                    i.set_value(v_edit.clone(), window, cx);
-                                                    i.focus(window, cx);
-                                                });
-                                                cx.notify();
+                                                this.begin_edit_list_index(
+                                                    ix,
+                                                    v_edit.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                     )
                             })),
@@ -1932,7 +2237,6 @@ impl RedisBrowserView {
             }
 
             RedisValuePayload::Set(members) => {
-                let key_add = key.clone();
                 v_flex()
                     .size_full()
                     .child(
@@ -1944,9 +2248,11 @@ impl RedisBrowserView {
                             .border_b_1()
                             .border_color(palette.line)
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.add_value_input).small()),
+                                div().flex_1().child(
+                                    Input::new(&self.add_value_input)
+                                        .small()
+                                        .disabled(mutations_disabled),
+                                ),
                             )
                             .child(
                                 Button::new("set-add")
@@ -1955,29 +2261,7 @@ impl RedisBrowserView {
                                     .primary()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.mutations_disabled() {
-                                            return;
-                                        }
-                                        let member = this
-                                            .add_value_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_string();
-                                        if member.is_empty() {
-                                            return;
-                                        }
-                                        this.add_value_input
-                                            .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.run_mutation(
-                                            RedisKeyMutationInput::SetAdd {
-                                                key: key_add.clone(),
-                                                member,
-                                            },
-                                            "Set 멤버를 추가했습니다 (SADD).",
-                                            window,
-                                            cx,
-                                        );
+                                        this.submit_set_add(window, cx);
                                     })),
                             ),
                     )
@@ -2017,6 +2301,7 @@ impl RedisBrowserView {
                                                         member: m_del.clone(),
                                                     },
                                                     "Set 멤버를 제거했습니다 (SREM).",
+                                                    None,
                                                     window,
                                                     cx,
                                                 );
@@ -2028,7 +2313,6 @@ impl RedisBrowserView {
             }
 
             RedisValuePayload::ZSet(members) => {
-                let key_add = key.clone();
                 v_flex()
                     .size_full()
                     .child(
@@ -2040,14 +2324,18 @@ impl RedisBrowserView {
                             .border_b_1()
                             .border_color(palette.line)
                             .child(
-                                div()
-                                    .w(px(130.))
-                                    .child(Input::new(&self.add_field_input).small()),
+                                div().w(px(130.)).child(
+                                    Input::new(&self.add_field_input)
+                                        .small()
+                                        .disabled(mutations_disabled),
+                                ),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.add_value_input).small()),
+                                div().flex_1().child(
+                                    Input::new(&self.add_value_input)
+                                        .small()
+                                        .disabled(mutations_disabled),
+                                ),
                             )
                             .child(
                                 Button::new("zset-add")
@@ -2056,44 +2344,7 @@ impl RedisBrowserView {
                                     .primary()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.mutations_disabled() {
-                                            return;
-                                        }
-                                        let score_raw = this
-                                            .add_field_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_string();
-                                        let Ok(score) = score_raw.parse::<f64>() else {
-                                            this.error_message =
-                                                Some("유효한 숫자 점수(Score)를 입력하세요.".into());
-                                            cx.notify();
-                                            return;
-                                        };
-                                        let member = this
-                                            .add_value_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .to_string();
-                                        if member.is_empty() {
-                                            return;
-                                        }
-                                        this.add_field_input
-                                            .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.add_value_input
-                                            .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.run_mutation(
-                                            RedisKeyMutationInput::ZsetAdd {
-                                                key: key_add.clone(),
-                                                member,
-                                                score,
-                                            },
-                                            "ZSet 멤버를 추가/갱신했습니다 (ZADD).",
-                                            window,
-                                            cx,
-                                        );
+                                        this.submit_zset_add(window, cx);
                                     })),
                             ),
                     )
@@ -2165,6 +2416,7 @@ impl RedisBrowserView {
                                                                 member: m_del.clone(),
                                                             },
                                                             "ZSet 멤버를 제거했습니다 (ZREM).",
+                                                            None,
                                                             window,
                                                             cx,
                                                         );
@@ -2503,6 +2755,21 @@ impl Render for RedisBrowserView {
                                         cx.notify();
                                     })),
                             )
+                            .when(self.is_production, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(palette.prod_bg)
+                                        .border_1()
+                                        .border_color(palette.prod_fg.opacity(0.45))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette.prod_fg)
+                                        .child("▲ 운영"),
+                                )
+                            })
                             .when(
                                 self.db_switching || self.loading_keys || self.loading_detail,
                                 |row| {

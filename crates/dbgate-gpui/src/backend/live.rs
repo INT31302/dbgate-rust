@@ -550,6 +550,14 @@ impl DbGateBackend for CoreBackend {
     async fn save_connection(&self, input: SaveConnectionInput) -> BackendResult<SavedProfile> {
         let saved = self.service.save_connection(input).await?;
         let app = self.appearances.read().await.get(&saved.id).copied();
+        {
+            let mut metas = self.session_meta.write().await;
+            for meta in metas.values_mut() {
+                if meta.profile_id.as_deref() == Some(saved.id.as_str()) {
+                    meta.profile_name = saved.name.clone();
+                }
+            }
+        }
         Ok(SavedProfile::from_core(saved, app))
     }
 

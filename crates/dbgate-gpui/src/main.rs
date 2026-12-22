@@ -1067,11 +1067,70 @@ mod tests {
 
     // --- Configurable mock backend wrapper for deterministic async UI regression tests ---
 
+    struct AsyncGate {
+        entered: Arc<tokio::sync::Notify>,
+        entered_flag: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+        completed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: Arc::new(tokio::sync::Notify::new()),
+                entered_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                release: Arc::new(tokio::sync::Notify::new()),
+                completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+        }
+
+        async fn wait(&self) {
+            self.entered_flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn wait_until_entered(&self, vcx: &mut gpui::VisualTestContext) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self
+                .entered_flag
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                self.entered_flag.load(std::sync::atomic::Ordering::SeqCst),
+                "timed out waiting for async backend task to enter gate"
+            );
+        }
+
+        fn wait_until_completed(&self, vcx: &mut gpui::VisualTestContext) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.completed.load(std::sync::atomic::Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                self.completed.load(std::sync::atomic::Ordering::SeqCst),
+                "timed out waiting for async backend task to leave gate"
+            );
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
     struct SlowRedisGetGate {
         key: String,
-        release: Arc<tokio::sync::Notify>,
-        entered: Option<Arc<tokio::sync::Notify>>,
-        completed: Option<Arc<std::sync::atomic::AtomicBool>>,
+        gate: Arc<AsyncGate>,
     }
 
     struct TestBackendHarness {
@@ -1085,17 +1144,21 @@ mod tests {
         redis_scan_calls: std::sync::atomic::AtomicUsize,
         redis_get_calls: std::sync::atomic::AtomicUsize,
         redis_mutate_calls: std::sync::atomic::AtomicUsize,
-        apply_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
-        apply_entered: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        apply_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
         apply_fail_once: std::sync::atomic::AtomicBool,
-        pg_load_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
-        switch_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        pg_load_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
+        switch_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
         switch_fail_once: std::sync::atomic::AtomicBool,
-        sql_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        switch_error_next: std::sync::Mutex<Option<CommandError>>,
+        redis_switch_partial_fail_to_db: std::sync::Mutex<Option<i64>>,
+        sql_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
         sql_fail_next: std::sync::atomic::AtomicBool,
-        redis_execute_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        redis_execute_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
         redis_partial_fail_to_db: std::sync::Mutex<Option<i64>>,
         redis_get_slow_key: std::sync::Mutex<Option<SlowRedisGetGate>>,
+        redis_get_fail_once_key: std::sync::Mutex<Option<String>>,
+        redis_mutate_gate: std::sync::Mutex<Option<Arc<AsyncGate>>>,
+        redis_mutate_error_next: std::sync::Mutex<Option<CommandError>>,
         redis_truncated_key: std::sync::Mutex<Option<String>>,
         appearance_fail_once: std::sync::atomic::AtomicBool,
         delete_partial_fail_once: std::sync::atomic::AtomicBool,
@@ -1119,16 +1182,20 @@ mod tests {
                 redis_get_calls: std::sync::atomic::AtomicUsize::new(0),
                 redis_mutate_calls: std::sync::atomic::AtomicUsize::new(0),
                 apply_gate: std::sync::Mutex::new(None),
-                apply_entered: std::sync::Mutex::new(None),
                 apply_fail_once: std::sync::atomic::AtomicBool::new(false),
                 pg_load_gate: std::sync::Mutex::new(None),
                 switch_gate: std::sync::Mutex::new(None),
                 switch_fail_once: std::sync::atomic::AtomicBool::new(false),
+                switch_error_next: std::sync::Mutex::new(None),
+                redis_switch_partial_fail_to_db: std::sync::Mutex::new(None),
                 sql_gate: std::sync::Mutex::new(None),
                 sql_fail_next: std::sync::atomic::AtomicBool::new(false),
                 redis_execute_gate: std::sync::Mutex::new(None),
                 redis_partial_fail_to_db: std::sync::Mutex::new(None),
                 redis_get_slow_key: std::sync::Mutex::new(None),
+                redis_get_fail_once_key: std::sync::Mutex::new(None),
+                redis_mutate_gate: std::sync::Mutex::new(None),
+                redis_mutate_error_next: std::sync::Mutex::new(None),
                 redis_truncated_key: std::sync::Mutex::new(None),
                 appearance_fail_once: std::sync::atomic::AtomicBool::new(false),
                 delete_partial_fail_once: std::sync::atomic::AtomicBool::new(false),
@@ -1272,9 +1339,23 @@ mod tests {
             connection_id: &str,
             database: &str,
         ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::ConnectSession> {
-            let gate = self.switch_gate.lock().unwrap().clone();
-            if let Some(notify) = gate {
-                notify.notified().await;
+            let gate = self.switch_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            let partial_db = self.redis_switch_partial_fail_to_db.lock().unwrap().take();
+            if let Some(next_db) = partial_db {
+                let _ = self
+                    .inner
+                    .redis_execute(connection_id, &format!("SELECT {next_db}"))
+                    .await;
+                return Err(CommandError::redis_command(
+                    Some("NOPERM".into()),
+                    "NOPERM this user has no permissions to run the 'scan' command",
+                ));
+            }
+            if let Some(err) = self.switch_error_next.lock().unwrap().take() {
+                return Err(err);
             }
             if self
                 .switch_fail_once
@@ -1295,8 +1376,8 @@ mod tests {
         ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::PgQueryResult> {
             self.executed_sql.lock().unwrap().push(sql.to_owned());
             let gate = self.sql_gate.lock().unwrap().take();
-            if let Some(notify) = gate {
-                notify.notified().await;
+            if let Some(gate) = gate {
+                gate.wait().await;
             }
             if self
                 .sql_fail_next
@@ -1332,8 +1413,8 @@ mod tests {
             self.pg_load_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let gate = self.pg_load_gate.lock().unwrap().take();
-            if let Some(notify) = gate {
-                notify.notified().await;
+            if let Some(gate) = gate {
+                gate.wait().await;
             }
             let mut data = self
                 .inner
@@ -1380,12 +1461,9 @@ mod tests {
         ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::PgApplyResult> {
             self.apply_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(entered) = self.apply_entered.lock().unwrap().take() {
-                entered.notify_waiters();
-            }
             let gate = self.apply_gate.lock().unwrap().take();
-            if let Some(notify) = gate {
-                notify.notified().await;
+            if let Some(gate) = gate {
+                gate.wait().await;
             }
             if self
                 .apply_fail_once
@@ -1430,14 +1508,23 @@ mod tests {
                     None
                 }
             };
-            if let Some(gate) = slow_gate {
-                if let Some(e) = gate.entered {
-                    e.notify_waiters();
+            if let Some(slow) = slow_gate {
+                slow.gate.wait().await;
+            }
+            let fail_this_key = {
+                let mut guard = self.redis_get_fail_once_key.lock().unwrap();
+                if guard.as_deref() == Some(key) {
+                    guard.take();
+                    true
+                } else {
+                    false
                 }
-                gate.release.notified().await;
-                if let Some(flag) = gate.completed {
-                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+            };
+            if fail_this_key {
+                return Err(CommandError::redis_command(
+                    Some("ERR".into()),
+                    format!("ERR simulated key load failure for {key}"),
+                ));
             }
             let mut detail = self.inner.redis_get(connection_id, key).await?;
             if self
@@ -1460,6 +1547,13 @@ mod tests {
         ) -> dbgate_gpui::backend::BackendResult<dbgate_gpui::backend::RedisKeyDetail> {
             self.redis_mutate_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.redis_mutate_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            if let Some(err) = self.redis_mutate_error_next.lock().unwrap().take() {
+                return Err(err);
+            }
             self.inner.redis_mutate_key(connection_id, mutation).await
         }
 
@@ -1473,8 +1567,8 @@ mod tests {
                 .unwrap()
                 .push(command.to_owned());
             let gate = self.redis_execute_gate.lock().unwrap().take();
-            if let Some(notify) = gate {
-                notify.notified().await;
+            if let Some(gate) = gate {
+                gate.wait().await;
             }
             let partial_db = self.redis_partial_fail_to_db.lock().unwrap().take();
             if let Some(next_db) = partial_db {
@@ -1946,8 +2040,8 @@ mod tests {
         assert!(vcx.update(|_, cx| sql_ed.read(cx).has_result()));
 
         // Gate the next SQL execution and DB switch
-        let sql_gate = Arc::new(tokio::sync::Notify::new());
-        let switch_gate = Arc::new(tokio::sync::Notify::new());
+        let sql_gate = AsyncGate::new();
+        let switch_gate = AsyncGate::new();
         *harness.sql_gate.lock().unwrap() = Some(sql_gate.clone());
         *harness.switch_gate.lock().unwrap() = Some(switch_gate.clone());
 
@@ -1956,6 +2050,7 @@ mod tests {
             sql_ed.update(cx, |ed, cx| ed.set_sql_and_run("SELECT 1", window, cx));
         });
         assert!(!vcx.update(|_, cx| sql_ed.read(cx).has_result()));
+        sql_gate.wait_until_entered(vcx);
 
         // Initiate DB switch BEFORE Q1 settles -> switching lock engages synchronously!
         vcx.update(|window, cx| {
@@ -1971,6 +2066,7 @@ mod tests {
         });
         assert!(vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-shop-pg")));
         assert!(vcx.update(|_, cx| sql_ed.read(cx).is_db_switching()));
+        switch_gate.wait_until_entered(vcx);
 
         // Attempting to execute SQL while switching must be ignored
         let count_before_blocked = harness.executed_sql.lock().unwrap().len();
@@ -1983,14 +2079,13 @@ mod tests {
         );
 
         // Release stale Q1 while DB switch is in flight -> stale response must be discarded!
-        sql_gate.notify_waiters();
-        vcx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(20));
+        sql_gate.release();
+        sql_gate.wait_until_completed(vcx);
         vcx.run_until_parked();
         assert!(!vcx.update(|_, cx| sql_ed.read(cx).has_result()));
 
         // Release DB switch -> connection unlocks and stale results remain cleared
-        switch_gate.notify_waiters();
+        switch_gate.release();
         let deadline = Instant::now() + Duration::from_secs(5);
         while vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-shop-pg"))
             && Instant::now() < deadline
@@ -2072,7 +2167,7 @@ mod tests {
         assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
 
         // Gate first apply and force it to return Err
-        let gate1 = Arc::new(tokio::sync::Notify::new());
+        let gate1 = AsyncGate::new();
         *harness.apply_gate.lock().unwrap() = Some(gate1.clone());
         harness
             .apply_fail_once
@@ -2088,16 +2183,7 @@ mod tests {
             });
         });
         assert!(vcx.update(|_, cx| grid.read(cx).is_applying()));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while harness
-            .apply_calls
-            .load(std::sync::atomic::Ordering::SeqCst)
-            == 0
-            && Instant::now() < deadline
-        {
-            vcx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        gate1.wait_until_entered(vcx);
         assert_eq!(
             harness
                 .apply_calls
@@ -2106,7 +2192,7 @@ mod tests {
         );
 
         // Release first apply -> Err resets applying=false and preserves dirty edit for retry
-        gate1.notify_waiters();
+        gate1.release();
         let deadline = Instant::now() + Duration::from_secs(5);
         while vcx.update(|_, cx| grid.read(cx).is_applying()) && Instant::now() < deadline {
             vcx.run_until_parked();
@@ -2508,14 +2594,10 @@ mod tests {
 
         // Stale redis_get guard: keep key A genuinely in flight while switching to a DIFFERENT
         // unloaded key B, then release key A and assert loading_detail settles to false on key B.
-        let slow_gate = Arc::new(tokio::sync::Notify::new());
-        let slow_entered = Arc::new(tokio::sync::Notify::new());
-        let slow_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_gate = AsyncGate::new();
         *harness.redis_get_slow_key.lock().unwrap() = Some(SlowRedisGetGate {
             key: "session:user:1042".into(),
-            release: slow_gate.clone(),
-            entered: Some(slow_entered.clone()),
-            completed: Some(slow_done.clone()),
+            gate: slow_gate.clone(),
         });
 
         vcx.update(|window, cx| {
@@ -2525,20 +2607,8 @@ mod tests {
         });
         assert!(vcx.update(|_, cx| view.read(cx).is_loading_detail()));
 
-        // Wait until key A's request has actually entered the backend
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let calls_before_b = harness
-            .redis_get_calls
-            .load(std::sync::atomic::Ordering::SeqCst);
-        while harness
-            .redis_get_calls
-            .load(std::sync::atomic::Ordering::SeqCst)
-            <= calls_before_b
-            && Instant::now() < deadline
-        {
-            vcx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // Wait until key A's request has actually entered the backend gate
+        slow_gate.wait_until_entered(vcx);
 
         // Now switch to a completely different, previously unloaded key B while key A is in flight
         vcx.update(|window, cx| {
@@ -2564,14 +2634,9 @@ mod tests {
         );
 
         // Release slow key A response -> must finish cleanly and be discarded without clobbering key B!
-        slow_gate.notify_waiters();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !slow_done.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
-            vcx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        slow_gate.release();
+        slow_gate.wait_until_completed(vcx);
         vcx.run_until_parked();
-        assert!(slow_done.load(std::sync::atomic::Ordering::SeqCst));
         assert!(
             !vcx.update(|_, cx| view.read(cx).is_loading_detail()),
             "discarding stale key A response must never leave loading_detail stuck true"
@@ -3220,23 +3285,13 @@ mod tests {
             });
         });
 
-        let apply_gate = Arc::new(tokio::sync::Notify::new());
+        let apply_gate = AsyncGate::new();
         *harness.apply_gate.lock().unwrap() = Some(apply_gate.clone());
         vcx.update(|window, cx| {
             grid.update(cx, |g, cx| g.apply_changes(window, cx));
         });
         assert!(vcx.update(|_, cx| grid.read(cx).is_applying()));
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while harness
-            .apply_calls
-            .load(std::sync::atomic::Ordering::SeqCst)
-            == 0
-            && Instant::now() < deadline
-        {
-            vcx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        apply_gate.wait_until_entered(vcx);
 
         // Confirming an existing guard modal while Apply is in flight must be refused!
         vcx.update(|window, cx| {
@@ -3269,7 +3324,7 @@ mod tests {
         assert!(vcx.update(|_, cx| wb.read(cx).open_tab_ids().contains(&pg_tab_id)));
 
         // Release Apply -> committed insert must be cleared (never dropped by a bumped generation)
-        apply_gate.notify_waiters();
+        apply_gate.release();
         let deadline = Instant::now() + Duration::from_secs(5);
         while vcx.update(|_, cx| grid.read(cx).is_applying() || grid.read(cx).is_loading())
             && Instant::now() < deadline
@@ -3499,14 +3554,14 @@ mod tests {
         let console_tab = views[1].clone();
 
         // 1. Overlapping console execution is serialized by console_running
-        let exec_gate = Arc::new(tokio::sync::Notify::new());
+        let exec_gate = AsyncGate::new();
         *harness.redis_execute_gate.lock().unwrap() = Some(exec_gate.clone());
         vcx.update(|window, cx| {
             let ta = console_tab.read(cx).console_input_state();
             ta.update(cx, |s, cx| s.set_value("SELECT 2", window, cx));
             console_tab.update(cx, |v, cx| v.execute_console(window, cx));
         });
-        vcx.run_until_parked();
+        exec_gate.wait_until_entered(vcx);
         assert!(vcx.update(|_, cx| console_tab.read(cx).is_console_running()));
 
         // A second click while SELECT 2 is in flight must be ignored (never drops SELECT 2)
@@ -3518,7 +3573,7 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(harness.executed_redis.lock().unwrap().as_slice(), &["SELECT 2"]);
 
-        exec_gate.notify_waiters();
+        exec_gate.release();
         let deadline = Instant::now() + Duration::from_secs(5);
         while vcx.update(|_, cx| {
             console_tab.read(cx).is_console_running() || browser_tab.read(cx).current_db() != 2
@@ -3563,7 +3618,7 @@ mod tests {
         }
 
         // 3. Starting a DB switch clears cached sidebar Redis keys immediately
-        let switch_gate = Arc::new(tokio::sync::Notify::new());
+        let switch_gate = AsyncGate::new();
         *harness.switch_gate.lock().unwrap() = Some(switch_gate.clone());
         vcx.update(|window, cx| {
             wb.update(cx, |app, cx| {
@@ -3590,7 +3645,8 @@ mod tests {
             "sidebar Redis keys must be cleared immediately when DB switch starts"
         );
 
-        switch_gate.notify_waiters();
+        switch_gate.wait_until_entered(vcx);
+        switch_gate.release();
         let deadline = Instant::now() + Duration::from_secs(5);
         while vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis"))
             && Instant::now() < deadline
@@ -3695,17 +3751,17 @@ mod tests {
 
         // 2. While switching to slow key B, mutations on old key A or unloaded key B are blocked
         // and never interfere with key B's key_load_seq.
-        let gate_b = Arc::new(tokio::sync::Notify::new());
+        let gate_b = AsyncGate::new();
         *harness.redis_get_slow_key.lock().unwrap() = Some(SlowRedisGetGate {
             key: "queue:webhook:retry".into(),
-            release: gate_b.clone(),
-            entered: None,
-            completed: None,
+            gate: gate_b.clone(),
         });
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.select_key("queue:webhook:retry".into(), window, cx);
                 assert!(v.mutations_disabled());
+                assert!(v.is_string_editor_readonly());
+                assert!(v.key_detail().is_none());
                 v.apply_ttl("rate:api:checkout".into(), 60, window, cx);
                 v.apply_ttl("queue:webhook:retry".into(), 60, window, cx);
             });
@@ -3718,7 +3774,8 @@ mod tests {
         );
         assert!(!vcx.update(|_, cx| view.read(cx).is_mutating()));
 
-        gate_b.notify_waiters();
+        gate_b.wait_until_entered(vcx);
+        gate_b.release();
         let deadline = Instant::now() + Duration::from_secs(5);
         while vcx.update(|_, cx| {
             view.read(cx).is_loading_detail()
@@ -3803,20 +3860,14 @@ mod tests {
                 assert!(g.commit_inline_edit(window, cx));
             });
         });
-        let reload_gate = Arc::new(tokio::sync::Notify::new());
+        let reload_gate = AsyncGate::new();
         *harness.pg_load_gate.lock().unwrap() = Some(reload_gate.clone());
 
         vcx.update(|window, cx| {
             grid.update(cx, |g, cx| g.apply_changes(window, cx));
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while vcx.update(|_, cx| grid.read(cx).is_applying() || !grid.read(cx).is_loading())
-            && Instant::now() < deadline
-        {
-            vcx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(vcx.update(|_, cx| grid.read(cx).is_loading()));
+        reload_gate.wait_until_entered(vcx);
+        assert!(vcx.update(|_, cx| !grid.read(cx).is_applying() && grid.read(cx).is_loading()));
 
         // Attempting to start editing, inserting, or deleting during post-Apply reload is blocked
         vcx.update(|window, cx| {
@@ -3830,7 +3881,7 @@ mod tests {
         assert!(!vcx.update(|_, cx| grid.read(cx).has_uncommitted_inline_edit(cx)));
 
         // Once reload settles, editing is re-enabled on fresh rows
-        reload_gate.notify_waiters();
+        reload_gate.release();
         let deadline = Instant::now() + Duration::from_secs(5);
         while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
             vcx.run_until_parked();
@@ -4455,6 +4506,1196 @@ mod tests {
                 .refresh_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
             refreshes_modal
+        );
+    }
+
+    #[gpui::test]
+    fn redis_console_db_change_locks_sibling_tabs_and_blocks_close_and_disconnect_until_settled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let console_tab_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_console_tab_for_connection("conn-prof-cache-redis", window, cx)
+            })
+        });
+        vcx.run_until_parked();
+
+        let views = vcx.update(|_, cx| wb.read(cx).redis_views());
+        let browser_tab = views[0].clone();
+        let console_tab = views[1].clone();
+
+        // Load a String key on the sibling browser tab and record its loaded value.
+        vcx.update(|window, cx| {
+            browser_tab.update(cx, |v, cx| {
+                v.select_key("rate:api:checkout".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            browser_tab.read(cx).is_loading_detail()
+                || browser_tab
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let original_text = vcx.update(|_, cx| browser_tab.read(cx).string_editor_text(cx));
+
+        // Start a delayed SELECT 1 script in the console tab.
+        let exec_gate = AsyncGate::new();
+        *harness.redis_execute_gate.lock().unwrap() = Some(exec_gate.clone());
+        vcx.update(|window, cx| {
+            let ta = console_tab.read(cx).console_input_state();
+            ta.update(cx, |s, cx| s.set_value("SELECT 1", window, cx));
+            console_tab.update(cx, |v, cx| v.execute_console(window, cx));
+        });
+        exec_gate.wait_until_entered(vcx);
+
+        // Entire connection is locked: sibling browser tab cannot edit or mutate while in flight.
+        assert!(vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis")));
+        assert!(vcx.update(|_, cx| console_tab.read(cx).is_console_running()));
+        assert!(vcx.update(|_, cx| browser_tab.read(cx).is_db_switching()));
+        assert!(vcx.update(|_, cx| browser_tab.read(cx).is_string_editor_readonly()));
+        assert!(vcx.update(|_, cx| browser_tab.read(cx).mutations_disabled()));
+
+        vcx.update(|window, cx| {
+            browser_tab.update(cx, |v, cx| {
+                v.set_string_editor_text("blocked-sibling-edit", window, cx);
+                v.set_collection_draft_inputs(Some("blocked"), Some("val"), window, cx);
+                v.apply_ttl("rate:api:checkout".into(), 60, window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| browser_tab.read(cx).string_editor_text(cx)),
+            original_text
+        );
+        assert!(!vcx.update(|_, cx| browser_tab.read(cx).has_unsaved_draft(cx)));
+        assert_eq!(
+            harness
+                .redis_mutate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // Closing the executing console tab or disconnecting the connection is blocked until settled.
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(!app.request_close_tab(&console_tab_id, cx));
+                assert!(!app.request_disconnect_session("conn-prof-cache-redis", cx));
+            });
+        });
+        assert!(vcx.update(|_, cx| wb.read(cx).open_tab_ids().contains(&console_tab_id)));
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).session_count()), 2);
+
+        // Release SELECT 1 -> both tabs settle on DB 1 and connection unlocks cleanly.
+        exec_gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).is_connection_switching("conn-prof-cache-redis")
+                || console_tab.read(cx).is_console_running()
+                || browser_tab.read(cx).current_db() != 1
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis")));
+        assert_eq!(vcx.update(|_, cx| console_tab.read(cx).current_db()), 1);
+        assert_eq!(vcx.update(|_, cx| browser_tab.read(cx).current_db()), 1);
+        assert!(!vcx.update(|_, cx| browser_tab.read(cx).is_db_switching()));
+        assert!(!vcx.update(|_, cx| console_tab.read(cx).console_history().is_empty()));
+    }
+
+    #[gpui::test]
+    fn redis_collection_inputs_preserved_on_mutation_failure_and_unexpected_disconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::RedisListPushPosition;
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        let wait_key = |vcx: &mut gpui::VisualTestContext, key: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while vcx.update(|_, cx| {
+                view.read(cx).is_loading_detail()
+                    || view.read(cx).key_detail().is_none_or(|d| d.key != key)
+            }) && Instant::now() < deadline
+            {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                vcx.update(|_, cx| view.read(cx).key_detail().map(|d| d.key.clone())),
+                Some(key.to_owned())
+            );
+        };
+
+        // 1. Hash edit failure preserves both inputs and editing_hash_field.
+        wait_key(vcx, "session:user:1042");
+        *harness.redis_mutate_error_next.lock().unwrap() = Some(CommandError::redis_command(
+            Some("ERR".into()),
+            "WRONGTYPE simulated hash error",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit_hash_field("role".into(), "super_admin".into(), window, cx);
+                v.submit_hash_save(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            ("role".into(), "super_admin".into())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).editing_hash_field().map(str::to_owned)),
+            Some("role".into())
+        );
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+
+        // Retrying without injected error succeeds and clears inputs + editing_hash_field.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.submit_hash_save(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating() || view.read(cx).has_unsaved_draft(cx))
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            (String::new(), String::new())
+        );
+        assert!(vcx.update(|_, cx| view.read(cx).editing_hash_field().is_none()));
+
+        // 2. List LSET and LPUSH failures preserve value input and editing_list_index.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.select_key("queue:webhook:retry".into(), window, cx));
+        });
+        wait_key(vcx, "queue:webhook:retry");
+        *harness.redis_mutate_error_next.lock().unwrap() = Some(CommandError::redis_command(
+            Some("ERR".into()),
+            "ERR index out of range",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit_list_index(0, "retry-payload-edited".into(), window, cx);
+                v.submit_list_edit(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            "retry-payload-edited"
+        );
+        assert_eq!(vcx.update(|_, cx| view.read(cx).editing_list_index()), Some(0));
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+
+        *harness.redis_mutate_error_next.lock().unwrap() = Some(CommandError::redis_command(
+            Some("ERR".into()),
+            "OOM command not allowed",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.discard_draft(window, cx);
+                v.set_collection_draft_inputs(None, Some("new-list-item"), window, cx);
+                v.submit_list_push(RedisListPushPosition::Tail, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            "new-list-item"
+        );
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+
+        // 3. Set SADD failure preserves member input.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.discard_draft(window, cx);
+                v.select_key("feature:flags:v2".into(), window, cx);
+            });
+        });
+        wait_key(vcx, "feature:flags:v2");
+        *harness.redis_mutate_error_next.lock().unwrap() = Some(CommandError::redis_command(
+            Some("ERR".into()),
+            "READONLY replica",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(None, Some("new-feature-flag"), window, cx);
+                v.submit_set_add(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_mutating()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx).1),
+            "new-feature-flag"
+        );
+        assert!(vcx.update(|_, cx| view.read(cx).has_unsaved_draft(cx)));
+
+        // 4. ZSet ZADD failure preserves score + member, and unexpected disconnect during save
+        //    keeps the typed draft intact so the tab survives disconnect!
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.discard_draft(window, cx);
+                v.select_key("leaderboard:daily".into(), window, cx);
+            });
+        });
+        wait_key(vcx, "leaderboard:daily");
+
+        let mutate_gate = AsyncGate::new();
+        *harness.redis_mutate_gate.lock().unwrap() = Some(mutate_gate.clone());
+        *harness.redis_mutate_error_next.lock().unwrap() = Some(CommandError::connection_closed(
+            None,
+            "redis connection dropped mid-ZADD",
+        ));
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_collection_draft_inputs(Some("99.5"), Some("vip-member"), window, cx);
+                v.submit_zset_add(window, cx);
+            });
+        });
+        mutate_gate.wait_until_entered(vcx);
+        // Inputs remain intact while mutation is in flight.
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            ("99.5".into(), "vip-member".into())
+        );
+
+        mutate_gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| !view.read(cx).is_disconnected()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Tab must survive unexpected disconnect with both ZSet inputs preserved!
+        let surviving = vcx.update(|_, cx| wb.read(cx).redis_views());
+        assert_eq!(surviving.len(), 1);
+        assert!(vcx.update(|_, cx| surviving[0].read(cx).is_disconnected()));
+        assert!(vcx.update(|_, cx| surviving[0].read(cx).has_unsaved_draft(cx)));
+        assert_eq!(
+            vcx.update(|_, cx| surviving[0].read(cx).collection_draft_inputs(cx)),
+            ("99.5".into(), "vip-member".into())
+        );
+    }
+
+    #[gpui::test]
+    fn redis_switch_database_partial_failure_after_select_moves_workbench_to_actual_db_with_empty_keys(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::ConnectSession;
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).redis_views().is_empty()
+                || wb.read(cx).redis_views()[0].read(cx).keys().is_empty()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let browser_tab = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+        assert_eq!(vcx.update(|_, cx| browser_tab.read(cx).current_db()), 0);
+        assert!(!vcx.update(|_, cx| browser_tab.read(cx).keys().is_empty()));
+
+        // Simulate SELECT 1 succeeding on Redis while subsequent SCAN fails (disconnected: false).
+        *harness.redis_switch_partial_fail_to_db.lock().unwrap() = Some(1);
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(!app.request_switch_database(
+                    "conn-prof-cache-redis".into(),
+                    "1".into(),
+                    window,
+                    cx,
+                ));
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis"))
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        assert!(vcx.update(|_, cx| wb.read(cx).has_error_banner()));
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).session_count()), 2);
+        let (session_db, session_keys_empty, session_cursor, session_has_more) = vcx.update(
+            |_, cx| {
+                wb.read(cx)
+                    .sessions()
+                    .iter()
+                    .find_map(|s| match s {
+                        ConnectSession::Redis {
+                            connection_id,
+                            info,
+                            keys,
+                            cursor,
+                            has_more,
+                            ..
+                        } if connection_id == "conn-prof-cache-redis" => {
+                            Some((info.db, keys.is_empty(), *cursor, *has_more))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            },
+        );
+        assert_eq!(session_db, 1);
+        assert!(
+            session_keys_empty,
+            "stale DB 0 keys must not be restored when SELECT 1 already succeeded"
+        );
+        assert_eq!(session_cursor, 0);
+        assert!(!session_has_more);
+
+        assert_eq!(vcx.update(|_, cx| browser_tab.read(cx).current_db()), 1);
+        assert!(vcx.update(|_, cx| browser_tab.read(cx).keys().is_empty()));
+        assert!(vcx.update(|_, cx| browser_tab.read(cx).key_detail().is_none()));
+        assert!(vcx.update(|_, cx| browser_tab.read(cx).selected_key().is_none()));
+        assert!(!vcx.update(|_, cx| browser_tab.read(cx).is_db_switching()));
+    }
+
+    #[gpui::test]
+    fn redis_key_detail_locks_all_inputs_and_clears_stale_detail_during_slow_load_and_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::{RedisBrowserView, RedisViewMode};
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            RedisBrowserView::new(
+                backend,
+                "conn-prof-cache-redis".into(),
+                0,
+                (0..16).collect(),
+                RedisViewMode::KeyBrowser,
+                Some("rate:api:checkout".into()),
+                window,
+                cx,
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| view.read(cx).is_string_editor_readonly()));
+        assert!(!vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+
+        // Switch from key A to slow key B: stale key A detail & inputs must clear and lock immediately.
+        let gate_b = AsyncGate::new();
+        *harness.redis_get_slow_key.lock().unwrap() = Some(SlowRedisGetGate {
+            key: "session:user:1042".into(),
+            gate: gate_b.clone(),
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_key("session:user:1042".into(), window, cx);
+            });
+        });
+        gate_b.wait_until_entered(vcx);
+
+        assert!(vcx.update(|_, cx| view.read(cx).is_loading_detail()));
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(vcx.update(|_, cx| view.read(cx).is_string_editor_readonly()));
+        assert!(vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+        assert!(vcx.update(|_, cx| view.read(cx).string_editor_text(cx).is_empty()));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_string_editor_text("should-not-edit-during-load", window, cx);
+                v.set_collection_draft_inputs(Some("f"), Some("v"), window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| view.read(cx).string_editor_text(cx).is_empty()));
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).collection_draft_inputs(cx)),
+            (String::new(), String::new())
+        );
+
+        gate_b.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            view.read(cx).is_loading_detail()
+                || view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "session:user:1042")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+
+        // Selecting key C whose load returns Err must keep key_detail == None (no stale key B detail).
+        *harness.redis_get_fail_once_key.lock().unwrap() = Some("leaderboard:daily".into());
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_key("leaderboard:daily".into(), window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| view.read(cx).is_loading_detail()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).selected_key().map(str::to_owned)),
+            Some("leaderboard:daily".into())
+        );
+        assert!(vcx.update(|_, cx| view.read(cx).key_detail().is_none()));
+        assert!(vcx.update(|_, cx| view.read(cx).mutations_disabled()));
+        assert!(vcx.update(|_, cx| view.read(cx).is_string_editor_readonly()));
+    }
+
+    #[gpui::test]
+    fn pg_data_grid_blocks_switch_during_post_apply_reload_and_recovers_interrupted_reload_on_non_disconnecting_switch_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::DefaultData, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).first_pg_grid().is_none_or(|g| {
+                g.read(cx).is_loading() || g.read(cx).table_selection_config(cx).3 == 0
+            })
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grid = vcx.update(|_, cx| wb.read(cx).first_pg_grid().unwrap());
+        let pg_tab_id = vcx.update(|_, cx| wb.read(cx).active_tab_id().unwrap().to_owned());
+
+        // Stage a valid insert row.
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.add_staged_insert(window, cx);
+                g.set_inline_edit_text("ORD-20261222-8888", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+                g.begin_edit_cell(0, 2, window, cx);
+                g.set_inline_edit_text("1042", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+                g.begin_edit_cell(0, 4, window, cx);
+                g.set_inline_edit_text("44000", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+                g.begin_edit_cell(0, 5, window, cx);
+                g.set_inline_edit_text("card", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+            });
+        });
+
+        // Gate both Apply and post-Apply reload.
+        let apply_gate = AsyncGate::new();
+        let post_apply_reload_gate = AsyncGate::new();
+        *harness.apply_gate.lock().unwrap() = Some(apply_gate.clone());
+        *harness.pg_load_gate.lock().unwrap() = Some(post_apply_reload_gate.clone());
+
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| g.apply_changes(window, cx));
+        });
+        apply_gate.wait_until_entered(vcx);
+
+        // Prepare a non-disconnecting DB switch error (SQLSTATE 3D000).
+        *harness.switch_error_next.lock().unwrap() = Some(CommandError::sql(
+            Some("3D000".into()),
+            "database \"nonexistent_db\" does not exist",
+        ));
+
+        // 1. DB switch during Apply is blocked.
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(!app.request_switch_database(
+                    "conn-prof-shop-pg".into(),
+                    "nonexistent_db".into(),
+                    window,
+                    cx,
+                ));
+            });
+        });
+        assert!(!vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-shop-pg")));
+
+        // 2. Release Apply -> enters post-Apply reload (`pending_post_apply_reload == true`).
+        apply_gate.release();
+        post_apply_reload_gate.wait_until_entered(vcx);
+        assert!(vcx.update(|_, cx| {
+            !grid.read(cx).is_applying()
+                && grid.read(cx).is_pending_post_apply_reload()
+                && grid.read(cx).is_loading()
+        }));
+
+        // DB switch, disconnect, and tab close MUST stay blocked during post-Apply reload!
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(!app.request_switch_database(
+                    "conn-prof-shop-pg".into(),
+                    "nonexistent_db".into(),
+                    window,
+                    cx,
+                ));
+                assert!(!app.request_disconnect_session("conn-prof-shop-pg", cx));
+                assert!(!app.request_close_tab(&pg_tab_id, cx));
+            });
+        });
+        assert!(!vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-shop-pg")));
+        assert!(vcx.update(|_, cx| wb.read(cx).first_pg_grid().is_some()));
+
+        // Release post-Apply reload -> grid settles cleanly with committed insert cleared.
+        post_apply_reload_gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            grid.read(cx).is_loading() || grid.read(cx).is_pending_post_apply_reload()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+        assert_eq!(
+            harness
+                .apply_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // 3. When an in-flight reload is cancelled by a non-disconnecting (3D000) DB switch failure,
+        //    the grid stays in WorkbenchApp and set_db_switching(false) immediately re-triggers
+        //    reload_data while keeping edits locked until fresh rows arrive.
+        let cancelled_load_gate = AsyncGate::new();
+        *harness.pg_load_gate.lock().unwrap() = Some(cancelled_load_gate.clone());
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| g.reload_data(window, cx));
+        });
+        cancelled_load_gate.wait_until_entered(vcx);
+
+        let switch_gate = AsyncGate::new();
+        let recovery_load_gate = AsyncGate::new();
+        *harness.switch_gate.lock().unwrap() = Some(switch_gate.clone());
+        *harness.pg_load_gate.lock().unwrap() = Some(recovery_load_gate.clone());
+
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                assert!(!app.request_switch_database(
+                    "conn-prof-shop-pg".into(),
+                    "nonexistent_db".into(),
+                    window,
+                    cx,
+                ));
+            });
+        });
+        switch_gate.wait_until_entered(vcx);
+        // Release the cancelled first load while switch is in flight (must be dropped).
+        cancelled_load_gate.release();
+        cancelled_load_gate.wait_until_completed(vcx);
+
+        // Release DB switch -> returns 3D000 (disconnected: false) -> automatically triggers recovery reload!
+        switch_gate.release();
+        recovery_load_gate.wait_until_entered(vcx);
+
+        // Grid stayed in WorkbenchApp, session remained connected, and edits stay locked during recovery!
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).session_count()), 2);
+        assert!(vcx.update(|_, cx| wb.read(cx).first_pg_grid().is_some()));
+        assert!(vcx.update(|_, cx| wb.read(cx).has_error_banner()));
+        assert!(vcx.update(|_, cx| grid.read(cx).is_loading()));
+        assert!(!vcx.update(|_, cx| grid.read(cx).is_disconnected()));
+
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.add_staged_insert(window, cx);
+            });
+        });
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+
+        recovery_load_gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+        assert_eq!(
+            harness
+                .apply_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn pg_data_grid_recovery_export_includes_staged_updates_inserts_deletes_and_active_inline_edit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::ExportFormat;
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::DefaultData, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).first_pg_grid().is_none_or(|g| {
+                g.read(cx).is_loading() || g.read(cx).table_selection_config(cx).3 < 3
+            })
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grid = vcx.update(|_, cx| wb.read(cx).first_pg_grid().unwrap());
+
+        // Capture row 1's order_no before staging a delete on it so we can assert exclusion.
+        let clean_snapshot = vcx
+            .update(|_, cx| grid.read(cx).build_effective_export_table_data(cx))
+            .expect("clean snapshot must be available");
+        let deleted_row_order_no = clean_snapshot.rows[1].cells[1]
+            .clone()
+            .expect("row 1 order_no");
+
+        // Stage: update on row 0, delete on row 1, insert row (visual row 0),
+        // and an uncommitted inline edit on loaded row 2 (visual row 3 after insert).
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.set_inline_edit_text("staged-update-memo-recovery", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+
+                g.toggle_row_delete_at(1, window, cx);
+
+                g.add_staged_insert(window, cx);
+                g.set_inline_edit_text("ORD-EXPORT-INSERT-777", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+                g.begin_edit_cell(0, 2, window, cx);
+                g.set_inline_edit_text("1042", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+                g.begin_edit_cell(0, 4, window, cx);
+                g.set_inline_edit_text("88000", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+                g.begin_edit_cell(0, 5, window, cx);
+                g.set_inline_edit_text("card", window, cx);
+                assert!(g.commit_inline_edit(window, cx));
+            });
+        });
+        vcx.run_until_parked();
+
+        // Open an active uncommitted inline edit on loaded row 2 (visual row index 3 after insert).
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(3, 7, window, cx);
+                g.set_inline_edit_text("in-progress-inline-edit-memo", window, cx);
+            });
+        });
+        assert!(vcx.update(|_, cx| grid.read(cx).has_uncommitted_inline_edit(cx)));
+
+        // Disconnect unexpectedly: dirty grid survives and recovery export includes all changes.
+        vcx.update(|_, cx| {
+            wb.update(cx, |app, cx| {
+                app.handle_backend_error(
+                    Some("conn-prof-shop-pg"),
+                    CommandError::connection_closed(None, "network lost"),
+                    cx,
+                );
+            });
+        });
+        assert!(vcx.update(|_, cx| grid.read(cx).is_disconnected()));
+
+        for fmt in [
+            ExportFormat::Csv,
+            ExportFormat::Json,
+            ExportFormat::SqlInsert,
+        ] {
+            let payload = vcx
+                .update(|_, cx| grid.read(cx).prepare_export_payload(fmt, cx))
+                .expect("recovery export payload must be generated while disconnected");
+            assert!(
+                payload.content.contains("staged-update-memo-recovery"),
+                "{fmt:?} export must contain staged update"
+            );
+            assert!(
+                payload.content.contains("ORD-EXPORT-INSERT-777"),
+                "{fmt:?} export must contain staged insert"
+            );
+            assert!(
+                payload.content.contains("in-progress-inline-edit-memo"),
+                "{fmt:?} export must contain active uncommitted inline cell edit"
+            );
+            assert!(
+                !payload.content.contains(&deleted_row_order_no),
+                "{fmt:?} export must exclude staged deleted row {deleted_row_order_no}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn profile_edit_propagates_production_badge_and_accent_to_active_sessions_tabs_and_rebind_targets(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::backend::ConnectSession;
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let harness = Arc::new(TestBackendHarness::new());
+        let backend: Arc<dyn DbGateBackend> = harness.clone();
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::DefaultData, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            wb.read(cx).profiles().is_empty()
+                || wb.read(cx).first_pg_sql_editor().is_none()
+                || wb.read(cx).first_pg_grid().is_none()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Connect the non-production saved PG profile ("prof-dev-pg") and open a SQL tab + Data tab.
+        let dev_session = vcx.update(|_, cx| {
+            TokioBridge::global(cx)
+                .handle()
+                .block_on(harness.connect_saved_connection("prof-dev-pg", None, None))
+                .unwrap()
+        });
+        let dev_cid = dev_session.connection_id().to_owned();
+        assert!(!dev_session.is_production());
+
+        // Also connect and disconnect an ad-hoc PG session so we have a disconnected SQL tab
+        // listing available_pg_targets() including conn-prof-dev-pg.
+        let adhoc_session = ConnectSession::Postgres {
+            connection_id: "conn-adhoc-disc".into(),
+            profile_id: None,
+            profile_name: "AdHoc-Temp".into(),
+            is_production: false,
+            accent_hex: 0x74baff,
+            info: ConnectionInfo {
+                host: "127.0.0.1".into(),
+                port: 5432,
+                database: "postgres".into(),
+                user: "postgres".into(),
+                ssl_mode: "prefer".into(),
+                ssl_active: false,
+                server_version: "16.4".into(),
+                ssh_tunnel: None,
+                ssl_certs: None,
+            },
+            relations: vec![],
+            databases: vec!["postgres".into()],
+        };
+
+        let (_dev_sql_id, _dev_grid_id, _disc_sql_id) = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.on_session_connected(dev_session, window, cx);
+                let dev_sql_id = app.open_pg_sql_tab_for_connection(&dev_cid, window, cx);
+                let dev_grid_id = app.open_pg_table_tab_for_connection(
+                    &dev_cid, "public", "orders", "table", window, cx,
+                );
+                app.on_session_connected(adhoc_session, window, cx);
+                let disc_sql_id = app.open_pg_sql_tab_for_connection("conn-adhoc-disc", window, cx);
+                app.handle_backend_error(
+                    Some("conn-adhoc-disc"),
+                    CommandError::connection_closed(None, "disconnected"),
+                    cx,
+                );
+                (dev_sql_id, dev_grid_id, disc_sql_id)
+            })
+        });
+        vcx.run_until_parked();
+
+        // Find the exact open SQL editor for dev_cid, open PG grid for dev_cid, and disconnected SQL tab.
+        let (dev_sql, disc_sql, dev_grid) = vcx.update(|_, cx| {
+            let sqls = wb.read(cx).pg_sql_editors();
+            let dev_sql = sqls
+                .iter()
+                .find(|ed| ed.read(cx).connection_id() == dev_cid && !ed.read(cx).is_disconnected())
+                .cloned()
+                .expect("connected dev SQL tab");
+            let disc_sql = sqls
+                .iter()
+                .find(|ed| ed.read(cx).is_disconnected())
+                .cloned()
+                .expect("disconnected SQL tab");
+            let grids = wb.read(cx).pg_grids();
+            let dev_grid = grids.last().cloned().expect("dev PG data grid");
+            (dev_sql, disc_sql, dev_grid)
+        });
+
+        // Wait for dev_sql's initial query result so we also verify metadata propagation does not clear results.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| !dev_sql.read(cx).has_result()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vcx.update(|_, cx| !dev_sql.read(cx).is_production()));
+        assert!(vcx.update(|_, cx| !dev_grid.read(cx).is_production()));
+        assert!(vcx.update(|_, cx| {
+            disc_sql
+                .read(cx)
+                .available_pg_targets()
+                .iter()
+                .any(|t| t.connection_id == dev_cid && !t.is_production)
+        }));
+
+        // Locate prof-dev-pg and toggle is_production = true in ConnectModal, then save.
+        let dev_profile = vcx.update(|_, cx| {
+            wb.read(cx)
+                .profiles()
+                .iter()
+                .find(|p| p.id() == "prof-dev-pg")
+                .cloned()
+                .expect("prof-dev-pg profile")
+        });
+        assert!(!dev_profile.is_production);
+
+        let modal = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_edit_profile_modal(dev_profile, window, cx)
+            })
+        });
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.set_is_production(true, cx);
+                m.set_name("Analytics Prod", window, cx);
+                m.submit_save(window, cx);
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).connect_modal().is_some())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        // 1. Active Workbench session immediately reflects updated name, is_production, and accent_hex.
+        let (sess_name, sess_prod, sess_accent) = vcx.update(|_, cx| {
+            let s = wb
+                .read(cx)
+                .sessions()
+                .iter()
+                .find(|s| s.connection_id() == dev_cid)
+                .expect("active dev session");
+            (s.profile_name().to_owned(), s.is_production(), s.accent_hex())
+        });
+        assert_eq!(sess_name, "Analytics Prod");
+        assert!(sess_prod);
+        assert_eq!(sess_accent, 0xff8585);
+
+        // 2. Open SQL tab on dev_cid immediately shows is_production == true and updated target label
+        //    WITHOUT clearing its existing query results!
+        assert!(vcx.update(|_, cx| dev_sql.read(cx).is_production()));
+        assert!(vcx.update(|_, cx| dev_sql.read(cx).target_label().starts_with("Analytics Prod /")));
+        assert!(vcx.update(|_, cx| dev_sql.read(cx).has_result()));
+
+        // 3. Open PG Data Grid tab on dev_cid immediately shows is_production == true & updated accent.
+        assert!(vcx.update(|_, cx| dev_grid.read(cx).is_production()));
+        assert_eq!(vcx.update(|_, cx| dev_grid.read(cx).accent_hex()), 0xff8585);
+
+        // 4. Disconnected SQL tab's available_pg_targets() immediately reflects PROD badge & new label!
+        let rebind_target = vcx.update(|_, cx| {
+            disc_sql
+                .read(cx)
+                .available_pg_targets()
+                .iter()
+                .find(|t| t.connection_id == dev_cid)
+                .cloned()
+                .expect("rebind target for dev_cid")
+        });
+        assert!(rebind_target.is_production);
+        assert!(rebind_target.label.starts_with("Analytics Prod /"));
+
+        // 5. Also verify Redis profile appearance propagation to active Redis session & open Redis tab.
+        let dev_redis_session = vcx.update(|_, cx| {
+            TokioBridge::global(cx)
+                .handle()
+                .block_on(harness.connect_saved_connection("prof-dev-redis", None, None))
+                .unwrap()
+        });
+        let dev_redis_cid = dev_redis_session.connection_id().to_owned();
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.on_session_connected(dev_redis_session, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let dev_redis_view = vcx.update(|_, cx| wb.read(cx).redis_views().last().cloned().unwrap());
+        assert!(!vcx.update(|_, cx| dev_redis_view.read(cx).is_production()));
+
+        let dev_redis_profile = vcx.update(|_, cx| {
+            wb.read(cx)
+                .profiles()
+                .iter()
+                .find(|p| p.id() == "prof-dev-redis")
+                .cloned()
+                .expect("prof-dev-redis profile")
+        });
+        let modal_rd = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_edit_profile_modal(dev_redis_profile, window, cx)
+            })
+        });
+        vcx.update(|window, cx| {
+            modal_rd.update(cx, |m, cx| {
+                m.set_is_production(true, cx);
+                m.submit_save(window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).connect_modal().is_some())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .sessions()
+                .iter()
+                .find(|s| s.connection_id() == dev_redis_cid)
+                .is_some_and(|s| s.is_production() && s.accent_hex() == 0xff8585)
+        }));
+        assert!(vcx.update(|_, cx| dev_redis_view.read(cx).is_production()));
+        assert_eq!(
+            vcx.update(|_, cx| dev_redis_view.read(cx).accent_hex()),
+            0xff8585
+        );
+    }
+
+    #[gpui::test]
+    fn redis_key_selection_syncs_tab_title_and_sidebar_target_after_draft_discard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::redis_browser::PendingRedisLocalAction;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Open key A ("rate:api:checkout") in the Redis browser tab.
+        let redis_tab_id = vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| {
+                app.open_redis_browser_tab_for_connection(
+                    "conn-prof-cache-redis",
+                    Some("rate:api:checkout".into()),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let redis_view = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            redis_view.read(cx).is_loading_detail()
+                || redis_view
+                    .read(cx)
+                    .key_detail()
+                    .is_none_or(|d| d.key != "rate:api:checkout")
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            vcx.update(|_, cx| wb.read(cx).tab_title(&redis_tab_id).map(str::to_owned)),
+            Some("키 rate:api:checkout".into())
+        );
+
+        // Edit a draft on key A, then select key B ("session:user:1042") from the sidebar path.
+        vcx.update(|window, cx| {
+            redis_view.update(cx, |v, cx| {
+                v.set_string_editor_text("unsaved-draft-on-key-a", window, cx);
+            });
+            wb.update(cx, |app, cx| {
+                app.open_redis_browser_tab_for_connection(
+                    "conn-prof-cache-redis",
+                    Some("session:user:1042".into()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+
+        // Before confirming discard, tab title and sidebar target must still point to key A.
+        assert_eq!(
+            vcx.update(|_, cx| redis_view.read(cx).pending_local_action().cloned()),
+            Some(PendingRedisLocalAction::SelectKey(
+                "session:user:1042".into()
+            ))
+        );
+        assert_eq!(
+            vcx.update(|_, cx| wb.read(cx).tab_title(&redis_tab_id).map(str::to_owned)),
+            Some("키 rate:api:checkout".into())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| wb
+                .read(cx)
+                .tab_sidebar_target(&redis_tab_id)
+                .map(str::to_owned)),
+            Some("redis:conn-prof-cache-redis:rate:api:checkout".into())
+        );
+
+        // Confirm draft discard -> tab title, tab sidebar_target, and sidebar active_target
+        // must all update to key B!
+        vcx.update(|window, cx| {
+            redis_view.update(cx, |v, cx| v.confirm_pending_local_action(window, cx));
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            vcx.update(|_, cx| wb.read(cx).tab_title(&redis_tab_id).map(str::to_owned)),
+            Some("키 session:user:1042".into())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| wb
+                .read(cx)
+                .tab_sidebar_target(&redis_tab_id)
+                .map(str::to_owned)),
+            Some("redis:conn-prof-cache-redis:session:user:1042".into())
+        );
+        assert_eq!(
+            vcx.update(|_, cx| wb.read(cx).sidebar_active_target(cx)),
+            Some("redis:conn-prof-cache-redis:session:user:1042".into())
         );
     }
 }

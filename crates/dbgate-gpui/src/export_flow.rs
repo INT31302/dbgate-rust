@@ -1,7 +1,9 @@
 //! Pure-Rust export payload preparation (via `dbgate_core::export`) plus native
 //! `rfd::AsyncFileDialog` save & file-picker integration.
 
-use crate::backend::{BackendResult, ExportFormat, PgQueryResult, PgTableData};
+use crate::backend::{
+    BackendResult, ExportFormat, PgQueryResult, PgTableData, PgTableDataResponse,
+};
 use dbgate_core::{
     build_export_filename, export_pg_table_data, export_query_result, resolve_save_dialog_title,
     sanitize_export_file_name, write_utf8_text_file,
@@ -17,17 +19,29 @@ pub struct ExportPayload {
     pub content: String,
 }
 
-/// Formats a loaded PostgreSQL table page into CSV / TSV / JSON / SQL INSERT / Markdown.
-pub fn prepare_pg_table_export(data: &PgTableData, format: ExportFormat) -> ExportPayload {
-    let core_resp = data.to_core_response();
-    let content = export_pg_table_data(&core_resp, format);
-    let raw_name = build_export_filename(&format!("{}_{}", data.schema, data.name), format.extension());
+/// Formats a PostgreSQL table response (including any effective staged edits) into
+/// CSV / TSV / JSON / SQL INSERT / Markdown.
+pub fn prepare_pg_table_response_export(
+    core_resp: &PgTableDataResponse,
+    format: ExportFormat,
+) -> ExportPayload {
+    let content = export_pg_table_data(core_resp, format);
+    let raw_name = build_export_filename(
+        &format!("{}_{}", core_resp.schema, core_resp.name),
+        format.extension(),
+    );
     ExportPayload {
         default_filename: sanitize_export_file_name(&raw_name),
         extension: format.extension(),
         filter_label: format.label(),
         content,
     }
+}
+
+/// Formats a loaded PostgreSQL table page into CSV / TSV / JSON / SQL INSERT / Markdown.
+pub fn prepare_pg_table_export(data: &PgTableData, format: ExportFormat) -> ExportPayload {
+    let core_resp = data.to_core_response();
+    prepare_pg_table_response_export(&core_resp, format)
 }
 
 /// Formats a PostgreSQL SQL query result into CSV / TSV / JSON / SQL INSERT / Markdown.

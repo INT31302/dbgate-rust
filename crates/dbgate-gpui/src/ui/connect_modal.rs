@@ -593,6 +593,31 @@ impl ConnectModal {
         self.snapshot_form(cx)
     }
 
+    pub fn set_is_production(&mut self, is_production: bool, cx: &mut Context<Self>) {
+        self.is_production = is_production;
+        if is_production {
+            self.accent_hex = 0xff8585;
+        }
+        cx.notify();
+    }
+
+    pub fn set_accent_hex(&mut self, accent_hex: u32, cx: &mut Context<Self>) {
+        self.accent_hex = accent_hex;
+        cx.notify();
+    }
+
+    pub fn set_name(
+        &mut self,
+        name: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = name.into();
+        self.name_input
+            .update(cx, |input, cx| input.set_value(value, window, cx));
+        cx.notify();
+    }
+
     /// Returns `true` if any text input inside the modal currently has an active IME preedit
     /// composition (so `Escape` cancels composition rather than closing the modal).
     pub fn has_active_ime_composition(
