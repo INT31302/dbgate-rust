@@ -573,6 +573,10 @@ export const MESSAGES = {
     'redis.zsetNewScorePlaceholder': '점수 (숫자)',
     'redis.zsetInvalidScoreError': '유효한 유한 숫자를 점수로 입력해 주세요.',
     'redis.saveSuccess': '키가 업데이트되었습니다.',
+    'redis.mutateReloadFailed':
+      '변경은 서버에 적용되었으나 최신 키 정보를 다시 불러오지 못했습니다: {message} 새로고침해 주세요.',
+    'redis.mutateReloadMissing':
+      '변경은 서버에 적용되었으나 최신 키 정보를 불러오지 못했습니다. 새로고침해 주세요.',
     'redis.statsNotFound': '키를 찾을 수 없음 · {ms} ms',
     'redis.statsItemsOf': '{shown} / {total}개 항목 · {ms} ms',
     'redis.statsItemsPlus': '{shown}+개 항목 · {ms} ms',
@@ -1197,6 +1201,10 @@ export const MESSAGES = {
     'redis.zsetNewScorePlaceholder': 'Score (number)',
     'redis.zsetInvalidScoreError': 'Enter a valid finite number for score.',
     'redis.saveSuccess': 'Key updated.',
+    'redis.mutateReloadFailed':
+      'Changes were saved on Redis, but reloading the key preview failed: {message} Please refresh.',
+    'redis.mutateReloadMissing':
+      'Changes were saved on Redis, but no updated key preview was returned. Please refresh.',
     'redis.statsNotFound': 'Key not found · {ms} ms',
     'redis.statsItemsOf': '{shown} of {total} items · {ms} ms',
     'redis.statsItemsPlus': '{shown}+ items · {ms} ms',

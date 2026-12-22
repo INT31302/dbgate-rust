@@ -249,6 +249,104 @@ describe('workspaceChanges.js — Redis draft tracking, partial clear, and close
       remainingRedisDraft(dualHashTab, { op: 'hash_set', editing: true }, samplePreview),
       { hashNewField: 'k_new', hashNewValue: 'v_new' },
     );
+
+    // list_push clears both new push inputs and stale list index editing state on normal reload
+    const listTab = {
+      key: 'queue:jobs',
+      redisDraft: {
+        listNewValue: 'job-new',
+        listPushPosition: 'head',
+        editingListIndex: 0,
+        listEditValue: 'edited-zero',
+      },
+    };
+    assert.equal(
+      remainingRedisDraft(
+        listTab,
+        { op: 'list_push', value: 'job-new', position: 'head' },
+        { ttlSeconds: -1, stringValue: null },
+      ),
+      null,
+    );
+
+    // hash_delete clears inline edit state when deleting the currently edited field,
+    // without disturbing an edit on another field or a new-field draft
+    const hashDeleteTab = {
+      key: 'user:1001',
+      redisDraft: {
+        hashNewField: 'extra',
+        hashNewValue: 'val',
+        editingHashField: 'name',
+        hashEditField: 'renamed',
+        hashEditValue: '홍길동',
+      },
+    };
+    assert.deepEqual(
+      remainingRedisDraft(hashDeleteTab, { op: 'hash_delete', field: 'name' }, samplePreview),
+      { hashNewField: 'extra', hashNewValue: 'val' },
+    );
+    assert.deepEqual(
+      remainingRedisDraft(hashDeleteTab, { op: 'hash_delete', field: 'other' }, samplePreview),
+      hashDeleteTab.redisDraft,
+    );
+  });
+
+  test('remainingRedisDraft handles write-success + reload-failure (preview === null) safely', () => {
+    // 1. LPUSH write committed + reload failed -> clears listNewValue, listPushPosition, AND editingListIndex
+    const listTab = {
+      key: 'queue:jobs',
+      redisDraft: {
+        listNewValue: 'new-head',
+        listPushPosition: 'head',
+        editingListIndex: 0,
+        listEditValue: 'stale-item',
+      },
+    };
+    assert.equal(
+      remainingRedisDraft(listTab, { op: 'list_push', value: 'new-head', position: 'head' }, null),
+      null,
+    );
+
+    // 2. set_ttl write committed + reload failed -> clears ttlDraft & all positional targets,
+    //    preserves unrelated stringDraft (including intentional empty string '')
+    const ttlWithNonEmptyString = {
+      key: 'app:banner',
+      redisDraft: {
+        ttlDraft: '120',
+        stringDraft: 'unsaved text',
+        editingHashField: 'f1',
+        hashEditField: 'f2',
+        hashEditValue: 'v2',
+        editingListIndex: 1,
+        listEditValue: 'v',
+        editingZsetMember: 'm1',
+        zsetEditScore: '10',
+      },
+    };
+    const preservedText = remainingRedisDraft(ttlWithNonEmptyString, { op: 'set_ttl', ttlSeconds: 120 }, null);
+    assert.deepEqual(preservedText, { stringDraft: 'unsaved text' });
+    assert.equal(hasChanges({ type: 'redis-key', keyPreview: null, redisDraft: preservedText }), true);
+
+    const ttlWithEmptyString = {
+      key: 'app:banner',
+      redisDraft: {
+        ttlDraft: '60',
+        stringDraft: '',
+      },
+    };
+    const preservedEmpty = remainingRedisDraft(ttlWithEmptyString, { op: 'set_ttl', ttlSeconds: 60 }, null);
+    assert.deepEqual(preservedEmpty, { stringDraft: '' });
+    assert.equal(hasChanges({ type: 'redis-key', keyPreview: null, redisDraft: preservedEmpty }), true);
+
+    // 3. string_set write committed + reload failed -> clears stringDraft cleanly
+    const stringTab = {
+      key: 'app:banner',
+      redisDraft: { stringDraft: 'committed value' },
+    };
+    assert.equal(
+      remainingRedisDraft(stringTab, { op: 'string_set', value: 'committed value' }, null),
+      null,
+    );
   });
 
   test('redisSaveInput builds single unambiguous mutation inputs and rejects ambiguous/invalid drafts', () => {

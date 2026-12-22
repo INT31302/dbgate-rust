@@ -4,6 +4,7 @@ import {
   DEFAULT_PG_SQL,
   DEFAULT_REDIS_CMD,
   ERROR_KINDS,
+  applyRedisMutationOutcome,
   buildPgTableChangesInput,
   buildTreeGroups,
   canSaveGuardedTab,
@@ -34,6 +35,7 @@ import {
   resolveFkNavigationTargets,
   sanitizeErrorMessage,
   scriptMayChangeRedisDb,
+  shouldReconcileRedisDbOnConsoleError,
   sortFolders,
   sortProfiles,
   sslCertIndicators,
@@ -540,13 +542,303 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
     ]);
   });
 
-  test('scriptMayChangeRedisDb detects SELECT and RESET ignoring comments and case', () => {
+  test('scriptMayChangeRedisDb detects SELECT and RESET including adjacent quotes and escapes', () => {
     assert.equal(scriptMayChangeRedisDb('PING\nGET foo'), false);
     assert.equal(scriptMayChangeRedisDb('# SELECT 1\n// RESET\nGET bar'), false);
+    assert.equal(scriptMayChangeRedisDb('# SE"LE"CT 1\n// \'SE\'"LE"CT 1\nGET "SELECT"'), false);
     assert.equal(scriptMayChangeRedisDb('select 2\nHGETALL bad'), true);
     assert.equal(scriptMayChangeRedisDb('MULTI\n"SELECT" 1\nEXEC'), true);
+    assert.equal(scriptMayChangeRedisDb('SE"LE"CT 1\nBADCMD'), true);
+    assert.equal(scriptMayChangeRedisDb('\'SE\'"LE"CT 1\nBADCMD'), true);
+    assert.equal(scriptMayChangeRedisDb('""select 3'), true);
+    assert.equal(scriptMayChangeRedisDb('\\s\\e\\l\\e\\c\\t 1'), true);
+    assert.equal(scriptMayChangeRedisDb('"RE"S\'ET\''), true);
     assert.equal(scriptMayChangeRedisDb('  reset  '), true);
+    assert.equal(scriptMayChangeRedisDb('"SELECT 1'), false);
     assert.equal(scriptMayChangeRedisDb(''), false);
+  });
+
+  test('console error DB reconciliation queries redis_current_db for non-disconnected errors regardless of parser syntax', async () => {
+    const calls = [];
+    let serverDb = 0;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __TAURI__: {
+          core: {
+            async invoke(cmd, args) {
+              calls.push({ cmd, args });
+              if (cmd === 'redis_execute') {
+                if (args.command.includes('SE"LE"CT 1')) {
+                  serverDb = 1;
+                }
+                throw {
+                  kind: 'redis_command',
+                  code: 'ERR',
+                  message: "ERR unknown command 'BADCMD'",
+                  disconnected: false,
+                };
+              }
+              if (cmd === 'redis_current_db') {
+                return serverDb;
+              }
+              throw new Error(`unexpected command ${cmd}`);
+            },
+          },
+        },
+      },
+    });
+
+    const initialSession = {
+      id: 'conn-1',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 0, dbSize: 3 },
+      databases: [0, 1],
+      keys: [{ key: 'db0:key', keyType: 'string', ttlSeconds: null }],
+      cursor: 0,
+      hasMore: false,
+      pattern: '*',
+      typeFilter: 'all',
+      busy: '',
+      scanSeq: 1,
+      error: null,
+      sessionLost: false,
+    };
+    const initialTabs = [
+      { id: 't-console', connectionId: 'conn-1', type: 'redis-console', commandText: 'SE"LE"CT 1\nBADCMD' },
+      { id: 't-db0-clean', connectionId: 'conn-1', type: 'redis-key', db: 0, key: 'db0:key', redisDraft: null },
+      {
+        id: 't-db0-dirty',
+        connectionId: 'conn-1',
+        type: 'redis-key',
+        db: 0,
+        key: 'db0:dirty',
+        keyPreview: { key: 'db0:dirty', exists: true, keyType: 'string', stringValue: 'old' },
+        redisDraft: { stringDraft: 'new' },
+      },
+    ];
+
+    // 1. Plain BADCMD (DB stays 0): non-disconnected error still triggers redis_current_db, which is a no-op
+    try {
+      await redisExecute('conn-1', 'BADCMD', 0);
+      assert.fail('expected BADCMD to reject');
+    } catch (rawErr) {
+      const err = normalizeError(rawErr, 'redis_execute', 'redis', 'en');
+      assert.equal(shouldReconcileRedisDbOnConsoleError(err), true);
+      const queriedDb = await redisCurrentDb('conn-1');
+      assert.equal(queriedDb, 0);
+      const noop = reconcileRedisDbChange(initialSession, initialTabs, queriedDb, {
+        originConsoleTabId: 't-console',
+        hasTabChanges: hasChanges,
+      });
+      assert.equal(noop.changed, false);
+    }
+
+    // 2. Quoted SE"LE"CT 1 followed by BADCMD: server moved to DB 1; error path reconciles to DB 1
+    try {
+      await redisExecute('conn-1', 'SE"LE"CT 1\nBADCMD', 0);
+      assert.fail('expected BADCMD to reject after SE"LE"CT 1');
+    } catch (rawErr) {
+      const err = normalizeError(rawErr, 'redis_execute', 'redis', 'en');
+      assert.equal(shouldReconcileRedisDbOnConsoleError(err), true);
+      const queriedDb = await redisCurrentDb('conn-1');
+      assert.equal(queriedDb, 1);
+      const reconciled = reconcileRedisDbChange(initialSession, initialTabs, queriedDb, {
+        originConsoleTabId: 't-console',
+        hasTabChanges: hasChanges,
+      });
+      assert.equal(reconciled.changed, true);
+      assert.equal(reconciled.session.info.db, 1);
+      assert.deepEqual(
+        reconciled.workTabs.map(t => t.id),
+        ['t-console', 't-db0-dirty'],
+      );
+      assert.equal(reconciled.workTabs[1].db, 0);
+    }
+
+    // 3. Disconnected errors do not trigger redis_current_db reconciliation
+    assert.equal(
+      shouldReconcileRedisDbOnConsoleError({ kind: 'connection_closed', message: 'lost', disconnected: true }),
+      false,
+    );
+    assert.equal(shouldReconcileRedisDbOnConsoleError(null), false);
+    assert.deepEqual(
+      calls.map(c => c.cmd),
+      ['redis_execute', 'redis_current_db', 'redis_execute', 'redis_current_db'],
+    );
+  });
+
+  test('applyRedisMutationOutcome handles write-success + reload-failure without stale preview or duplicate writes', () => {
+    const owner = {
+      id: 'r-1',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 0 },
+      sessionLost: false,
+    };
+
+    // 1. LPUSH write succeeds, follow-up reload fails with NOPERM -> clears listNewValue, editingListIndex, and keyPreview
+    const listTab = {
+      id: 't-list',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 0,
+      key: 'jobs:queue',
+      keyPreview: {
+        key: 'jobs:queue',
+        exists: true,
+        keyType: 'list',
+        ttlSeconds: null,
+        rows: [['0', 'old-0']],
+      },
+      redisDraft: {
+        listNewValue: 'pushed-head',
+        listPushPosition: 'head',
+        editingListIndex: 0,
+        listEditValue: 'edited-old-0',
+      },
+      saveMessage: { op: 'list_push', at: 1 },
+      error: null,
+    };
+    const lpushInput = { op: 'list_push', key: 'jobs:queue', value: 'pushed-head', position: 'head' };
+    const lpushApplied = applyRedisMutationOutcome(
+      listTab,
+      lpushInput,
+      {
+        preview: null,
+        reloadError: {
+          kind: 'redis_command',
+          code: 'NOPERM',
+          message: "NOPERM User has no permissions to run the 'lrange' command",
+          disconnected: false,
+        },
+      },
+      { normalizeError, lang: 'en', elapsed: 14 },
+    );
+    assert.equal(lpushApplied.reloaded, false);
+    assert.equal(lpushApplied.preview, null);
+    assert.equal(lpushApplied.sessionLost, false);
+    assert.equal(lpushApplied.shouldReconcileDb, false);
+    assert.equal(lpushApplied.tabPatch.keyPreview, null);
+    assert.equal(lpushApplied.tabPatch.redisDraft, null);
+    assert.equal(lpushApplied.tabPatch.saveMessage, null);
+    assert.equal(lpushApplied.tabPatch.error.kind, 'redis_command');
+    assert.equal(lpushApplied.tabPatch.error.code, 'NOPERM');
+    assert.ok(lpushApplied.tabPatch.error.message.includes('lrange'));
+    const nextListTab = { ...listTab, ...lpushApplied.tabPatch };
+    assert.equal(hasChanges(nextListTab), false);
+    assert.equal(canSaveGuardedTab(nextListTab, owner, { op: 'list_set', index: 0, value: 'x' }), false);
+
+    // 2. set_ttl write succeeds, reload fails -> preserves unrelated stringDraft (including '') & blocks blind save
+    for (const draftValue of ['unsaved edits', '']) {
+      const strTab = {
+        id: 't-str',
+        connectionId: 'r-1',
+        type: 'redis-key',
+        db: 0,
+        key: 'app:title',
+        keyPreview: {
+          key: 'app:title',
+          exists: true,
+          keyType: 'string',
+          ttlSeconds: 300,
+          stringValue: 'original',
+        },
+        redisDraft: {
+          ttlDraft: '600',
+          stringDraft: draftValue,
+        },
+      };
+      const ttlApplied = applyRedisMutationOutcome(
+        strTab,
+        { op: 'set_ttl', key: 'app:title', ttlSeconds: 600 },
+        {
+          preview: null,
+          reloadError: {
+            kind: 'redis_command',
+            code: 'NOPERM',
+            message: 'NOPERM get blocked',
+            disconnected: false,
+          },
+        },
+        { normalizeError, lang: 'en', elapsed: 9 },
+      );
+      assert.equal(ttlApplied.reloaded, false);
+      assert.equal(ttlApplied.tabPatch.keyPreview, null);
+      assert.deepEqual(ttlApplied.tabPatch.redisDraft, { stringDraft: draftValue });
+      const nextStrTab = { ...strTab, ...ttlApplied.tabPatch };
+      assert.equal(hasChanges(nextStrTab), true);
+      assert.deepEqual(redisSaveInput(nextStrTab), {
+        op: 'string_set',
+        value: draftValue,
+        key: 'app:title',
+      });
+      // Missing keyPreview forces Review/Discard instead of blind save from close guard
+      assert.equal(canSaveGuardedTab(nextStrTab, owner, redisSaveInput(nextStrTab)), false);
+    }
+
+    // 3. string_set write succeeds, reload fails -> clears stringDraft
+    const strSetTab = {
+      id: 't-str-set',
+      connectionId: 'r-1',
+      type: 'redis-key',
+      db: 0,
+      key: 'app:title',
+      keyPreview: {
+        key: 'app:title',
+        exists: true,
+        keyType: 'string',
+        ttlSeconds: 60,
+        stringValue: 'before',
+      },
+      redisDraft: { stringDraft: 'after' },
+    };
+    const strSetApplied = applyRedisMutationOutcome(
+      strSetTab,
+      { op: 'string_set', key: 'app:title', value: 'after' },
+      {
+        preview: null,
+        reloadError: { kind: 'connection_closed', code: null, message: 'closed after SET', disconnected: true },
+      },
+      { normalizeError, lang: 'en', elapsed: 11 },
+    );
+    assert.equal(strSetApplied.reloaded, false);
+    assert.equal(strSetApplied.sessionLost, true);
+    assert.equal(strSetApplied.shouldReconcileDb, false);
+    assert.equal(strSetApplied.tabPatch.keyPreview, null);
+    assert.equal(strSetApplied.tabPatch.redisDraft, null);
+    assert.equal(hasChanges({ ...strSetTab, ...strSetApplied.tabPatch }), false);
+
+    // 4. Validation reload error requests DB reconciliation; normal reloaded outcome sets preview + saveMessage
+    const validationReload = applyRedisMutationOutcome(
+      strSetTab,
+      { op: 'string_set', key: 'app:title', value: 'after' },
+      {
+        preview: null,
+        reloadError: { kind: 'validation', code: null, message: 'db changed', disconnected: false },
+      },
+      { normalizeError, lang: 'ko', elapsed: 5 },
+    );
+    assert.equal(validationReload.sessionLost, false);
+    assert.equal(validationReload.shouldReconcileDb, true);
+
+    const updatedPreview = {
+      key: 'app:title',
+      exists: true,
+      keyType: 'string',
+      ttlSeconds: 60,
+      stringValue: 'after',
+    };
+    const normalApplied = applyRedisMutationOutcome(
+      strSetTab,
+      { op: 'string_set', key: 'app:title', value: 'after' },
+      { preview: updatedPreview, reloadError: null },
+      { normalizeError, lang: 'en', elapsed: 7, now: 12345 },
+    );
+    assert.equal(normalApplied.reloaded, true);
+    assert.equal(normalApplied.tabPatch.keyPreview, updatedPreview);
+    assert.equal(normalApplied.tabPatch.error, null);
+    assert.equal(normalApplied.tabPatch.redisDraft, null);
+    assert.deepEqual(normalApplied.tabPatch.saveMessage, { op: 'string_set', at: 12345 });
   });
 
   test('reconcileRedisDbChange updates session DB, clears stale keys/tabs, and preserves dirty key tab db binding', () => {
@@ -798,6 +1090,7 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
       type: 'redis-key',
       db: 0,
       key: 'shared:key',
+      keyPreview: { key: 'shared:key', exists: true, keyType: 'string', stringValue: 'orig0' },
       redisDraft: { stringDraft: 'db0 edit' },
     };
     const redisTabDb1 = {
@@ -806,6 +1099,7 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
       type: 'redis-key',
       db: 1,
       key: 'shared:key',
+      keyPreview: { key: 'shared:key', exists: true, keyType: 'string', stringValue: 'orig1' },
       redisDraft: { stringDraft: 'db1 edit' },
     };
     const redisConsole = { id: 'c-1', connectionId: 'r-1', type: 'redis-console' };
@@ -817,9 +1111,21 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
     assert.equal(tabDatabaseLabel({ type: 'redis-key', db: null }, redisOwnerDb1), 'db1');
     assert.equal(tabDatabaseLabel(null, { engine: 'redis', info: {} }), 'db0');
 
-    // Stale DB 0 Redis draft cannot be saved directly (forces Review/Discard); active DB 1 draft can
+    // Stale DB 0 Redis draft or missing keyPreview cannot be saved directly (forces Review/Discard); active DB 1 draft with preview can
     assert.equal(canSaveGuardedTab(redisTabDb0, redisOwnerDb1, redisSaveInput(redisTabDb0)), false);
     assert.equal(canSaveGuardedTab(redisTabDb1, redisOwnerDb1, redisSaveInput(redisTabDb1)), true);
+    assert.equal(
+      canSaveGuardedTab({ ...redisTabDb1, keyPreview: null }, redisOwnerDb1, redisSaveInput(redisTabDb1)),
+      false,
+    );
+    assert.equal(
+      canSaveGuardedTab(
+        { ...redisTabDb1, keyPreview: undefined },
+        redisOwnerDb1,
+        redisSaveInput(redisTabDb1),
+      ),
+      false,
+    );
     assert.equal(
       canSaveGuardedTab(redisTabDb1, { ...redisOwnerDb1, sessionLost: true }, redisSaveInput(redisTabDb1)),
       false,
@@ -890,6 +1196,7 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
         type: 'redis-key',
         db: 0,
         key: 'shared:key',
+        keyPreview: { key: 'shared:key', exists: true, keyType: 'string', stringValue: 'orig0' },
         redisDraft: { stringDraft: 'unsaved db0 value' },
         saveMessage: null,
         error: null,
@@ -929,6 +1236,7 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
         type: 'redis-key',
         db: 1,
         key: 'shared:key',
+        keyPreview: { key: 'shared:key', exists: true, keyType: 'string', stringValue: 'orig1' },
         redisDraft: { stringDraft: 'unsaved db1 value' },
         busy: 'load',
         error: { kind: 'connection_closed', message: 'lost' },

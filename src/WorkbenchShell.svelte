@@ -9,6 +9,7 @@
   import UpdateModal from './UpdateModal.svelte';
   import { locale, t, toggleLocale } from './i18n.js';
   import {
+    applyRedisMutationOutcome,
     buildTreeGroups,
     canSaveGuardedTab,
     computeContainerOrders,
@@ -28,7 +29,7 @@
     redisGet,
     redisMutateKey,
     redisScan,
-    scriptMayChangeRedisDb,
+    shouldReconcileRedisDbOnConsoleError,
     sortFolders,
     sortProfiles,
     tabDatabaseLabel,
@@ -36,7 +37,7 @@
 
   import { connectionColor, connectionName, loadAppearance, saveAppearance } from './connectionAppearance.js';
   import { readWorkspace, rememberWorkspace } from './workspaceRestore.js';
-  import { hasChanges, pgChanges, redisSaveInput, remainingRedisDraft } from './workspaceChanges.js';
+  import { hasChanges, pgChanges, redisSaveInput } from './workspaceChanges.js';
 
   let PgWorkbenchComp = null;
   let RedisWorkbenchComp = null;
@@ -2416,7 +2417,7 @@
       }
       if (err.disconnected && getSession(connectionId)) {
         updateSession(connectionId, { sessionLost: true });
-      } else if (!err.disconnected && (scriptMayChangeRedisDb(command) || err.kind === 'validation')) {
+      } else if (shouldReconcileRedisDbOnConsoleError(err)) {
         await reconcileRedisSessionDbFromServer(connectionId, {
           originConsoleTabId: tabId,
           rescan: true,
@@ -2499,33 +2500,41 @@
     try {
       const mutation = { ...input };
       delete mutation.editing;
-      const data = await redisMutateKey(connectionId, mutation, expectedDb);
+      const outcome = await redisMutateKey(connectionId, mutation, expectedDb);
       const latestTab = getWorkTab(tabId);
-      if (!latestTab || latestTab.connectionId !== connectionId) return true;
-      updateWorkTab(tabId, {
-        busy: '',
-        elapsed: Math.round(performance.now() - start),
-        keyPreview: data,
-        error: null,
-        redisDraft: remainingRedisDraft(latestTab, input, data),
-        saveMessage: { op: input.op, at: Date.now() },
+      const elapsed = Math.round(performance.now() - start);
+      const applied = applyRedisMutationOutcome(latestTab || tab, input, outcome, {
+        normalizeError,
+        lang: get(locale),
+        elapsed,
       });
 
-      const latestSession = getSession(connectionId);
-      if (
-        latestSession &&
-        latestSession.engine === 'redis' &&
-        latestSession.info?.db === expectedDb &&
-        Array.isArray(latestSession.keys)
-      ) {
-        const nextKeys = data.exists
-          ? latestSession.keys.map(item =>
-              item.key === data.key
-                ? { ...item, keyType: data.keyType || item.keyType, ttlSeconds: data.ttlSeconds }
-                : item
-            )
-          : latestSession.keys.filter(item => item.key !== data.key);
-        updateSession(connectionId, { keys: nextKeys });
+      if (latestTab && latestTab.connectionId === connectionId) {
+        updateWorkTab(tabId, applied.tabPatch);
+      }
+
+      if (applied.reloaded && applied.preview) {
+        const latestSession = getSession(connectionId);
+        if (
+          latestSession &&
+          latestSession.engine === 'redis' &&
+          latestSession.info?.db === expectedDb &&
+          Array.isArray(latestSession.keys)
+        ) {
+          const data = applied.preview;
+          const nextKeys = data.exists
+            ? latestSession.keys.map(item =>
+                item.key === data.key
+                  ? { ...item, keyType: data.keyType || item.keyType, ttlSeconds: data.ttlSeconds }
+                  : item
+              )
+            : latestSession.keys.filter(item => item.key !== data.key);
+          updateSession(connectionId, { keys: nextKeys });
+        }
+      } else if (applied.sessionLost && getSession(connectionId)) {
+        updateSession(connectionId, { sessionLost: true });
+      } else if (applied.shouldReconcileDb) {
+        await reconcileRedisSessionDbFromServer(connectionId, { rescan: true });
       }
       return true;
     } catch (e) {

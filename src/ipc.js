@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import { locale, t } from './i18n.js';
+import { remainingRedisDraft } from './workspaceChanges.js';
 
 export const DEFAULT_PG_SQL = 'SELECT current_database(), current_user, version();';
 export const DEFAULT_REDIS_CMD = 'PING';
@@ -259,18 +260,132 @@ export async function redisCurrentDb(connectionId) {
   return await invokeTauri('redis_current_db', { connectionId });
 }
 
+function tokenizeRedisCommandLine(line) {
+  const tokens = [];
+  let current = '';
+  let inToken = false;
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else if (quote === '"' && ch === '\\') {
+        if (i + 1 >= line.length) return null;
+        const escaped = line[++i];
+        if (escaped === 'n') current += '\n';
+        else if (escaped === 'r') current += '\r';
+        else if (escaped === 't') current += '\t';
+        else if (escaped === '"') current += '"';
+        else if (escaped === '\\') current += '\\';
+        else current += '\\' + escaped;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+    } else if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+    } else if (ch === '\\') {
+      inToken = true;
+      if (i + 1 < line.length) {
+        current += line[++i];
+      }
+    } else {
+      inToken = true;
+      current += ch;
+    }
+  }
+  if (quote !== null) return null;
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+
 export function scriptMayChangeRedisDb(script) {
   const lines = String(script || '').split(/\r?\n/);
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
-    const match = trimmed.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
-    const cmd = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').toUpperCase();
+    const tokens = tokenizeRedisCommandLine(trimmed);
+    if (!tokens || tokens.length === 0) continue;
+    const cmd = tokens[0].toUpperCase();
     if (cmd === 'SELECT' || cmd === 'RESET') {
       return true;
     }
   }
   return false;
+}
+
+export function shouldReconcileRedisDbOnConsoleError(err) {
+  return Boolean(err && !err.disconnected);
+}
+
+export function applyRedisMutationOutcome(
+  tab,
+  input,
+  outcome,
+  {
+    normalizeError: normalizeErr = normalizeError,
+    lang = get(locale),
+    elapsed = 0,
+    now = Date.now(),
+  } = {},
+) {
+  const preview = outcome?.preview ?? null;
+  const rawReloadError = outcome?.reloadError ?? null;
+  if (preview && !rawReloadError) {
+    return {
+      reloaded: true,
+      preview,
+      tabPatch: {
+        busy: '',
+        elapsed,
+        keyPreview: preview,
+        error: null,
+        redisDraft: remainingRedisDraft(tab, input, preview),
+        saveMessage: { op: input?.op, at: now },
+      },
+      reloadError: null,
+      sessionLost: false,
+      shouldReconcileDb: false,
+    };
+  }
+
+  const normalized = rawReloadError
+    ? normalizeErr(rawReloadError, 'redis_get', 'redis', lang)
+    : {
+        kind: 'redis_command',
+        code: null,
+        message: '',
+        disconnected: false,
+      };
+  const reloadError = {
+    ...normalized,
+    message: rawReloadError
+      ? t(lang, 'redis.mutateReloadFailed', { message: normalized.message })
+      : t(lang, 'redis.mutateReloadMissing'),
+  };
+  const sessionLost = Boolean(reloadError.disconnected);
+  return {
+    reloaded: false,
+    preview: null,
+    tabPatch: {
+      busy: '',
+      elapsed,
+      keyPreview: null,
+      error: reloadError,
+      redisDraft: remainingRedisDraft(tab, input, null),
+      saveMessage: null,
+    },
+    reloadError,
+    sessionLost,
+    shouldReconcileDb: !sessionLost && reloadError.kind === 'validation',
+  };
 }
 
 export function reconcileRedisDbChange(
@@ -405,7 +520,7 @@ export function canSaveGuardedTab(tab, owner, hasSaveInput) {
   return (
     Boolean(hasSaveInput) &&
     !owner.sessionLost &&
-    !(tab.type === 'redis-key' && tab.db !== owner.info?.db) &&
+    !(tab.type === 'redis-key' && (tab.db !== owner.info?.db || !tab.keyPreview)) &&
     !(tab.type === 'pg-preview' && tab.database !== owner.info?.database)
   );
 }

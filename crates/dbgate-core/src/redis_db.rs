@@ -1231,12 +1231,14 @@ impl RedisSession {
                 .get(idx * 2)
                 .map(value_to_plain_string)
                 .unwrap_or_else(|| "unknown".into());
-            let ttl_seconds = pipe_values
-                .get(idx * 2 + 1)
-                .and_then(|v| match v {
-                    Value::Int(n) if *n >= 0 => Some(*n),
-                    _ => None,
-                });
+            let ttl_raw = pipe_values.get(idx * 2 + 1).and_then(|v| match v {
+                Value::Int(n) => Some(*n),
+                _ => None,
+            });
+            if key_type == "none" || ttl_raw == Some(-2) {
+                continue;
+            }
+            let ttl_seconds = ttl_raw.filter(|n| *n >= 0);
             entries.push(RedisKeyEntry {
                 key,
                 key_type,
@@ -1270,22 +1272,10 @@ impl RedisSession {
             })
             .await?;
 
-        let ttl_seconds = if ttl_raw >= 0 { Some(ttl_raw) } else { None };
-        if key_type == "none" {
-            return Ok(RedisKeyPreview {
-                key: key.to_owned(),
-                exists: false,
-                key_type,
-                ttl_seconds: None,
-                total_length: 0,
-                truncated: false,
-                truncation_reason: None,
-                string_value: None,
-                is_binary: false,
-                columns: Vec::new(),
-                rows: Vec::new(),
-            });
+        if key_type == "none" || ttl_raw == -2 {
+            return Ok(missing_redis_key_preview(key));
         }
+        let ttl_seconds = if ttl_raw >= 0 { Some(ttl_raw) } else { None };
 
         match key_type.as_str() {
             "string" => self.preview_string(key, ttl_seconds).await,
@@ -1841,31 +1831,8 @@ impl RedisSession {
                     }
                 };
 
-                let total_length = value.len() as u64;
-                let truncated = value.len() > MAX_STRING_PREVIEW_BYTES;
-                let (preview_text, truncation_reason) = if truncated {
-                    let mut end = MAX_STRING_PREVIEW_BYTES;
-                    while end > 0 && !value.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    (value[..end].to_owned(), Some(TruncationReason::Bytes))
-                } else {
-                    (value.clone(), None)
-                };
                 return Ok(RedisMutationOutcome {
-                    preview: Some(RedisKeyPreview {
-                        key: key.clone(),
-                        exists: true,
-                        key_type: "string".into(),
-                        ttl_seconds: if ttl_raw >= 0 { Some(ttl_raw) } else { None },
-                        total_length,
-                        truncated,
-                        truncation_reason,
-                        string_value: Some(preview_text),
-                        is_binary: false,
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                    }),
+                    preview: Some(build_string_set_preview(key, value, ttl_raw)),
                     reload_error: None,
                 });
             }
@@ -2731,6 +2698,52 @@ fn format_redis_value(
             command_count,
             current_db,
         }),
+    }
+}
+
+fn missing_redis_key_preview(key: &str) -> RedisKeyPreview {
+    RedisKeyPreview {
+        key: key.to_owned(),
+        exists: false,
+        key_type: "none".into(),
+        ttl_seconds: None,
+        total_length: 0,
+        truncated: false,
+        truncation_reason: None,
+        string_value: None,
+        is_binary: false,
+        columns: Vec::new(),
+        rows: Vec::new(),
+    }
+}
+
+fn build_string_set_preview(key: &str, value: &str, ttl_raw: i64) -> RedisKeyPreview {
+    if ttl_raw == -2 {
+        return missing_redis_key_preview(key);
+    }
+    let total_length = value.len() as u64;
+    let truncated = value.len() > MAX_STRING_PREVIEW_BYTES;
+    let (preview_text, truncation_reason) = if truncated {
+        let mut end = MAX_STRING_PREVIEW_BYTES;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        (value[..end].to_owned(), Some(TruncationReason::Bytes))
+    } else {
+        (value.to_owned(), None)
+    };
+    RedisKeyPreview {
+        key: key.to_owned(),
+        exists: true,
+        key_type: "string".into(),
+        ttl_seconds: if ttl_raw >= 0 { Some(ttl_raw) } else { None },
+        total_length,
+        truncated,
+        truncation_reason,
+        string_value: Some(preview_text),
+        is_binary: false,
+        columns: Vec::new(),
+        rows: Vec::new(),
     }
 }
 
@@ -3935,6 +3948,183 @@ mod tests {
 
             drop(session);
         });
+        let _ = server.join();
+    }
+
+    #[test]
+    fn build_string_set_preview_maps_ttl_raw_values_and_truncation() {
+        let missing = build_string_set_preview("ephemeral:key", "hello", -2);
+        assert_eq!(missing.key, "ephemeral:key");
+        assert!(!missing.exists);
+        assert_eq!(missing.key_type, "none");
+        assert_eq!(missing.ttl_seconds, None);
+        assert_eq!(missing.total_length, 0);
+        assert!(!missing.truncated);
+        assert_eq!(missing.truncation_reason, None);
+        assert_eq!(missing.string_value, None);
+        assert!(!missing.is_binary);
+        assert!(missing.columns.is_empty());
+        assert!(missing.rows.is_empty());
+
+        let persistent = build_string_set_preview("persist:key", "hello", -1);
+        assert!(persistent.exists);
+        assert_eq!(persistent.key_type, "string");
+        assert_eq!(persistent.ttl_seconds, None);
+        assert_eq!(persistent.total_length, 5);
+        assert!(!persistent.truncated);
+        assert_eq!(persistent.string_value.as_deref(), Some("hello"));
+
+        let zero_ttl = build_string_set_preview("expiring:key", "now", 0);
+        assert!(zero_ttl.exists);
+        assert_eq!(zero_ttl.key_type, "string");
+        assert_eq!(zero_ttl.ttl_seconds, Some(0));
+        assert_eq!(zero_ttl.string_value.as_deref(), Some("now"));
+
+        let positive_ttl = build_string_set_preview("ttl:key", "cached", 60);
+        assert!(positive_ttl.exists);
+        assert_eq!(positive_ttl.key_type, "string");
+        assert_eq!(positive_ttl.ttl_seconds, Some(60));
+        assert_eq!(positive_ttl.string_value.as_deref(), Some("cached"));
+
+        let oversized = "x".repeat(MAX_STRING_PREVIEW_BYTES + 128);
+        let truncated_missing = build_string_set_preview("huge:expired", &oversized, -2);
+        assert!(!truncated_missing.exists);
+        assert_eq!(truncated_missing.key_type, "none");
+        assert_eq!(truncated_missing.ttl_seconds, None);
+        assert_eq!(truncated_missing.total_length, 0);
+        assert!(!truncated_missing.truncated);
+        assert_eq!(truncated_missing.truncation_reason, None);
+        assert_eq!(truncated_missing.string_value, None);
+
+        let truncated_live = build_string_set_preview("huge:live", &oversized, 45);
+        assert!(truncated_live.exists);
+        assert!(truncated_live.truncated);
+        assert_eq!(truncated_live.truncation_reason, Some(TruncationReason::Bytes));
+        assert_eq!(truncated_live.total_length, oversized.len() as u64);
+        assert_eq!(truncated_live.ttl_seconds, Some(45));
+    }
+
+    #[test]
+    fn redis_ttl_minus_two_is_handled_consistently_across_string_set_get_key_and_scan() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+            let mut header = String::new();
+            if reader.read_line(&mut header).ok()? == 0 {
+                return None;
+            }
+            let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut len_line = String::new();
+                reader.read_line(&mut len_line).ok()?;
+                let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            Some(args)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut scan_calls = 0usize;
+            while let Some(args) = read_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                let key = args.get(1).map(String::as_str).unwrap_or("");
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        scan_calls += 1;
+                        if scan_calls == 1 {
+                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                        } else {
+                            let _ = writer.write_all(
+                                b"*2\r\n$1\r\n0\r\n*2\r\n$4\r\nlive\r\n$7\r\nexpired\r\n",
+                            );
+                        }
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":2\r\n");
+                    }
+                    "TYPE" => {
+                        let _ = writer.write_all(b"+string\r\n");
+                    }
+                    "SET" => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "TTL" => {
+                        if key == "expired" || key == "raced_string" {
+                            let _ = writer.write_all(b":-2\r\n");
+                        } else {
+                            let _ = writer.write_all(b":30\r\n");
+                        }
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+
+            // 1. StringSet followed by TTL = -2 reports missing key instead of permanent key
+            let outcome = session
+                .mutate_key_with_outcome(&RedisKeyMutationInput::StringSet {
+                    key: "raced_string".into(),
+                    value: "vanished".into(),
+                    ttl_seconds: Some(1),
+                })
+                .await
+                .unwrap();
+            assert!(outcome.reload_error.is_none());
+            let preview = outcome.preview.expect("preview must be present");
+            assert!(!preview.exists);
+            assert_eq!(preview.key_type, "none");
+            assert_eq!(preview.ttl_seconds, None);
+            assert_eq!(preview.string_value, None);
+
+            // 2. get_key where TYPE returns string and pipelined TTL returns -2 reports missing key
+            let got = session.get_key("expired").await.unwrap();
+            assert!(!got.exists);
+            assert_eq!(got.key_type, "none");
+            assert_eq!(got.ttl_seconds, None);
+
+            // 3. scan skips keys whose pipelined TTL returned -2
+            let scanned = session.scan(Some("*"), Some(0), Some(50)).await.unwrap();
+            assert_eq!(scanned.keys.len(), 1);
+            assert_eq!(scanned.keys[0].key, "live");
+            assert_eq!(scanned.keys[0].ttl_seconds, Some(30));
+        });
+
         let _ = server.join();
     }
 

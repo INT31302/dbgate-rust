@@ -112,7 +112,7 @@
 
   // Key-editor drafts
   let syncedPreviewRef = null;
-  let values = initialRedisValues(null);
+  let values = { ...initialRedisValues(tab.keyPreview ?? null), ...tab.redisDraft };
   let ttlOpen = tab.redisDraft?.ttlDraft !== undefined;
 
   // Copy & export menu state
@@ -691,6 +691,23 @@
     });
   }
 
+  function clearPositionalEdits() {
+    values.editingListIndex = null;
+    values.listEditValue = '';
+    values.editingHashField = null;
+    values.hashEditField = '';
+    values.hashEditValue = '';
+    values.editingZsetMember = null;
+    values.zsetEditScore = '';
+  }
+
+  function resetDraft() {
+    values = initialRedisValues(keyPreview);
+    if (!keyPreview) {
+      onUpdateTab(tabId, { redisDraft: null });
+    }
+  }
+
   // Redis key mutations
   async function saveTtl() {
     if (!keyPreview?.exists || keyMutateDisabled) return;
@@ -700,17 +717,33 @@
       setValidationError('redis.ttlInvalidError');
       return;
     }
-    if (await onMutateKey(tabId, { op: 'set_ttl', key: keyPreview.key, ttlSeconds: parsed })) ttlOpen = false;
+    if (await onMutateKey(tabId, { op: 'set_ttl', key: keyPreview.key, ttlSeconds: parsed })) {
+      ttlOpen = false;
+      if (!keyPreview) {
+        values.ttlDraft = '';
+        clearPositionalEdits();
+      }
+    }
   }
 
   async function persistTtl() {
     if (!keyPreview?.exists || keyMutateDisabled) return;
-    if (await onMutateKey(tabId, { op: 'set_ttl', key: keyPreview.key, ttlSeconds: -1 })) ttlOpen = false;
+    if (await onMutateKey(tabId, { op: 'set_ttl', key: keyPreview.key, ttlSeconds: -1 })) {
+      ttlOpen = false;
+      if (!keyPreview) {
+        values.ttlDraft = '';
+        clearPositionalEdits();
+      }
+    }
   }
 
   async function saveStringValue() {
     if (!keyPreview?.exists || isStringReadOnly || keyMutateDisabled) return;
-    await onMutateKey(tabId, { op: 'string_set', key: keyPreview.key, value: values.stringDraft });
+    const ok = await onMutateKey(tabId, { op: 'string_set', key: keyPreview.key, value: values.stringDraft });
+    if (ok && !keyPreview) {
+      values.stringDraft = '';
+      clearPositionalEdits();
+    }
   }
 
   async function addHashField() {
@@ -724,6 +757,7 @@
     if (ok) {
       values.hashNewField = '';
       values.hashNewValue = '';
+      if (!keyPreview) clearPositionalEdits();
     }
   }
 
@@ -745,12 +779,23 @@
     });
     if (ok) {
       values.editingHashField = null;
+      values.hashEditField = '';
+      values.hashEditValue = '';
+      if (!keyPreview) clearPositionalEdits();
     }
   }
 
   async function deleteHashField(field) {
     if (!keyPreview?.exists || keyMutateDisabled) return;
-    await onMutateKey(tabId, { op: 'hash_delete', key: keyPreview.key, field });
+    const ok = await onMutateKey(tabId, { op: 'hash_delete', key: keyPreview.key, field });
+    if (ok) {
+      if (values.editingHashField === field) {
+        values.editingHashField = null;
+        values.hashEditField = '';
+        values.hashEditValue = '';
+      }
+      if (!keyPreview) clearPositionalEdits();
+    }
   }
 
   async function pushListValue() {
@@ -763,6 +808,9 @@
     });
     if (ok) {
       values.listNewValue = '';
+      values.editingListIndex = null;
+      values.listEditValue = '';
+      if (!keyPreview) clearPositionalEdits();
     }
   }
 
@@ -781,6 +829,8 @@
     });
     if (ok) {
       values.editingListIndex = null;
+      values.listEditValue = '';
+      if (!keyPreview) clearPositionalEdits();
     }
   }
 
@@ -793,12 +843,14 @@
     });
     if (ok) {
       values.setNewMember = '';
+      if (!keyPreview) clearPositionalEdits();
     }
   }
 
   async function removeSetMember(member) {
     if (!keyPreview?.exists || keyMutateDisabled) return;
-    await onMutateKey(tabId, { op: 'set_remove', key: keyPreview.key, member });
+    const ok = await onMutateKey(tabId, { op: 'set_remove', key: keyPreview.key, member });
+    if (ok && !keyPreview) clearPositionalEdits();
   }
 
   async function addZsetMember() {
@@ -818,6 +870,7 @@
     if (ok) {
       values.zsetNewMember = '';
       values.zsetNewScore = '';
+      if (!keyPreview) clearPositionalEdits();
     }
   }
 
@@ -843,12 +896,21 @@
     });
     if (ok) {
       values.editingZsetMember = null;
+      values.zsetEditScore = '';
+      if (!keyPreview) clearPositionalEdits();
     }
   }
 
   async function removeZsetMember(member) {
     if (!keyPreview?.exists || keyMutateDisabled) return;
-    await onMutateKey(tabId, { op: 'zset_remove', key: keyPreview.key, member });
+    const ok = await onMutateKey(tabId, { op: 'zset_remove', key: keyPreview.key, member });
+    if (ok) {
+      if (values.editingZsetMember === member) {
+        values.editingZsetMember = null;
+        values.zsetEditScore = '';
+      }
+      if (!keyPreview) clearPositionalEdits();
+    }
   }
 </script>
 
@@ -926,7 +988,7 @@
             type="button"
             disabled={Boolean(activeBusy)}
             data-testid="RedisWorkbench_resetDraft"
-            on:click={() => (values = initialRedisValues(keyPreview))}>{t(lang, 'pg.discardChanges')}</button
+            on:click={resetDraft}>{t(lang, 'pg.discardChanges')}</button
           >
         {/if}
         {#if canExportKey}

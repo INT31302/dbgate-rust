@@ -48,19 +48,46 @@ export function redisChanges(values, preview) {
   return Object.keys(changes).length ? changes : null;
 }
 
+const STALE_REDIS_POSITIONAL_KEYS = [
+  'editingListIndex',
+  'listEditValue',
+  'editingHashField',
+  'hashEditField',
+  'hashEditValue',
+  'editingZsetMember',
+  'zsetEditScore',
+];
+
 export function remainingRedisDraft(tab, input, preview) {
-  if (!tab.redisDraft) return null;
+  if (!tab?.redisDraft) return null;
   const draft = { ...tab.redisDraft };
   const clear = {
     string_set: ['stringDraft'],
     set_ttl: ['ttlDraft'],
-    hash_set: input.editing ? ['editingHashField', 'hashEditField', 'hashEditValue'] : ['hashNewField', 'hashNewValue'],
+    hash_set: input?.editing
+      ? ['editingHashField', 'hashEditField', 'hashEditValue']
+      : ['hashNewField', 'hashNewValue'],
     list_set: ['editingListIndex', 'listEditValue'],
-    list_push: ['listNewValue', 'listPushPosition'],
+    list_push: ['listNewValue', 'listPushPosition', 'editingListIndex', 'listEditValue'],
     set_add: ['setNewMember'],
-    zset_add: input.editing ? ['editingZsetMember', 'zsetEditScore'] : ['zsetNewMember', 'zsetNewScore'],
+    zset_add: input?.editing
+      ? ['editingZsetMember', 'zsetEditScore']
+      : ['zsetNewMember', 'zsetNewScore'],
   };
-  for (const key of clear[input.op] || []) delete draft[key];
+  for (const key of clear[input?.op] || []) delete draft[key];
+  if (input?.op === 'hash_delete' && draft.editingHashField === input.field) {
+    delete draft.editingHashField;
+    delete draft.hashEditField;
+    delete draft.hashEditValue;
+  }
+  if (input?.op === 'zset_remove' && draft.editingZsetMember === input.member) {
+    delete draft.editingZsetMember;
+    delete draft.zsetEditScore;
+  }
+  if (preview === null || preview === undefined) {
+    for (const key of STALE_REDIS_POSITIONAL_KEYS) delete draft[key];
+    return Object.keys(draft).length ? draft : null;
+  }
   return redisChanges({ ...initialRedisValues(preview), ...draft }, preview);
 }
 

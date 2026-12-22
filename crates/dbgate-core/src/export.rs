@@ -57,6 +57,8 @@ pub struct SqlInsertOptions {
     pub column_types: Vec<String>,
     #[serde(default)]
     pub overriding_system_value: bool,
+    #[serde(default)]
+    pub identity_columns: Vec<String>,
 }
 
 /// Tri-state cell representation for tabular exports that must distinguish an explicit
@@ -80,20 +82,26 @@ fn sql_insert_column_indices(table: &PgTableDataResponse) -> Vec<usize> {
 
 impl SqlInsertOptions {
     /// Builds `SqlInsertOptions` directly from a `PgTableDataResponse` (schema, table,
-    /// non-generated PG type names, and `OVERRIDING SYSTEM VALUE` when any non-generated
-    /// identity column is included).
+    /// non-generated PG type names, non-generated identity column names, and
+    /// `OVERRIDING SYSTEM VALUE` when any non-generated identity column is included).
     pub fn from_pg_table(table: &PgTableDataResponse) -> Self {
         let kept = sql_insert_column_indices(table);
         let column_types = kept
             .iter()
             .map(|&idx| table.columns[idx].type_name.clone())
             .collect();
-        let overriding_system_value = kept.iter().any(|&idx| table.columns[idx].is_identity);
+        let identity_columns: Vec<String> = kept
+            .iter()
+            .filter(|&&idx| table.columns[idx].is_identity)
+            .map(|&idx| table.columns[idx].name.clone())
+            .collect();
+        let overriding_system_value = !identity_columns.is_empty();
         Self {
             schema: Some(table.schema.clone()),
             table: Some(table.name.clone()),
             column_types,
             overriding_system_value,
+            identity_columns,
         }
     }
 }
@@ -540,10 +548,49 @@ fn resolve_sql_target(options: &SqlInsertOptions) -> String {
     }
 }
 
+fn escape_sql_string_literal(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn format_identity_setval_sql(target: &str, col_name: &str) -> String {
+    let target_lit = escape_sql_string_literal(target);
+    let col_lit = escape_sql_string_literal(col_name);
+    let quoted_col = quote_sql_ident(col_name);
+    format!(
+        "SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), (SELECT MAX({quoted_col}) FROM {target}), true) WHERE (SELECT MAX({quoted_col}) FROM {target}) IS NOT NULL AND pg_get_serial_sequence('{target_lit}', '{col_lit}') IS NOT NULL;"
+    )
+}
+
+fn matching_identity_columns<'a>(
+    safe_cols: &'a [String],
+    options: &SqlInsertOptions,
+) -> Vec<(usize, &'a str)> {
+    if options.identity_columns.is_empty() {
+        return Vec::new();
+    }
+    let identity_set: HashSet<&str> = options
+        .identity_columns
+        .iter()
+        .map(String::as_str)
+        .collect();
+    safe_cols
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, col)| {
+            identity_set
+                .contains(col.as_str())
+                .then_some((idx, col.as_str()))
+        })
+        .collect()
+}
+
 /// Formats tabular rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements.
 ///
 /// Fixes pre-GPUI finding **F-06**: duplicate and empty column names (e.g. from JOIN queries)
 /// are disambiguated via [`disambiguate_columns`] so emitted SQL never repeats a column name.
+/// When `options.identity_columns` contains included identity columns with explicit values, emits
+/// a trailing `SELECT setval(...)` statement per identity column so subsequent auto-generated
+/// inserts advance past the restored maximum value.
 pub fn format_sql_insert(
     columns: &[String],
     rows: &[Vec<Option<String>>],
@@ -566,7 +613,8 @@ pub fn format_sql_insert(
         ""
     };
 
-    rows.iter()
+    let mut stmts: Vec<String> = rows
+        .iter()
         .map(|row| {
             let values = (0..safe_cols.len())
                 .map(|idx| {
@@ -578,12 +626,28 @@ pub fn format_sql_insert(
                 .join(", ");
             format!("INSERT INTO {target} ({col_list}){overriding} VALUES ({values});")
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+
+    for (idx, col_name) in matching_identity_columns(&safe_cols, options) {
+        if rows
+            .iter()
+            .any(|row| row.get(idx).and_then(|c| c.as_deref()).is_some())
+        {
+            stmts.push(format_identity_setval_sql(&target, col_name));
+        }
+    }
+
+    stmts.join("\n")
 }
 
 /// Formats tri-state [`SqlExportCell`] rows as PostgreSQL `INSERT INTO ... VALUES (...);`
 /// statements, preserving the distinction between literal values, `NULL`, and unquoted `DEFAULT`.
+///
+/// When `options.identity_columns` matches included columns and at least one row supplies an
+/// explicit identity value, emits explicit-identity rows first (in relative order), synchronizes
+/// each affected identity sequence via `SELECT setval(pg_get_serial_sequence(...), ...)`, and
+/// then emits any remaining `DEFAULT`-identity rows (in relative order) so generated keys never
+/// collide with restored explicit IDs.
 pub fn format_sql_insert_cells(
     columns: &[String],
     rows: &[Vec<SqlExportCell>],
@@ -606,25 +670,69 @@ pub fn format_sql_insert_cells(
         ""
     };
 
-    rows.iter()
-        .map(|row| {
-            let values = (0..safe_cols.len())
-                .map(|idx| {
-                    let col_type = options.column_types.get(idx).map(String::as_str);
-                    match row.get(idx) {
-                        Some(SqlExportCell::Value(s)) => {
-                            format_sql_str_value(Some(s.as_str()), col_type)
-                        }
-                        Some(SqlExportCell::Default) => "DEFAULT".to_owned(),
-                        Some(SqlExportCell::Null) | None => "NULL".to_owned(),
+    let render_row = |row: &[SqlExportCell]| -> String {
+        let values = (0..safe_cols.len())
+            .map(|idx| {
+                let col_type = options.column_types.get(idx).map(String::as_str);
+                match row.get(idx) {
+                    Some(SqlExportCell::Value(s)) => {
+                        format_sql_str_value(Some(s.as_str()), col_type)
                     }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("INSERT INTO {target} ({col_list}){overriding} VALUES ({values});")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+                    Some(SqlExportCell::Default) => "DEFAULT".to_owned(),
+                    Some(SqlExportCell::Null) | None => "NULL".to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("INSERT INTO {target} ({col_list}){overriding} VALUES ({values});")
+    };
+
+    let identity_cols = matching_identity_columns(&safe_cols, options);
+    if identity_cols.is_empty() {
+        return rows
+            .iter()
+            .map(|r| render_row(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let mut explicit_rows: Vec<&[SqlExportCell]> = Vec::new();
+    let mut default_rows: Vec<&[SqlExportCell]> = Vec::new();
+    for row in rows {
+        let has_explicit_identity = identity_cols
+            .iter()
+            .any(|&(idx, _)| matches!(row.get(idx), Some(SqlExportCell::Value(_))));
+        if has_explicit_identity {
+            explicit_rows.push(row.as_slice());
+        } else {
+            default_rows.push(row.as_slice());
+        }
+    }
+
+    if explicit_rows.is_empty() {
+        return rows
+            .iter()
+            .map(|r| render_row(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let mut stmts: Vec<String> = Vec::with_capacity(rows.len() + identity_cols.len());
+    for row in &explicit_rows {
+        stmts.push(render_row(row));
+    }
+    for (idx, col_name) in &identity_cols {
+        if explicit_rows
+            .iter()
+            .any(|row| matches!(row.get(*idx), Some(SqlExportCell::Value(_))))
+        {
+            stmts.push(format_identity_setval_sql(&target, col_name));
+        }
+    }
+    for row in &default_rows {
+        stmts.push(render_row(row));
+    }
+    stmts.join("\n")
 }
 
 /// Formats tabular `serde_json::Value` rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements,
@@ -651,7 +759,8 @@ pub fn format_sql_insert_values(
         ""
     };
 
-    rows.iter()
+    let mut stmts: Vec<String> = rows
+        .iter()
         .map(|row| {
             let values = (0..safe_cols.len())
                 .map(|idx| {
@@ -663,8 +772,18 @@ pub fn format_sql_insert_values(
                 .join(", ");
             format!("INSERT INTO {target} ({col_list}){overriding} VALUES ({values});")
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+
+    for (idx, col_name) in matching_identity_columns(&safe_cols, options) {
+        if rows
+            .iter()
+            .any(|row| !matches!(row.get(idx), None | Some(serde_json::Value::Null)))
+        {
+            stmts.push(format_identity_setval_sql(&target, col_name));
+        }
+    }
+
+    stmts.join("\n")
 }
 
 fn push_escaped_markdown_cell(out: &mut String, value: Option<&str>) {
@@ -801,15 +920,7 @@ pub fn export_query_result(
 pub fn export_pg_table_data(table: &PgTableDataResponse, format: ExportFormat) -> String {
     if format == ExportFormat::SqlInsert {
         let kept = sql_insert_column_indices(table);
-        let sql_opts = SqlInsertOptions {
-            schema: Some(table.schema.clone()),
-            table: Some(table.name.clone()),
-            column_types: kept
-                .iter()
-                .map(|&idx| table.columns[idx].type_name.clone())
-                .collect(),
-            overriding_system_value: kept.iter().any(|&idx| table.columns[idx].is_identity),
-        };
+        let sql_opts = SqlInsertOptions::from_pg_table(table);
         if kept.is_empty() {
             if table.rows.is_empty() {
                 return String::new();
@@ -1091,6 +1202,7 @@ mod tests {
                 "text",
             ]),
             overriding_system_value: false,
+            ..Default::default()
         };
 
         let sql = format_sql_insert(
@@ -1156,6 +1268,7 @@ mod tests {
                     table: Some("my\"tbl".into()),
                     column_types: vec![],
                     overriding_system_value: false,
+                    ..Default::default()
                 }
             ),
             "INSERT INTO \"my\"\"tbl\" (\"x\") VALUES ('1');"
@@ -1170,6 +1283,7 @@ mod tests {
                 table: None,
                 column_types: cols(&["int4", "text", "int4", "text"]),
                 overriding_system_value: false,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -1400,14 +1514,17 @@ mod tests {
         let opts = SqlInsertOptions::from_pg_table(&table);
         assert_eq!(opts.column_types, cols(&["integer", "text", "numeric(12,2)", "boolean"]));
         assert!(opts.overriding_system_value);
+        assert_eq!(opts.identity_columns, cols(&["id"]));
 
-        // SQL INSERT excludes generated columns, keeps type/cell alignment, and adds OVERRIDING SYSTEM VALUE
+        // SQL INSERT excludes generated columns, keeps type/cell alignment, adds OVERRIDING SYSTEM VALUE,
+        // and appends sequence synchronization after explicit identity inserts.
         let sql = export_pg_table_data(&table, ExportFormat::SqlInsert);
         assert_eq!(
             sql,
             [
                 "INSERT INTO \"public\".\"order items\" (\"id\", \"sku\", \"amount\", \"active\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-1', 120.50, TRUE);",
                 "INSERT INTO \"public\".\"order items\" (\"id\", \"sku\", \"amount\", \"active\") OVERRIDING SYSTEM VALUE VALUES (20, 'sku-2', NULL, FALSE);",
+                "SELECT setval(pg_get_serial_sequence('\"public\".\"order items\"', 'id'), (SELECT MAX(\"id\") FROM \"public\".\"order items\"), true) WHERE (SELECT MAX(\"id\") FROM \"public\".\"order items\") IS NOT NULL AND pg_get_serial_sequence('\"public\".\"order items\"', 'id') IS NOT NULL;",
             ]
             .join("\n")
         );
@@ -1423,6 +1540,7 @@ mod tests {
                 table: Some("items".into()),
                 column_types: cols(&["integer", "text"]),
                 overriding_system_value: true,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -1470,7 +1588,7 @@ mod tests {
         all_generated.rows.clear();
         assert_eq!(export_pg_table_data(&all_generated, ExportFormat::SqlInsert), "");
 
-        // Deserializing SqlInsertOptions without overridingSystemValue defaults to false
+        // Deserializing SqlInsertOptions without overridingSystemValue/identityColumns defaults safely
         let deserialized: SqlInsertOptions = serde_json::from_value(serde_json::json!({
             "schema": "public",
             "table": "items",
@@ -1478,6 +1596,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!deserialized.overriding_system_value);
+        assert!(deserialized.identity_columns.is_empty());
     }
 
     #[test]
@@ -1516,6 +1635,7 @@ mod tests {
                 table: Some("orders".into()),
                 column_types: cols(&["integer", "text", "text", "boolean"]),
                 overriding_system_value: true,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -1589,6 +1709,7 @@ mod tests {
             sql,
             [
                 "INSERT INTO \"public\".\"staged items\" (\"id\", \"sku\", \"status\", \"note\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-a', 'active', NULL);",
+                "SELECT setval(pg_get_serial_sequence('\"public\".\"staged items\"', 'id'), (SELECT MAX(\"id\") FROM \"public\".\"staged items\"), true) WHERE (SELECT MAX(\"id\") FROM \"public\".\"staged items\") IS NOT NULL AND pg_get_serial_sequence('\"public\".\"staged items\"', 'id') IS NOT NULL;",
                 "INSERT INTO \"public\".\"staged items\" (\"id\", \"sku\", \"status\", \"note\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'sku-b', DEFAULT, 'DEFAULT');",
             ]
             .join("\n")
@@ -1657,6 +1778,154 @@ mod tests {
         assert_eq!(
             export_pg_table_cells(&all_gen, &[], ExportFormat::SqlInsert),
             ""
+        );
+    }
+
+    #[test]
+    fn format_sql_insert_synchronizes_identity_sequences_across_explicit_mixed_and_default_rows() {
+        let base_opts = SqlInsertOptions {
+            schema: Some("public".into()),
+            table: Some("items".into()),
+            column_types: cols(&["integer", "text"]),
+            overriding_system_value: true,
+            identity_columns: cols(&["id"]),
+        };
+        let expected_setval = "SELECT setval(pg_get_serial_sequence('\"public\".\"items\"', 'id'), (SELECT MAX(\"id\") FROM \"public\".\"items\"), true) WHERE (SELECT MAX(\"id\") FROM \"public\".\"items\") IS NOT NULL AND pg_get_serial_sequence('\"public\".\"items\"', 'id') IS NOT NULL;";
+
+        // 1. Explicit id=1 followed by DEFAULT row -> explicit insert, then setval, then DEFAULT insert
+        let explicit_then_default = format_sql_insert_cells(
+            &cols(&["id", "sku"]),
+            &[
+                vec![SqlExportCell::Value("1".into()), SqlExportCell::Value("a".into())],
+                vec![SqlExportCell::Default, SqlExportCell::Value("b".into())],
+            ],
+            &base_opts,
+        );
+        assert_eq!(
+            explicit_then_default,
+            [
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'a');",
+                expected_setval,
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'b');",
+            ]
+            .join("\n")
+        );
+
+        // 2. Mixed order: DEFAULT before explicit rows -> explicit rows emitted first in relative order,
+        //    followed by setval, followed by DEFAULT rows in relative order
+        let mixed_order = format_sql_insert_cells(
+            &cols(&["id", "sku"]),
+            &[
+                vec![SqlExportCell::Default, SqlExportCell::Value("def-1".into())],
+                vec![SqlExportCell::Value("5".into()), SqlExportCell::Value("exp-5".into())],
+                vec![SqlExportCell::Default, SqlExportCell::Value("def-2".into())],
+                vec![SqlExportCell::Value("1".into()), SqlExportCell::Value("exp-1".into())],
+            ],
+            &base_opts,
+        );
+        assert_eq!(
+            mixed_order,
+            [
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (5, 'exp-5');",
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'exp-1');",
+                expected_setval,
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'def-1');",
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'def-2');",
+            ]
+            .join("\n")
+        );
+
+        // 3. Explicit-only rows -> trailing setval so subsequent auto-generated INSERTs do not collide
+        let explicit_only_cells = format_sql_insert_cells(
+            &cols(&["id", "sku"]),
+            &[vec![
+                SqlExportCell::Value("1".into()),
+                SqlExportCell::Value("only".into()),
+            ]],
+            &base_opts,
+        );
+        assert_eq!(
+            explicit_only_cells,
+            [
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'only');",
+                expected_setval,
+            ]
+            .join("\n")
+        );
+        let explicit_only_plain = format_sql_insert(
+            &cols(&["id", "sku"]),
+            &[row(&[Some("1"), Some("only")])],
+            &base_opts,
+        );
+        assert_eq!(explicit_only_plain, explicit_only_cells);
+
+        // 4. All-DEFAULT rows -> no unnecessary setval emitted
+        let all_default = format_sql_insert_cells(
+            &cols(&["id", "sku"]),
+            &[
+                vec![SqlExportCell::Default, SqlExportCell::Value("d1".into())],
+                vec![SqlExportCell::Default, SqlExportCell::Value("d2".into())],
+            ],
+            &base_opts,
+        );
+        assert_eq!(
+            all_default,
+            [
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'd1');",
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'd2');",
+            ]
+            .join("\n")
+        );
+        assert!(!all_default.contains("setval"));
+
+        // 5. Non-identity table -> row order preserved and no setval emitted
+        let non_identity = format_sql_insert_cells(
+            &cols(&["id", "sku"]),
+            &[
+                vec![SqlExportCell::Default, SqlExportCell::Value("first".into())],
+                vec![SqlExportCell::Value("1".into()), SqlExportCell::Value("second".into())],
+            ],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("items".into()),
+                column_types: cols(&["integer", "text"]),
+                overriding_system_value: false,
+                identity_columns: vec![],
+            },
+        );
+        assert_eq!(
+            non_identity,
+            [
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") VALUES (DEFAULT, 'first');",
+                "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") VALUES (1, 'second');",
+            ]
+            .join("\n")
+        );
+        assert!(!non_identity.contains("setval"));
+
+        // 6. Special single and double quotes in schema, table, and identity column name
+        let quoted_sql = format_sql_insert_cells(
+            &cols(&["id'col\"1", "sku"]),
+            &[
+                vec![SqlExportCell::Value("1".into()), SqlExportCell::Value("a".into())],
+                vec![SqlExportCell::Default, SqlExportCell::Value("b".into())],
+            ],
+            &SqlInsertOptions {
+                schema: Some("o'brien".into()),
+                table: Some("a\"b'c".into()),
+                column_types: cols(&["integer", "text"]),
+                overriding_system_value: true,
+                identity_columns: cols(&["id'col\"1"]),
+            },
+        );
+        assert_eq!(
+            quoted_sql,
+            [
+                "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'a');",
+                "SELECT setval(pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1'), (SELECT MAX(\"id'col\"\"1\") FROM \"o'brien\".\"a\"\"b'c\"), true) WHERE (SELECT MAX(\"id'col\"\"1\") FROM \"o'brien\".\"a\"\"b'c\") IS NOT NULL AND pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1') IS NOT NULL;",
+                "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'b');",
+            ]
+            .join("\n")
         );
     }
 }

@@ -14,7 +14,8 @@ use dbgate_core::profiles::{
     SavedConnectionFolder, SavedConnectionProfile, SavedWorkspaceLayout,
 };
 use dbgate_core::redis_db::{
-    RedisCommandResult, RedisKeyMutationInput, RedisKeyPreview, RedisScanResponse,
+    RedisCommandResult, RedisKeyMutationInput, RedisKeyPreview, RedisMutationOutcome,
+    RedisScanResponse,
 };
 use dbgate_core::service::{
     normalize_export_extension, resolve_save_dialog_title, sanitize_export_file_name,
@@ -205,9 +206,9 @@ async fn redis_mutate_key_command(
     connection_id: String,
     input: RedisKeyMutationInput,
     expected_db: Option<i64>,
-) -> Result<RedisKeyPreview, CommandError> {
+) -> Result<RedisMutationOutcome, CommandError> {
     service
-        .redis_mutate_key_in_db(&connection_id, expected_db, input)
+        .redis_mutate_key_outcome_in_db(&connection_id, expected_db, input)
         .await
 }
 
@@ -306,7 +307,7 @@ async fn redis_mutate_key(
     input: RedisKeyMutationInput,
     expected_db: Option<i64>,
     service: State<'_, DbGateService>,
-) -> Result<RedisKeyPreview, CommandError> {
+) -> Result<RedisMutationOutcome, CommandError> {
     redis_mutate_key_command(&service, connection_id, input, expected_db).await
 }
 
@@ -699,7 +700,17 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(mutate_ok.string_value.as_deref(), Some("v2"));
+            assert!(mutate_ok.reload_error.is_none());
+            assert_eq!(
+                mutate_ok
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.string_value.as_deref()),
+                Some("v2")
+            );
+            let serialized_ok = serde_json::to_value(&mutate_ok).unwrap();
+            assert_eq!(serialized_ok["preview"]["stringValue"], "v2");
+            assert!(serialized_ok["reloadError"].is_null());
 
             let exec_compat =
                 redis_execute_command(&service, conn_id.clone(), "PING".into(), None)
@@ -707,6 +718,178 @@ mod tests {
                     .unwrap();
             assert_eq!(exec_compat.formatted, "PONG");
             assert_eq!(exec_compat.current_db, 1);
+
+            service.disconnect(&conn_id).await.unwrap();
+        });
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn tauri_redis_mutate_key_returns_outcome_preserving_write_success_on_reload_error() {
+        use dbgate_core::redis_db::{RedisConnectInput, RedisListPushPosition};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+            let mut header = String::new();
+            if reader.read_line(&mut header).ok()? == 0 {
+                return None;
+            }
+            let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut len_line = String::new();
+                reader.read_line(&mut len_line).ok()?;
+                let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            Some(args)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            while let Some(args) = read_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                let key = args.get(1).map(String::as_str).unwrap_or("");
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":0\r\n");
+                    }
+                    "LPUSH" => {
+                        if key == "write_fail_list" {
+                            let _ = writer.write_all(
+                                b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                            );
+                        } else {
+                            let _ = writer.write_all(b":2\r\n");
+                        }
+                    }
+                    "TYPE" => {
+                        if key == "reload_fail_list" {
+                            let _ = writer.write_all(
+                                b"-NOPERM User has no permissions to run the 'type' command\r\n",
+                            );
+                        } else {
+                            let _ = writer.write_all(b"+list\r\n");
+                        }
+                    }
+                    "TTL" => {
+                        let _ = writer.write_all(b":-1\r\n");
+                    }
+                    "LLEN" => {
+                        let _ = writer.write_all(b":2\r\n");
+                    }
+                    "LRANGE" => {
+                        let _ = writer.write_all(b"*2\r\n$3\r\nnew\r\n$3\r\nold\r\n");
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        tauri::async_runtime::block_on(async {
+            let service = DbGateService::new(None);
+            let connected = service
+                .connect(&ConnectInput::Redis(RedisConnectInput::Params {
+                    host: "127.0.0.1".into(),
+                    port: Some(port),
+                    db: Some(0),
+                    username: None,
+                    password: None,
+                    tls: Some(false),
+                    tls_verify: None,
+                    ssl_certs: None,
+                    ssh_tunnel: None,
+                }))
+                .await
+                .unwrap();
+            let conn_id = match connected {
+                ConnectResponse::Redis { connection_id, .. } => connection_id,
+                ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
+            };
+
+            // 1. Write succeeds (LPUSH :2) + follow-up reload fails (-NOPERM) -> Ok(RedisMutationOutcome)
+            let reload_failed = redis_mutate_key_command(
+                &service,
+                conn_id.clone(),
+                RedisKeyMutationInput::ListPush {
+                    key: "reload_fail_list".into(),
+                    value: "new".into(),
+                    position: Some(RedisListPushPosition::Head),
+                },
+                Some(0),
+            )
+            .await
+            .unwrap();
+            assert!(reload_failed.preview.is_none());
+            let reload_err = reload_failed
+                .reload_error
+                .as_ref()
+                .expect("reload_error should be set when follow-up get_key fails");
+            assert_eq!(reload_err.kind, ErrorKind::RedisCommand);
+            assert_eq!(reload_err.code.as_deref(), Some("NOPERM"));
+            assert!(!reload_err.disconnected);
+            let serialized_reload_err = serde_json::to_value(&reload_failed).unwrap();
+            assert!(serialized_reload_err["preview"].is_null());
+            assert_eq!(serialized_reload_err["reloadError"]["kind"], "redis_command");
+            assert_eq!(serialized_reload_err["reloadError"]["code"], "NOPERM");
+            assert_eq!(serialized_reload_err["reloadError"]["disconnected"], false);
+
+            // 2. Write itself fails (-WRONGTYPE) -> Err(CommandError)
+            let write_failed = redis_mutate_key_command(
+                &service,
+                conn_id.clone(),
+                RedisKeyMutationInput::ListPush {
+                    key: "write_fail_list".into(),
+                    value: "new".into(),
+                    position: Some(RedisListPushPosition::Head),
+                },
+                Some(0),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(write_failed.kind, ErrorKind::RedisCommand);
+            assert_eq!(write_failed.code.as_deref(), Some("WRONGTYPE"));
+
+            // 3. Write + reload both succeed -> Ok(RedisMutationOutcome { preview: Some(..), reload_error: None })
+            let ok_outcome = redis_mutate_key_command(
+                &service,
+                conn_id.clone(),
+                RedisKeyMutationInput::ListPush {
+                    key: "ok_list".into(),
+                    value: "new".into(),
+                    position: Some(RedisListPushPosition::Head),
+                },
+                Some(0),
+            )
+            .await
+            .unwrap();
+            assert!(ok_outcome.reload_error.is_none());
+            let preview = ok_outcome.preview.expect("preview should be present");
+            assert_eq!(preview.key_type, "list");
+            assert_eq!(preview.rows, vec![vec!["0", "new"], vec!["1", "old"]]);
 
             service.disconnect(&conn_id).await.unwrap();
         });

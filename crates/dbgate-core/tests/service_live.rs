@@ -2336,7 +2336,7 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
                );
                INSERT INTO "{schema}".tri_state_src (id, sku, status, priority, note)
                OVERRIDING SYSTEM VALUE
-               VALUES (100, 'existing-sku', 'confirmed', 5, NULL);
+               VALUES (1, 'existing-sku', 'confirmed', 5, NULL);
                CREATE TABLE "{schema}".tri_state_dst (
                  LIKE "{schema}".tri_state_src INCLUDING ALL
                );"#
@@ -2364,11 +2364,11 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
     assert!(src_data.columns[0].is_identity);
     assert!(src_data.columns[2].is_generated);
 
-    // Combine an existing row (explicit identity id=100, explicit NULL note) and a staged
+    // Combine an existing row (explicit identity id=1, explicit NULL note) and a staged
     // insert row (DEFAULT identity id, DEFAULT NOT NULL columns, literal 'DEFAULT' text note).
     let export_rows = vec![
         vec![
-            SqlExportCell::Value("100".into()),
+            SqlExportCell::Value("1".into()),
             SqlExportCell::Value("existing-sku".into()),
             SqlExportCell::Value("EXISTING-SKU".into()),
             SqlExportCell::Value("confirmed".into()),
@@ -2387,8 +2387,9 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
 
     let sql = export_pg_table_cells(&src_data, &export_rows, ExportFormat::SqlInsert);
     assert!(sql.contains("OVERRIDING SYSTEM VALUE"));
+    assert!(sql.contains("SELECT setval(pg_get_serial_sequence("));
     assert!(!sql.contains("upper_sku"));
-    assert!(sql.contains("VALUES (100, 'existing-sku', 'confirmed', 5, NULL);"));
+    assert!(sql.contains("VALUES (1, 'existing-sku', 'confirmed', 5, NULL);"));
     assert!(sql.contains("VALUES (DEFAULT, 'new-sku', DEFAULT, DEFAULT, 'DEFAULT');"));
 
     // Restore exported SQL into an identical empty PostgreSQL table.
@@ -2415,21 +2416,50 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
         .unwrap();
     assert_eq!(restored.rows.len(), 2);
 
-    // New row used GENERATED ALWAYS AS IDENTITY DEFAULT (-> 1), NOT NULL DEFAULTs, literal 'DEFAULT'
+    // Existing row preserved explicit id=1, explicit values, recomputed generated col, explicit NULL
     assert_eq!(restored.rows[0].cells[0].as_deref(), Some("1"));
-    assert_eq!(restored.rows[0].cells[1].as_deref(), Some("new-sku"));
-    assert_eq!(restored.rows[0].cells[2].as_deref(), Some("NEW-SKU"));
-    assert_eq!(restored.rows[0].cells[3].as_deref(), Some("pending"));
-    assert_eq!(restored.rows[0].cells[4].as_deref(), Some("10"));
-    assert_eq!(restored.rows[0].cells[5].as_deref(), Some("DEFAULT"));
+    assert_eq!(restored.rows[0].cells[1].as_deref(), Some("existing-sku"));
+    assert_eq!(restored.rows[0].cells[2].as_deref(), Some("EXISTING-SKU"));
+    assert_eq!(restored.rows[0].cells[3].as_deref(), Some("confirmed"));
+    assert_eq!(restored.rows[0].cells[4].as_deref(), Some("5"));
+    assert_eq!(restored.rows[0].cells[5], None);
 
-    // Existing row preserved explicit id=100, explicit values, recomputed generated col, explicit NULL
-    assert_eq!(restored.rows[1].cells[0].as_deref(), Some("100"));
-    assert_eq!(restored.rows[1].cells[1].as_deref(), Some("existing-sku"));
-    assert_eq!(restored.rows[1].cells[2].as_deref(), Some("EXISTING-SKU"));
-    assert_eq!(restored.rows[1].cells[3].as_deref(), Some("confirmed"));
-    assert_eq!(restored.rows[1].cells[4].as_deref(), Some("5"));
-    assert_eq!(restored.rows[1].cells[5], None);
+    // Staged row used synced GENERATED ALWAYS AS IDENTITY DEFAULT (-> 2), NOT NULL DEFAULTs, literal 'DEFAULT'
+    assert_eq!(restored.rows[1].cells[0].as_deref(), Some("2"));
+    assert_eq!(restored.rows[1].cells[1].as_deref(), Some("new-sku"));
+    assert_eq!(restored.rows[1].cells[2].as_deref(), Some("NEW-SKU"));
+    assert_eq!(restored.rows[1].cells[3].as_deref(), Some("pending"));
+    assert_eq!(restored.rows[1].cells[4].as_deref(), Some("10"));
+    assert_eq!(restored.rows[1].cells[5].as_deref(), Some("DEFAULT"));
+
+    // Subsequent plain auto-generated INSERT advances cleanly to id=3 without PK collision
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".tri_state_dst (sku) VALUES ('post-restore');"#),
+    )
+    .await
+    .unwrap();
+    let after_plain_insert = svc
+        .pg_load_table_data(
+            &conn_id,
+            &schema,
+            "tri_state_dst",
+            &PgTableDataQueryOptions {
+                sort: vec![PgTableSortInput {
+                    column: "id".into(),
+                    direction: PgSortDirection::Asc,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_plain_insert.rows.len(), 3);
+    assert_eq!(after_plain_insert.rows[2].cells[0].as_deref(), Some("3"));
+    assert_eq!(
+        after_plain_insert.rows[2].cells[1].as_deref(),
+        Some("post-restore")
+    );
 
     svc.execute(
         &conn_id,
