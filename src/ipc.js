@@ -342,6 +342,53 @@ export function reconcileRedisDbChange(
   return { changed: true, session: nextSession, workTabs: nextTabs };
 }
 
+export function isSameReconnectTarget(priorSession, incomingResponse) {
+  if (
+    !priorSession ||
+    !incomingResponse ||
+    priorSession.engine !== incomingResponse.engine ||
+    !priorSession.info ||
+    !incomingResponse.info
+  ) {
+    return false;
+  }
+  if (incomingResponse.engine === 'postgres') {
+    return (
+      priorSession.info.host === incomingResponse.info.host &&
+      priorSession.info.port === incomingResponse.info.port &&
+      priorSession.info.database === incomingResponse.info.database
+    );
+  }
+  return (
+    priorSession.info.host === incomingResponse.info.host &&
+    priorSession.info.port === incomingResponse.info.port &&
+    priorSession.info.db === incomingResponse.info.db
+  );
+}
+
+export function findTabsDroppedOnReconnect(priorSession, incomingResponse, workTabs) {
+  if (!priorSession || !incomingResponse || priorSession.engine !== incomingResponse.engine) {
+    return [];
+  }
+  const priorTabs = (workTabs || []).filter(tab => tab && tab.connectionId === priorSession.id);
+  if (priorTabs.length === 0) {
+    return [];
+  }
+  if (!isSameReconnectTarget(priorSession, incomingResponse)) {
+    return priorTabs;
+  }
+  const incomingInfo = incomingResponse.info;
+  return priorTabs.filter(tab => {
+    if (tab.type === 'pg-preview') {
+      return tab.database !== incomingInfo?.database;
+    }
+    if (tab.type === 'redis-key') {
+      return tab.db !== incomingInfo?.db;
+    }
+    return false;
+  });
+}
+
 export function formatSslModeBadge(selectedMode, lang = get(locale)) {
   if (
     selectedMode === 'require' ||

@@ -11,6 +11,7 @@ import {
   ensurePgDatabases,
   ensureRedisDatabases,
   errorLabel,
+  findTabsDroppedOnReconnect,
   formatErrorCode,
   formatSslCertTag,
   formatSslModeBadge,
@@ -19,6 +20,7 @@ import {
   invokeTauri,
   isLocalHost,
   isMacPlatform,
+  isSameReconnectTarget,
   normalizeError,
   quoteIdent,
   reconcileRedisDbChange,
@@ -38,6 +40,7 @@ import {
   tlsStatusTooltip,
 } from '../../src/ipc.js';
 import { setLocale } from '../../src/i18n.js';
+import { hasChanges } from '../../src/workspaceChanges.js';
 
 const origWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
 const origNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -599,5 +602,183 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
     assert.equal(res.workTabs[2].db, 0);
     assert.equal(res.workTabs[2].saveMessage, null);
     assert.deepEqual(res.workTabs[2].redisDraft, { stringDraft: 'edit' });
+  });
+
+  test('findTabsDroppedOnReconnect guards dirty old-DB Redis tab after console SELECT 1 on same-DB reconnect', () => {
+    // 1. Start on Redis DB 0 with a console tab and a dirty DB 0 key tab.
+    const initialSession = {
+      id: 'conn-1',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 0, dbSize: 5 },
+      databases: [0, 1],
+      keys: [{ key: 'db0:draft-key', keyType: 'string', ttlSeconds: null }],
+      cursor: 0,
+      hasMore: false,
+      pattern: '*',
+      typeFilter: 'all',
+      busy: '',
+      scanSeq: 1,
+      error: null,
+    };
+    const initialTabs = [
+      { id: 't-console', connectionId: 'conn-1', type: 'redis-console', commandText: 'SELECT 1' },
+      {
+        id: 't-db0-dirty',
+        connectionId: 'conn-1',
+        type: 'redis-key',
+        db: 0,
+        key: 'db0:draft-key',
+        redisDraft: { stringDraft: 'unsaved db0 draft' },
+      },
+      {
+        id: 't-db0-clean',
+        connectionId: 'conn-1',
+        type: 'redis-key',
+        db: 0,
+        key: 'db0:clean-key',
+        redisDraft: null,
+      },
+      {
+        id: 't-other-conn',
+        connectionId: 'conn-2',
+        type: 'redis-key',
+        db: 0,
+        key: 'other:key',
+        redisDraft: { stringDraft: 'other session draft' },
+      },
+    ];
+
+    // 2. Console runs SELECT 1 -> session switches to DB 1 while dirty DB 0 key tab stays preserved with db: 0.
+    const afterSelect1 = reconcileRedisDbChange(initialSession, initialTabs, 1, {
+      originConsoleTabId: 't-console',
+      hasTabChanges: hasChanges,
+    });
+    assert.equal(afterSelect1.changed, true);
+    assert.equal(afterSelect1.session.info.db, 1);
+    assert.deepEqual(
+      afterSelect1.workTabs.map(tab => tab.id),
+      ['t-console', 't-db0-dirty', 't-other-conn'],
+    );
+
+    // Also open a dirty DB 1 key tab on the active DB 1.
+    const tabsBeforeReconnect = [
+      ...afterSelect1.workTabs,
+      {
+        id: 't-db1-dirty',
+        connectionId: 'conn-1',
+        type: 'redis-key',
+        db: 1,
+        key: 'db1:active-key',
+        redisDraft: { stringDraft: 'unsaved db1 draft' },
+      },
+    ];
+
+    // 3. Reconnect to the same server on DB 1 -> sameTarget is true, yet DB 0 dirty tab would be dropped.
+    const incomingSameDb1 = {
+      connectionId: 'conn-reconnected',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 1, dbSize: 2 },
+    };
+    assert.equal(isSameReconnectTarget(afterSelect1.session, incomingSameDb1), true);
+
+    const droppedOnSameDb1 = findTabsDroppedOnReconnect(
+      afterSelect1.session,
+      incomingSameDb1,
+      tabsBeforeReconnect,
+    );
+    assert.deepEqual(
+      droppedOnSameDb1.map(tab => tab.id),
+      ['t-db0-dirty'],
+    );
+    assert.equal(hasChanges(droppedOnSameDb1[0]), true);
+
+    // 4. After user explicitly closes the dirty DB 0 tab, reconnecting to DB 1 drops nothing
+    //    (so DB 1 dirty tab and console tab migrate seamlessly without a discard prompt).
+    const tabsAfterClose = tabsBeforeReconnect.filter(tab => tab.id !== 't-db0-dirty');
+    assert.deepEqual(
+      findTabsDroppedOnReconnect(afterSelect1.session, incomingSameDb1, tabsAfterClose),
+      [],
+    );
+
+    // 5. Reconnect to a different target (DB 2 or another host) returns all prior session tabs.
+    const incomingDifferentDb = {
+      connectionId: 'conn-db2',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 2, dbSize: 0 },
+    };
+    assert.equal(isSameReconnectTarget(afterSelect1.session, incomingDifferentDb), false);
+    assert.deepEqual(
+      findTabsDroppedOnReconnect(afterSelect1.session, incomingDifferentDb, tabsBeforeReconnect).map(
+        tab => tab.id,
+      ),
+      ['t-console', 't-db0-dirty', 't-db1-dirty'],
+    );
+  });
+
+  test('findTabsDroppedOnReconnect handles PostgreSQL same-target, different-target, falsy db 0, and non-reconnect edge cases', () => {
+    const pgSession = {
+      id: 'pg-1',
+      engine: 'postgres',
+      info: { host: 'db.local', port: 5432, database: 'app_b' },
+    };
+    const pgTabs = [
+      { id: 'q1', connectionId: 'pg-1', type: 'pg-query' },
+      { id: 'p-old', connectionId: 'pg-1', type: 'pg-preview', database: 'app_a' },
+      { id: 'p-cur', connectionId: 'pg-1', type: 'pg-preview', database: 'app_b' },
+      { id: 'p-other', connectionId: 'pg-2', type: 'pg-preview', database: 'app_a' },
+    ];
+
+    const samePgIncoming = {
+      connectionId: 'pg-new',
+      engine: 'postgres',
+      info: { host: 'db.local', port: 5432, database: 'app_b' },
+    };
+    assert.equal(isSameReconnectTarget(pgSession, samePgIncoming), true);
+    assert.deepEqual(
+      findTabsDroppedOnReconnect(pgSession, samePgIncoming, pgTabs).map(tab => tab.id),
+      ['p-old'],
+    );
+
+    const diffPgIncoming = {
+      connectionId: 'pg-new',
+      engine: 'postgres',
+      info: { host: 'db.local', port: 5433, database: 'app_b' },
+    };
+    assert.equal(isSameReconnectTarget(pgSession, diffPgIncoming), false);
+    assert.deepEqual(
+      findTabsDroppedOnReconnect(pgSession, diffPgIncoming, pgTabs).map(tab => tab.id),
+      ['q1', 'p-old', 'p-cur'],
+    );
+
+    // Non-reconnect (null prior) and cross-engine reconnect drop no tabs
+    assert.deepEqual(findTabsDroppedOnReconnect(null, samePgIncoming, pgTabs), []);
+    assert.deepEqual(
+      findTabsDroppedOnReconnect(
+        pgSession,
+        { connectionId: 'r-new', engine: 'redis', info: { host: 'db.local', port: 6379, db: 0 } },
+        pgTabs,
+      ),
+      [],
+    );
+
+    // Redis falsy db 0 comparison works accurately in both directions
+    const redisDb0Session = {
+      id: 'r-0',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 0 },
+    };
+    const redisDb0Incoming = {
+      connectionId: 'r-0-new',
+      engine: 'redis',
+      info: { host: '127.0.0.1', port: 6379, db: 0 },
+    };
+    const redisDb0Tabs = [
+      { id: 'k-db0', connectionId: 'r-0', type: 'redis-key', db: 0 },
+      { id: 'k-db1', connectionId: 'r-0', type: 'redis-key', db: 1 },
+    ];
+    assert.deepEqual(
+      findTabsDroppedOnReconnect(redisDb0Session, redisDb0Incoming, redisDb0Tabs).map(tab => tab.id),
+      ['k-db1'],
+    );
   });
 });

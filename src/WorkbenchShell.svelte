@@ -14,8 +14,10 @@
     countPgDirtyChanges,
     DEFAULT_PG_SQL,
     DEFAULT_REDIS_CMD,
+    findTabsDroppedOnReconnect,
     invokeTauri,
     isMacPlatform,
+    isSameReconnectTarget,
     normalizeError,
     quoteIdent,
     reconcileRedisDbChange,
@@ -231,12 +233,13 @@
         if (!owner || tab.busy) return false;
         const input = tab.type === 'redis-key' ? redisSaveInput(tab) : pgChanges(tab);
         const staleRedisTab = tab.type === 'redis-key' && tab.db !== owner.info?.db;
+        const stalePgTab = tab.type === 'pg-preview' && tab.database !== owner.info?.database;
         const action = await new Promise(resolve => {
           guard = {
             resolve,
             tab,
             owner,
-            canSave: Boolean(input) && !owner.sessionLost && !staleRedisTab,
+            canSave: Boolean(input) && !owner.sessionLost && !staleRedisTab && !stalePgTab,
             saving: false,
           };
         });
@@ -1290,15 +1293,9 @@
     const { reconnectConnectionId: priorId, response: incoming } = event.detail;
     const workbenchReady = ensureWorkbench(incoming.engine);
     const prior = getSession(priorId);
-    if (
-      prior &&
-      prior.engine === incoming.engine &&
-      (prior.info.host !== incoming.info.host ||
-        prior.info.port !== incoming.info.port ||
-        prior.info.database !== incoming.info.database ||
-        prior.info.db !== incoming.info.db)
-    ) {
-      const accepted = await protectEdits(workTabs.filter(tab => tab.connectionId === priorId));
+    const tabsToProtect = findTabsDroppedOnReconnect(prior, incoming, workTabs);
+    if (tabsToProtect.length > 0) {
+      const accepted = await protectEdits(tabsToProtect);
       if (!accepted) {
         invokeTauri('disconnect', { connectionId: incoming.connectionId }).catch(() => {});
         closeConnectModal();
@@ -1345,15 +1342,7 @@
       const maxOrder = (targetGroup?.entries || []).reduce((acc, item) => Math.max(acc, item.sortOrder ?? 0), -1);
       resolvedSortOrder = Math.floor(maxOrder) + 1;
     }
-    const sameTarget =
-      isReconnectSameEngine &&
-      (response.engine === 'postgres'
-        ? oldSession.info.host === response.info.host &&
-          oldSession.info.port === response.info.port &&
-          oldSession.info.database === response.info.database
-        : oldSession.info.host === response.info.host &&
-          oldSession.info.port === response.info.port &&
-          oldSession.info.db === response.info.db);
+    const sameTarget = isSameReconnectTarget(oldSession, response);
 
     let nextSession;
     if (response.engine === 'postgres') {
