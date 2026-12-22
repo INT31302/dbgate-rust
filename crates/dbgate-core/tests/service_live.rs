@@ -3686,6 +3686,8 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
                CREATE TABLE "{schema}".win_asc_dst1 (LIKE "{schema}".win_asc_src INCLUDING ALL);
                CREATE TABLE "{schema}".win_asc_dst2 (LIKE "{schema}".win_asc_src INCLUDING ALL);
                CREATE TABLE "{schema}".win_asc_dst3 (LIKE "{schema}".win_asc_src INCLUDING ALL);
+               CREATE TABLE "{schema}".win_asc_dst4 (LIKE "{schema}".win_asc_src INCLUDING ALL);
+               CREATE TABLE "{schema}".win_asc_dst5 (LIKE "{schema}".win_asc_src INCLUDING ALL);
 
                CREATE TABLE "{schema}".win_desc_src (
                  id integer GENERATED ALWAYS AS IDENTITY (START WITH -1 INCREMENT BY -2 MINVALUE -10 MAXVALUE -1 NO CYCLE) PRIMARY KEY,
@@ -3693,6 +3695,8 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
                );
                CREATE TABLE "{schema}".win_desc_dst1 (LIKE "{schema}".win_desc_src INCLUDING ALL);
                CREATE TABLE "{schema}".win_desc_dst2 (LIKE "{schema}".win_desc_src INCLUDING ALL);
+               CREATE TABLE "{schema}".win_desc_dst3 (LIKE "{schema}".win_desc_src INCLUDING ALL);
+               CREATE TABLE "{schema}".win_desc_dst4 (LIKE "{schema}".win_desc_src INCLUDING ALL);
 
                CREATE TABLE "{schema}".cycle_asc_src (
                  id integer GENERATED ALWAYS AS IDENTITY (CYCLE START WITH 6 MINVALUE 1 MAXVALUE 10 INCREMENT BY 2) PRIMARY KEY,
@@ -3702,6 +3706,7 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
                CREATE TABLE "{schema}".cycle_asc_dst2 (LIKE "{schema}".cycle_asc_src INCLUDING ALL);
                CREATE TABLE "{schema}".cycle_asc_dst3 (LIKE "{schema}".cycle_asc_src INCLUDING ALL);
                CREATE TABLE "{schema}".cycle_asc_dst4 (LIKE "{schema}".cycle_asc_src INCLUDING ALL);
+               CREATE TABLE "{schema}".cycle_asc_dst5 (LIKE "{schema}".cycle_asc_src INCLUDING ALL);
 
                CREATE TABLE "{schema}".cycle_desc_src (
                  id integer GENERATED ALWAYS AS IDENTITY (CYCLE START WITH -6 MINVALUE -10 MAXVALUE -1 INCREMENT BY -2) PRIMARY KEY,
@@ -3710,6 +3715,7 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
                CREATE TABLE "{schema}".cycle_desc_dst1 (LIKE "{schema}".cycle_desc_src INCLUDING ALL);
                CREATE TABLE "{schema}".cycle_desc_dst2 (LIKE "{schema}".cycle_desc_src INCLUDING ALL);
                CREATE TABLE "{schema}".cycle_desc_dst3 (LIKE "{schema}".cycle_desc_src INCLUDING ALL);
+               CREATE TABLE "{schema}".cycle_desc_dst4 (LIKE "{schema}".cycle_desc_src INCLUDING ALL);
 
                CREATE TABLE "{schema}".big_max_src (
                  id bigint GENERATED ALWAYS AS IDENTITY (START WITH 9223372036854775803 INCREMENT BY 2 MAXVALUE 9223372036854775807 NO CYCLE) PRIMARY KEY,
@@ -3793,7 +3799,7 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 1b. Explicit 7 + DEFAULT + DEFAULT + plain INSERT -> 7, 1, 3, 5
+    // 1b. Explicit 7 + DEFAULT + DEFAULT + plain INSERT -> d1 takes monotonic 9, d2 takes gap 1, post takes 3
     let asc_7_two_defs_sql = export_pg_table_cells(
         &win_asc_meta,
         &[
@@ -3824,10 +3830,10 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
     assert_eq!(
         asc_7_two_defs_rows.rows,
         vec![
-            vec![Some("1".into()), Some("d1".into())],
-            vec![Some("3".into()), Some("d2".into())],
-            vec![Some("5".into()), Some("post".into())],
+            vec![Some("1".into()), Some("d2".into())],
+            vec![Some("3".into()), Some("post".into())],
             vec![Some("7".into()), Some("e7".into())],
+            vec![Some("9".into()), Some("d1".into())],
         ]
     );
 
@@ -3854,6 +3860,105 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         .expect_err("fully exhausted NO CYCLE sequence must fail with 2200H");
     assert_eq!(asc_full_err.kind, ErrorKind::Sql);
     assert_eq!(asc_full_err.code.as_deref(), Some("2200H"));
+
+    // 1d. Fragmented gaps: 3, 7, 9 + DEFAULT + DEFAULT -> restores [1, 3, 5, 7, 9],
+    //     and subsequent plain INSERT raises 2200H (exhausted)
+    let asc_frag_sql = export_pg_table_cells(
+        &win_asc_meta,
+        &[
+            vec![SqlExportCell::Value("3".into()), SqlExportCell::Value("e3".into())],
+            vec![SqlExportCell::Value("7".into()), SqlExportCell::Value("e7".into())],
+            vec![SqlExportCell::Value("9".into()), SqlExportCell::Value("e9".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("d1".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("d2".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"win_asc_src\""),
+        &format!("\"{schema}\".\"win_asc_dst4\""),
+    );
+    svc.execute(&conn_id, &asc_frag_sql).await.unwrap();
+    let asc_frag_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".win_asc_dst4 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_frag_rows.rows,
+        vec![
+            vec![Some("1".into()), Some("d1".into())],
+            vec![Some("3".into()), Some("e3".into())],
+            vec![Some("5".into()), Some("d2".into())],
+            vec![Some("7".into()), Some("e7".into())],
+            vec![Some("9".into()), Some("e9".into())],
+        ]
+    );
+    let asc_frag_post_err = svc
+        .execute(
+            &conn_id,
+            &format!(r#"INSERT INTO "{schema}".win_asc_dst4 (label) VALUES ('overflow');"#),
+        )
+        .await
+        .expect_err("subsequent plain INSERT on exhausted ascending sequence must fail with 2200H");
+    assert_eq!(asc_frag_post_err.kind, ErrorKind::Sql);
+    assert_eq!(asc_frag_post_err.code.as_deref(), Some("2200H"));
+
+    // 1e. Trailing sync after DEFAULT: 3, 9 + DEFAULT restores [1, 3, 9],
+    //     and subsequent plain INSERT succeeds with 5 (no 23505 collision with 3)
+    let asc_trail_sql = export_pg_table_cells(
+        &win_asc_meta,
+        &[
+            vec![SqlExportCell::Value("3".into()), SqlExportCell::Value("e3".into())],
+            vec![SqlExportCell::Value("9".into()), SqlExportCell::Value("e9".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"win_asc_src\""),
+        &format!("\"{schema}\".\"win_asc_dst5\""),
+    );
+    svc.execute(&conn_id, &asc_trail_sql).await.unwrap();
+    let asc_trail_before_post = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".win_asc_dst5 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_trail_before_post.rows,
+        vec![
+            vec![Some("1".into()), Some("def".into())],
+            vec![Some("3".into()), Some("e3".into())],
+            vec![Some("9".into()), Some("e9".into())],
+        ]
+    );
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".win_asc_dst5 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let asc_trail_after_post = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".win_asc_dst5 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asc_trail_after_post.rows,
+        vec![
+            vec![Some("1".into()), Some("def".into())],
+            vec![Some("3".into()), Some("e3".into())],
+            vec![Some("5".into()), Some("post".into())],
+            vec![Some("9".into()), Some("e9".into())],
+        ]
+    );
 
     // ------------------------------------------------------------------
     // 2. Descending START -1 INCREMENT -2 MINVALUE -10 MAXVALUE -1 NO CYCLE
@@ -3906,7 +4011,7 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 2b. Explicit -7 + DEFAULT + DEFAULT + plain INSERT -> -7, -1, -3, -5
+    // 2b. Explicit -7 + DEFAULT + DEFAULT + plain INSERT -> d1 takes monotonic -9, d2 takes gap -1, post takes -3
     let desc_neg7_two_defs_sql = export_pg_table_cells(
         &win_desc_meta,
         &[
@@ -3937,10 +4042,109 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
     assert_eq!(
         desc_neg7_two_defs_rows.rows,
         vec![
-            vec![Some("-1".into()), Some("d1".into())],
-            vec![Some("-3".into()), Some("d2".into())],
-            vec![Some("-5".into()), Some("post".into())],
+            vec![Some("-1".into()), Some("d2".into())],
+            vec![Some("-3".into()), Some("post".into())],
             vec![Some("-7".into()), Some("e7".into())],
+            vec![Some("-9".into()), Some("d1".into())],
+        ]
+    );
+
+    // 2c. Descending fragmented gaps: -3, -7, -9 + DEFAULT + DEFAULT -> restores [-9, -7, -5, -3, -1],
+    //     and subsequent plain INSERT raises 2200H
+    let desc_frag_sql = export_pg_table_cells(
+        &win_desc_meta,
+        &[
+            vec![SqlExportCell::Value("-3".into()), SqlExportCell::Value("e3".into())],
+            vec![SqlExportCell::Value("-7".into()), SqlExportCell::Value("e7".into())],
+            vec![SqlExportCell::Value("-9".into()), SqlExportCell::Value("e9".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("d1".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("d2".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"win_desc_src\""),
+        &format!("\"{schema}\".\"win_desc_dst3\""),
+    );
+    svc.execute(&conn_id, &desc_frag_sql).await.unwrap();
+    let desc_frag_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".win_desc_dst3 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_frag_rows.rows,
+        vec![
+            vec![Some("-9".into()), Some("e9".into())],
+            vec![Some("-7".into()), Some("e7".into())],
+            vec![Some("-5".into()), Some("d2".into())],
+            vec![Some("-3".into()), Some("e3".into())],
+            vec![Some("-1".into()), Some("d1".into())],
+        ]
+    );
+    let desc_frag_post_err = svc
+        .execute(
+            &conn_id,
+            &format!(r#"INSERT INTO "{schema}".win_desc_dst3 (label) VALUES ('overflow');"#),
+        )
+        .await
+        .expect_err("subsequent plain INSERT on exhausted descending sequence must fail with 2200H");
+    assert_eq!(desc_frag_post_err.kind, ErrorKind::Sql);
+    assert_eq!(desc_frag_post_err.code.as_deref(), Some("2200H"));
+
+    // 2d. Descending trailing sync after DEFAULT: -3, -9 + DEFAULT restores [-9, -3, -1],
+    //     and subsequent plain INSERT succeeds with -5
+    let desc_trail_sql = export_pg_table_cells(
+        &win_desc_meta,
+        &[
+            vec![SqlExportCell::Value("-3".into()), SqlExportCell::Value("e3".into())],
+            vec![SqlExportCell::Value("-9".into()), SqlExportCell::Value("e9".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"win_desc_src\""),
+        &format!("\"{schema}\".\"win_desc_dst4\""),
+    );
+    svc.execute(&conn_id, &desc_trail_sql).await.unwrap();
+    let desc_trail_before_post = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".win_desc_dst4 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_trail_before_post.rows,
+        vec![
+            vec![Some("-9".into()), Some("e9".into())],
+            vec![Some("-3".into()), Some("e3".into())],
+            vec![Some("-1".into()), Some("def".into())],
+        ]
+    );
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".win_desc_dst4 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let desc_trail_after_post = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".win_desc_dst4 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desc_trail_after_post.rows,
+        vec![
+            vec![Some("-9".into()), Some("e9".into())],
+            vec![Some("-5".into()), Some("post".into())],
+            vec![Some("-3".into()), Some("e3".into())],
+            vec![Some("-1".into()), Some("def".into())],
         ]
     );
 
@@ -4076,7 +4280,7 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 3d. Explicit 6, 8, 3, 5, 7, 9 + DEFAULT + DEFAULT -> wraps cleanly through [10, 1]
+    // 3d. Explicit 6, 8, 3, 5, 7, 9 + DEFAULT + DEFAULT -> fills both remaining slots {1, 10} cleanly
     let cycle_wrap_sql = export_pg_table_cells(
         &cycle_asc_meta,
         &[
@@ -4106,14 +4310,51 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
     assert_eq!(
         cycle_wrap_rows.rows,
         vec![
-            vec![Some("1".into()), Some("d2".into())],
+            vec![Some("1".into()), Some("d1".into())],
             vec![Some("3".into()), Some("e3".into())],
             vec![Some("5".into()), Some("e5".into())],
             vec![Some("6".into()), Some("e6".into())],
             vec![Some("7".into()), Some("e7".into())],
             vec![Some("8".into()), Some("e8".into())],
             vec![Some("9".into()), Some("e9".into())],
-            vec![Some("10".into()), Some("d1".into())],
+            vec![Some("10".into()), Some("d2".into())],
+        ]
+    );
+
+    // 3e. Explicit SINGLE unreachable value 2 ONLY + DEFAULT + plain INSERT -> [2, 6, 8]
+    //     (sequence stays untouched at START 6 instead of stepping to unreachable 4)
+    let cycle_single_2_sql = export_pg_table_cells(
+        &cycle_asc_meta,
+        &[
+            vec![SqlExportCell::Value("2".into()), SqlExportCell::Value("u2".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"cycle_asc_src\""),
+        &format!("\"{schema}\".\"cycle_asc_dst5\""),
+    );
+    svc.execute(&conn_id, &cycle_single_2_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".cycle_asc_dst5 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let cycle_single_2_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".cycle_asc_dst5 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cycle_single_2_rows.rows,
+        vec![
+            vec![Some("2".into()), Some("u2".into())],
+            vec![Some("6".into()), Some("def".into())],
+            vec![Some("8".into()), Some("post".into())],
         ]
     );
 
@@ -4245,6 +4486,42 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
             vec![Some("-7".into()), Some("e7".into())],
             vec![Some("-8".into()), Some("d2".into())],
             vec![Some("-9".into()), Some("e9".into())],
+        ]
+    );
+
+    // 4d. Explicit SINGLE unreachable value -2 ONLY + DEFAULT + plain INSERT -> [-8, -6, -2]
+    let cycle_desc_single_neg2_sql = export_pg_table_cells(
+        &cycle_desc_meta,
+        &[
+            vec![SqlExportCell::Value("-2".into()), SqlExportCell::Value("u2".into())],
+            vec![SqlExportCell::Default, SqlExportCell::Value("def".into())],
+        ],
+        ExportFormat::SqlInsert,
+    )
+    .replace(
+        &format!("\"{schema}\".\"cycle_desc_src\""),
+        &format!("\"{schema}\".\"cycle_desc_dst4\""),
+    );
+    svc.execute(&conn_id, &cycle_desc_single_neg2_sql).await.unwrap();
+    svc.execute(
+        &conn_id,
+        &format!(r#"INSERT INTO "{schema}".cycle_desc_dst4 (label) VALUES ('post');"#),
+    )
+    .await
+    .unwrap();
+    let cycle_desc_single_neg2_rows = svc
+        .execute(
+            &conn_id,
+            &format!(r#"SELECT id, label FROM "{schema}".cycle_desc_dst4 ORDER BY id ASC"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cycle_desc_single_neg2_rows.rows,
+        vec![
+            vec![Some("-8".into()), Some("post".into())],
+            vec![Some("-6".into()), Some("def".into())],
+            vec![Some("-2".into()), Some("u2".into())],
         ]
     );
 

@@ -722,7 +722,6 @@ fn format_identity_setval_sql(
     target: &str,
     col_name: &str,
     later_explicit_values: &[i64],
-    needed_defaults: usize,
 ) -> String {
     let target_lit = escape_sql_string_literal(target);
     let col_lit = escape_sql_string_literal(col_name);
@@ -744,40 +743,14 @@ fn format_identity_setval_sql(
             " UNION ALL SELECT __dbgate_b.x FROM (VALUES {values}) AS __dbgate_b(x) WHERE {batch_pred}"
         )
     };
-    let n_minus_1 = needed_defaults.max(1) - 1;
-    let window_end = format!(
-        "(__dbgate_cands.g + ({n_minus_1}::numeric * __dbgate_seq.seqincrement::numeric))"
-    );
-    let asc_post_end = format!(
-        "(__dbgate_seq.seqmin::numeric + (({n_minus_1}::numeric - (DIV(__dbgate_seq.seqmax::numeric - __dbgate_cands.g, __dbgate_seq.seqincrement::numeric) + 1)) * __dbgate_seq.seqincrement::numeric))"
-    );
-    let desc_post_end = format!(
-        "(__dbgate_seq.seqmax::numeric + (({n_minus_1}::numeric - (DIV(__dbgate_cands.g - __dbgate_seq.seqmin::numeric, -__dbgate_seq.seqincrement::numeric) + 1)) * __dbgate_seq.seqincrement::numeric))"
-    );
     format!(
         "WITH __dbgate_seq AS (SELECT seqrelid, seqstart, seqincrement, seqmin, seqmax, seqcycle FROM pg_catalog.pg_sequence WHERE seqrelid = pg_get_serial_sequence('{target_lit}', '{col_lit}')::regclass), \
 __dbgate_occ AS (SELECT DISTINCT __dbgate_src.x FROM __dbgate_seq CROSS JOIN LATERAL (SELECT {table_bigint} AS x FROM {target} AS __dbgate_tbl WHERE __dbgate_tbl.{quoted_col} IS NOT NULL AND {table_pred}{batch_union}) AS __dbgate_src), \
 __dbgate_tail AS (SELECT CASE WHEN __dbgate_seq.seqincrement > 0 THEN MAX(__dbgate_occ.x) ELSE MIN(__dbgate_occ.x) END AS tail_val FROM __dbgate_seq JOIN __dbgate_occ ON TRUE GROUP BY __dbgate_seq.seqincrement), \
 __dbgate_cands AS (SELECT __dbgate_raw.prio, __dbgate_raw.g AS g FROM __dbgate_seq CROSS JOIN (SELECT 1 AS prio, (__dbgate_tail.tail_val::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE UNION ALL SELECT 2 AS prio, __dbgate_seq.seqstart::numeric AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE UNION ALL SELECT 2 AS prio, (CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqmax END)::numeric AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE WHERE __dbgate_seq.seqcycle UNION ALL SELECT 2 AS prio, (__dbgate_occ.x::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq CROSS JOIN __dbgate_occ) AS __dbgate_raw WHERE __dbgate_raw.g BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_seq.seqmax::numeric), \
-__dbgate_pick AS (SELECT CASE WHEN __dbgate_cands.g BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_seq.seqmax::numeric THEN __dbgate_cands.g::bigint END AS next_val FROM __dbgate_seq CROSS JOIN __dbgate_cands WHERE NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_eq WHERE __dbgate_eq.x::numeric = __dbgate_cands.g) AND ((__dbgate_seq.seqincrement > 0 AND (({window_end} <= __dbgate_seq.seqmax::numeric AND NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_o WHERE __dbgate_o.x::numeric BETWEEN __dbgate_cands.g AND {window_end} AND MOD(__dbgate_o.x::numeric - __dbgate_cands.g, __dbgate_seq.seqincrement::numeric) = 0)) OR (__dbgate_seq.seqcycle AND {window_end} > __dbgate_seq.seqmax::numeric AND {asc_post_end} <= __dbgate_seq.seqmax::numeric AND (MOD(__dbgate_cands.g - __dbgate_seq.seqmin::numeric, __dbgate_seq.seqincrement::numeric) <> 0 OR {asc_post_end} < __dbgate_cands.g) AND NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_o WHERE (__dbgate_o.x::numeric BETWEEN __dbgate_cands.g AND __dbgate_seq.seqmax::numeric AND MOD(__dbgate_o.x::numeric - __dbgate_cands.g, __dbgate_seq.seqincrement::numeric) = 0) OR (__dbgate_o.x::numeric BETWEEN __dbgate_seq.seqmin::numeric AND {asc_post_end} AND MOD(__dbgate_o.x::numeric - __dbgate_seq.seqmin::numeric, __dbgate_seq.seqincrement::numeric) = 0))))) OR (__dbgate_seq.seqincrement < 0 AND (({window_end} >= __dbgate_seq.seqmin::numeric AND NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_o WHERE __dbgate_o.x::numeric BETWEEN {window_end} AND __dbgate_cands.g AND MOD(__dbgate_o.x::numeric - __dbgate_cands.g, __dbgate_seq.seqincrement::numeric) = 0)) OR (__dbgate_seq.seqcycle AND {window_end} < __dbgate_seq.seqmin::numeric AND {desc_post_end} >= __dbgate_seq.seqmin::numeric AND (MOD(__dbgate_cands.g - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) <> 0 OR {desc_post_end} > __dbgate_cands.g) AND NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_o WHERE (__dbgate_o.x::numeric BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_cands.g AND MOD(__dbgate_o.x::numeric - __dbgate_cands.g, __dbgate_seq.seqincrement::numeric) = 0) OR (__dbgate_o.x::numeric BETWEEN {desc_post_end} AND __dbgate_seq.seqmax::numeric AND MOD(__dbgate_o.x::numeric - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) = 0)))))) ORDER BY __dbgate_cands.prio ASC, CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_cands.g ELSE -__dbgate_cands.g END ASC LIMIT 1) \
+__dbgate_pick AS (SELECT CASE WHEN __dbgate_cands.g BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_seq.seqmax::numeric THEN __dbgate_cands.g::bigint END AS next_val FROM __dbgate_seq CROSS JOIN __dbgate_cands WHERE NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_eq WHERE __dbgate_eq.x::numeric = __dbgate_cands.g) ORDER BY __dbgate_cands.prio ASC, CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_cands.g ELSE -__dbgate_cands.g END ASC LIMIT 1) \
 SELECT setval(pg_get_serial_sequence('{target_lit}', '{col_lit}'), COALESCE((SELECT next_val FROM __dbgate_pick), __dbgate_tail.tail_val), (SELECT next_val FROM __dbgate_pick) IS NULL) FROM __dbgate_tail;"
     )
-}
-
-fn defaults_until_next_explicit(
-    ordered_rows: &[&[SqlExportCell]],
-    col_idx: usize,
-    from_row_ix: usize,
-) -> usize {
-    let mut count = 0usize;
-    for row in &ordered_rows[from_row_ix..] {
-        match row.get(col_idx) {
-            Some(SqlExportCell::Default) => count += 1,
-            Some(SqlExportCell::Value(_)) => break,
-            Some(SqlExportCell::Null) | None => {}
-        }
-    }
-    count.max(1)
 }
 
 fn later_explicit_values(
@@ -875,7 +848,7 @@ pub fn format_sql_insert(
             .iter()
             .any(|row| row.get(idx).and_then(|c| c.as_deref()).is_some())
         {
-            stmts.push(format_identity_setval_sql(&target, col_name, &[], 1));
+            stmts.push(format_identity_setval_sql(&target, col_name, &[]));
         }
     }
 
@@ -888,9 +861,9 @@ pub fn format_sql_insert(
 /// When `options.identity_columns` matches included columns and at least one row supplies an
 /// explicit identity value, emits rows with no identity `DEFAULT` first (in relative order)
 /// followed by rows with one or more identity `DEFAULT` cells (in relative order), synchronizing
-/// each identity sequence independently with direction-aware, bounds-safe `SELECT setval(...)`
-/// statements (including pre-syncing later explicit bounds on cross-mixed multi-identity rows)
-/// so generated keys never collide with restored explicit IDs.
+/// each identity sequence that has explicit values before every `DEFAULT` cell and once after all
+/// rows (including later explicit values on cross-mixed multi-identity rows) so generated keys
+/// never collide with restored explicit IDs.
 pub fn format_sql_insert_cells(
     columns: &[String],
     rows: &[Vec<SqlExportCell>],
@@ -943,12 +916,14 @@ pub fn format_sql_insert_cells(
             .join("\n");
     }
 
-    let has_any_explicit_identity = rows.iter().any(|row| {
-        identity_cols
-            .iter()
-            .any(|&(idx, _)| matches!(row.get(idx), Some(SqlExportCell::Value(_))))
-    });
-    if !has_any_explicit_identity {
+    let col_has_explicit: Vec<bool> = identity_cols
+        .iter()
+        .map(|&(idx, _)| {
+            rows.iter()
+                .any(|row| matches!(row.get(idx), Some(SqlExportCell::Value(_))))
+        })
+        .collect();
+    if !col_has_explicit.iter().any(|&has| has) {
         return rows
             .iter()
             .map(|r| render_row(r))
@@ -974,42 +949,21 @@ pub fn format_sql_insert_cells(
     ordered_rows.extend(with_default_rows);
 
     let mut stmts: Vec<String> = Vec::with_capacity(rows.len() + identity_cols.len() * 2);
-    let mut needs_sync = vec![false; identity_cols.len()];
-    let mut pre_synced_later = vec![false; identity_cols.len()];
 
     for (row_ix, row) in ordered_rows.iter().enumerate() {
         for (k, &(col_idx, col_name)) in identity_cols.iter().enumerate() {
-            if matches!(row.get(col_idx), Some(SqlExportCell::Default)) {
+            if col_has_explicit[k] && matches!(row.get(col_idx), Some(SqlExportCell::Default)) {
                 let later_values = later_explicit_values(&ordered_rows, col_idx, row_ix + 1);
-                if needs_sync[k] || (!pre_synced_later[k] && !later_values.is_empty()) {
-                    let needed_defaults =
-                        defaults_until_next_explicit(&ordered_rows, col_idx, row_ix);
-                    stmts.push(format_identity_setval_sql(
-                        &target,
-                        col_name,
-                        &later_values,
-                        needed_defaults,
-                    ));
-                    needs_sync[k] = false;
-                    if !later_values.is_empty() {
-                        pre_synced_later[k] = true;
-                    }
-                }
+                stmts.push(format_identity_setval_sql(&target, col_name, &later_values));
             }
         }
 
         stmts.push(render_row(row));
-
-        for (k, &(col_idx, _)) in identity_cols.iter().enumerate() {
-            if matches!(row.get(col_idx), Some(SqlExportCell::Value(_))) {
-                needs_sync[k] = true;
-            }
-        }
     }
 
     for (k, &(_, col_name)) in identity_cols.iter().enumerate() {
-        if needs_sync[k] {
-            stmts.push(format_identity_setval_sql(&target, col_name, &[], 1));
+        if col_has_explicit[k] {
+            stmts.push(format_identity_setval_sql(&target, col_name, &[]));
         }
     }
 
@@ -1064,7 +1018,7 @@ pub fn format_sql_insert_values(
             .iter()
             .any(|row| !matches!(row.get(idx), None | Some(serde_json::Value::Null)))
         {
-            stmts.push(format_identity_setval_sql(&target, col_name, &[], 1));
+            stmts.push(format_identity_setval_sql(&target, col_name, &[]));
         }
     }
 
@@ -1825,7 +1779,7 @@ mod tests {
             [
                 "INSERT INTO \"public\".\"order items\" (\"id\", \"sku\", \"amount\", \"active\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-1', 120.50, TRUE);",
                 "INSERT INTO \"public\".\"order items\" (\"id\", \"sku\", \"amount\", \"active\") OVERRIDING SYSTEM VALUE VALUES (20, 'sku-2', NULL, FALSE);",
-                format_identity_setval_sql("\"public\".\"order items\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"order items\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2010,8 +1964,9 @@ mod tests {
             sql,
             [
                 "INSERT INTO \"public\".\"staged items\" (\"id\", \"sku\", \"status\", \"note\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-a', 'active', NULL);",
-                format_identity_setval_sql("\"public\".\"staged items\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"staged items\"", "id", &[]).as_str(),
                 "INSERT INTO \"public\".\"staged items\" (\"id\", \"sku\", \"status\", \"note\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'sku-b', DEFAULT, 'DEFAULT');",
+                format_identity_setval_sql("\"public\".\"staged items\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2091,12 +2046,10 @@ mod tests {
             overriding_system_value: true,
             identity_columns: cols(&["id"]),
         };
-        let expected_setval_1 = format_identity_setval_sql("\"public\".\"items\"", "id", &[], 1);
-        let expected_setval_1 = expected_setval_1.as_str();
-        let expected_setval_2 = format_identity_setval_sql("\"public\".\"items\"", "id", &[], 2);
-        let expected_setval_2 = expected_setval_2.as_str();
+        let expected_setval = format_identity_setval_sql("\"public\".\"items\"", "id", &[]);
+        let expected_setval = expected_setval.as_str();
 
-        // 1. Explicit id=1 followed by DEFAULT row -> explicit insert, then setval(needed=1), then DEFAULT insert
+        // 1. Explicit id=1 followed by DEFAULT row -> explicit insert, pre-DEFAULT setval, DEFAULT insert, trailing setval
         let explicit_then_default = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2109,14 +2062,15 @@ mod tests {
             explicit_then_default,
             [
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'a');",
-                expected_setval_1,
+                expected_setval,
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'b');",
+                expected_setval,
             ]
             .join("\n")
         );
 
         // 2. Mixed order: DEFAULT before explicit rows -> explicit rows emitted first in relative order,
-        //    followed by setval(needed=2), followed by two consecutive DEFAULT rows in relative order
+        //    followed by per-DEFAULT setval before each DEFAULT row and a trailing setval
         let mixed_order = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2132,14 +2086,16 @@ mod tests {
             [
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (5, 'exp-5');",
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'exp-1');",
-                expected_setval_2,
+                expected_setval,
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'def-1');",
+                expected_setval,
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'def-2');",
+                expected_setval,
             ]
             .join("\n")
         );
 
-        // 3. Explicit-only rows -> trailing setval(needed=1) so subsequent auto-generated INSERTs do not collide
+        // 3. Explicit-only rows -> trailing setval so subsequent auto-generated INSERTs do not collide
         let explicit_only_cells = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[vec![
@@ -2152,7 +2108,7 @@ mod tests {
             explicit_only_cells,
             [
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'only');",
-                expected_setval_1,
+                expected_setval,
             ]
             .join("\n")
         );
@@ -2223,13 +2179,14 @@ mod tests {
             },
         );
         let quoted_setval =
-            format_identity_setval_sql("\"o'brien\".\"a\"\"b'c\"", "id'col\"1", &[], 1);
+            format_identity_setval_sql("\"o'brien\".\"a\"\"b'c\"", "id'col\"1", &[]);
         assert_eq!(
             quoted_sql,
             [
                 "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (1, 'a');",
                 quoted_setval.as_str(),
                 "INSERT INTO \"o'brien\".\"a\"\"b'c\" (\"id'col\"\"1\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'b');",
+                quoted_setval.as_str(),
             ]
             .join("\n")
         );
@@ -2268,7 +2225,7 @@ mod tests {
             identity_columns: cols(&["id"]),
         };
 
-        // 1. Explicit id=0 + DEFAULT emits direction-aware lattice-filtered CTE setval
+        // 1. Explicit id=0 + DEFAULT emits direction-aware lattice-filtered CTE setval before DEFAULT and at end
         let asc_zero = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2281,8 +2238,9 @@ mod tests {
             asc_zero,
             [
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (0, 'zero');",
-                format_identity_setval_sql("\"public\".\"items\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"items\"", "id", &[]).as_str(),
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'next');",
+                format_identity_setval_sql("\"public\".\"items\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2293,7 +2251,7 @@ mod tests {
         assert!(!asc_zero.contains("LEAST("));
         assert!(!asc_zero.contains("GREATEST("));
 
-        // 2. Descending explicit -1, -2 + DEFAULT uses MIN tail branch and negative window checks
+        // 2. Descending explicit -1, -2 + DEFAULT uses MIN tail branch and negative ordering
         let desc_rows = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2308,15 +2266,16 @@ mod tests {
             [
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (-1, 'd1');",
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (-2, 'd2');",
-                format_identity_setval_sql("\"public\".\"items\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"items\"", "id", &[]).as_str(),
                 "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'd3');",
+                format_identity_setval_sql("\"public\".\"items\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
         assert!(desc_rows.contains("CASE WHEN __dbgate_seq.seqincrement > 0 THEN MAX(__dbgate_occ.x) ELSE MIN(__dbgate_occ.x) END AS tail_val"));
         assert!(desc_rows.contains("__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqstart"));
 
-        // 3. Multi-identity (a, b): (1, 1) + (DEFAULT, 2) -> sync a before row 2, sync b at end
+        // 3. Multi-identity (a, b): (1, 1) + (DEFAULT, 2) -> sync a before row 2, trailing sync a and b
         let multi_opts = SqlInsertOptions {
             schema: Some("public".into()),
             table: Some("dual".into()),
@@ -2344,15 +2303,16 @@ mod tests {
             multi_one_default,
             [
                 "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (1, 1, 'r1');",
-                format_identity_setval_sql("\"public\".\"dual\"", "a", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
                 "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 2, 'r2');",
-                format_identity_setval_sql("\"public\".\"dual\"", "b", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
             ]
             .join("\n")
         );
 
         // 4. Cross-mixed multi-identity (a, b): (DEFAULT, 1) + (1, DEFAULT)
-        //    -> pre-sync a with later explicit values &[1], insert (DEFAULT, 1), sync b, insert (1, DEFAULT), trailing sync a
+        //    -> pre-sync a with later explicit values &[1], insert (DEFAULT, 1), sync b, insert (1, DEFAULT), trailing sync a and b
         let cross_mixed = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
             &[
@@ -2372,11 +2332,12 @@ mod tests {
         assert_eq!(
             cross_mixed,
             [
-                format_identity_setval_sql("\"public\".\"dual\"", "a", &[1], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "a", &[1]).as_str(),
                 "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
-                format_identity_setval_sql("\"public\".\"dual\"", "b", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
                 "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (1, DEFAULT, 'r2');",
-                format_identity_setval_sql("\"public\".\"dual\"", "a", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2396,6 +2357,42 @@ mod tests {
         assert!(renamed.contains("FROM \"public\".\"dual_dst\" AS __dbgate_tbl"));
         assert!(renamed.contains("pg_get_serial_sequence('\"public\".\"dual_dst\"', 'a')"));
         assert!(renamed.contains("pg_get_serial_sequence('\"public\".\"dual_dst\"', 'b')"));
+
+        // 6. Multi-identity where column `a` has ONLY DEFAULTs while `b` has explicit values:
+        //    no spurious setval is emitted for `a`; only `b` is synchronized.
+        let one_col_default_only = format_sql_insert_cells(
+            &cols(&["a", "b", "label"]),
+            &[
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("1".into()),
+                    SqlExportCell::Value("r1".into()),
+                ],
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("r2".into()),
+                ],
+                vec![
+                    SqlExportCell::Default,
+                    SqlExportCell::Value("5".into()),
+                    SqlExportCell::Value("r3".into()),
+                ],
+            ],
+            &multi_opts,
+        );
+        assert_eq!(
+            one_col_default_only,
+            [
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
+                format_identity_setval_sql("\"public\".\"dual\"", "b", &[5]).as_str(),
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, DEFAULT, 'r2');",
+                "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 5, 'r3');",
+                format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
+            ]
+            .join("\n")
+        );
+        assert!(!one_col_default_only.contains("pg_get_serial_sequence('\"public\".\"dual\"', 'a')"));
     }
 
     #[test]
@@ -2480,8 +2477,9 @@ mod tests {
             asc_oob_only,
             [
                 "INSERT INTO \"public\".\"bounded\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (11, 'oob');",
-                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[]).as_str(),
                 "INSERT INTO \"public\".\"bounded\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'def');",
+                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2500,8 +2498,9 @@ mod tests {
             [
                 "INSERT INTO \"public\".\"bounded\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (3, 'in');",
                 "INSERT INTO \"public\".\"bounded\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (11, 'oob');",
-                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[]).as_str(),
                 "INSERT INTO \"public\".\"bounded\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'def');",
+                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2519,8 +2518,9 @@ mod tests {
             desc_oob_only,
             [
                 "INSERT INTO \"public\".\"bounded\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (-11, 'oob');",
-                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[]).as_str(),
                 "INSERT INTO \"public\".\"bounded\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'def');",
+                format_identity_setval_sql("\"public\".\"bounded\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2617,13 +2617,14 @@ mod tests {
             assert_eq!(
                 sql,
                 [
-                    format_identity_setval_sql("\"public\".\"dual\"", "a", &[expected_val], 1).as_str(),
+                    format_identity_setval_sql("\"public\".\"dual\"", "a", &[expected_val]).as_str(),
                     "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
-                    format_identity_setval_sql("\"public\".\"dual\"", "b", &[], 1).as_str(),
+                    format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
                     &format!(
                         "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES ({expected_val}, DEFAULT, 'r2');"
                     ),
-                    format_identity_setval_sql("\"public\".\"dual\"", "a", &[], 1).as_str(),
+                    format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
+                    format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
                 ]
                 .join("\n"),
                 "failed for numeric literal {literal}"
@@ -2672,7 +2673,7 @@ mod tests {
             untyped_identity_sql,
             [
                 "INSERT INTO \"public\".\"untyped_id\" (\"id\", \"note\") OVERRIDING SYSTEM VALUE VALUES (5, '.5e1');",
-                format_identity_setval_sql("\"public\".\"untyped_id\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"untyped_id\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2753,10 +2754,12 @@ mod tests {
         assert_eq!(
             identity_cells_sql,
             [
+                format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
                 "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
-                format_identity_setval_sql("\"public\".\"dual\"", "b", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
                 "INSERT INTO \"public\".\"dual\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES ('1.2', DEFAULT, 'r2');",
-                format_identity_setval_sql("\"public\".\"dual\"", "a", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "a", &[]).as_str(),
+                format_identity_setval_sql("\"public\".\"dual\"", "b", &[]).as_str(),
             ]
             .join("\n")
         );
@@ -2784,15 +2787,15 @@ mod tests {
             json_sql,
             [
                 "INSERT INTO \"public\".\"json_nums\" (\"id\", \"c_int\", \"c_int_whole\", \"c_numeric\", \"c_float8\") OVERRIDING SYSTEM VALUE VALUES ('1.2', '3.4', 1, 1.2, 1.2);",
-                format_identity_setval_sql("\"public\".\"json_nums\"", "id", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"json_nums\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
     }
 
     #[test]
-    fn format_identity_setval_sql_uses_exact_lattice_split_and_collision_free_window_selection() {
-        let sql_single = format_identity_setval_sql("\"public\".\"stepped\"", "id", &[], 1);
+    fn format_identity_setval_sql_uses_exact_lattice_split_and_single_slot_selection() {
+        let sql_single = format_identity_setval_sql("\"public\".\"stepped\"", "id", &[]);
         assert!(sql_single.contains("WITH __dbgate_seq AS (SELECT seqrelid, seqstart, seqincrement, seqmin, seqmax, seqcycle FROM pg_catalog.pg_sequence"));
         assert!(sql_single.contains("FROM \"public\".\"stepped\" AS __dbgate_tbl"));
         assert!(sql_single.contains("__dbgate_occ AS ("));
@@ -2810,30 +2813,26 @@ mod tests {
         // Terminal values are retained in __dbgate_occ (never dropped by val + inc <= seqmax filter)
         assert!(!sql_single.contains("__dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric <= __dbgate_seq.seqmax::numeric"));
         assert!(!sql_single.contains("__dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric >= __dbgate_seq.seqmin::numeric"));
-        // Parity-aware collision check for interleaved CYCLE lattices and fallback to tail_val with is_called = true
+        // Exact single-slot selection (no multi-slot window scan) and fallback to tail_val with is_called = true
         assert!(sql_single.contains(
-            "MOD(__dbgate_o.x::numeric - __dbgate_cands.g, __dbgate_seq.seqincrement::numeric) = 0"
+            "WHERE NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_eq WHERE __dbgate_eq.x::numeric = __dbgate_cands.g) ORDER BY __dbgate_cands.prio ASC, CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_cands.g ELSE -__dbgate_cands.g END ASC LIMIT 1"
         ));
         assert!(sql_single.contains(
             "SELECT setval(pg_get_serial_sequence('\"public\".\"stepped\"', 'id'), COALESCE((SELECT next_val FROM __dbgate_pick), __dbgate_tail.tail_val), (SELECT next_val FROM __dbgate_pick) IS NULL) FROM __dbgate_tail;"
         ));
-        assert!(sql_single.contains("(__dbgate_cands.g + (0::numeric * __dbgate_seq.seqincrement::numeric))"));
+        assert!(!sql_single.contains("DIV("));
 
-        // Multi-DEFAULT window span (N = 2 -> N - 1 = 1) and batch VALUES branch lattice predicate
-        let sql_multi_batch =
-            format_identity_setval_sql("\"public\".\"stepped\"", "id", &[3, 10], 2);
-        assert!(sql_multi_batch.contains("FROM (VALUES (3::bigint), (10::bigint)) AS __dbgate_b(x) WHERE "));
-        assert!(sql_multi_batch.contains(
+        // Batch VALUES branch preserves the exact lattice split predicate
+        let sql_batch = format_identity_setval_sql("\"public\".\"stepped\"", "id", &[3, 10]);
+        assert!(sql_batch.contains("FROM (VALUES (3::bigint), (10::bigint)) AS __dbgate_b(x) WHERE "));
+        assert!(sql_batch.contains(
             "__dbgate_seq.seqincrement > 0 AND ((__dbgate_b.x BETWEEN __dbgate_seq.seqstart AND __dbgate_seq.seqmax AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0) OR (__dbgate_seq.seqcycle AND __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqmin::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
         ));
-        assert!(sql_multi_batch.contains(
+        assert!(sql_batch.contains(
             "__dbgate_seq.seqincrement < 0 AND ((__dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqstart AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0) OR (__dbgate_seq.seqcycle AND __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
         ));
-        assert!(sql_multi_batch.contains("(__dbgate_cands.g + (1::numeric * __dbgate_seq.seqincrement::numeric))"));
-        assert!(sql_multi_batch.contains("DIV(__dbgate_seq.seqmax::numeric - __dbgate_cands.g, __dbgate_seq.seqincrement::numeric)"));
-        assert!(sql_multi_batch.contains("DIV(__dbgate_cands.g - __dbgate_seq.seqmin::numeric, -__dbgate_seq.seqincrement::numeric)"));
 
-        // format_sql_insert_cells passes exact consecutive DEFAULT count (e.g. 2) for runs and 1 for trailing sync
+        // format_sql_insert_cells emits setval before EVERY DEFAULT row AND a trailing setval
         let two_defaults_sql = format_sql_insert_cells(
             &cols(&["id", "label"]),
             &[
@@ -2853,14 +2852,17 @@ mod tests {
             two_defaults_sql,
             [
                 "INSERT INTO \"public\".\"stepped\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (7, 'e');",
-                format_identity_setval_sql("\"public\".\"stepped\"", "id", &[], 2).as_str(),
+                format_identity_setval_sql("\"public\".\"stepped\"", "id", &[]).as_str(),
                 "INSERT INTO \"public\".\"stepped\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'd1');",
+                format_identity_setval_sql("\"public\".\"stepped\"", "id", &[]).as_str(),
                 "INSERT INTO \"public\".\"stepped\" (\"id\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 'd2');",
+                format_identity_setval_sql("\"public\".\"stepped\"", "id", &[]).as_str(),
             ]
             .join("\n")
         );
 
-        // Multi-identity consecutive DEFAULT run before a later explicit value passes both later_values and count=2
+        // Multi-identity consecutive DEFAULT run before later explicit value emits setval before EACH DEFAULT
+        // with the remaining later explicit values, plus trailing setval for both identity columns
         let multi_run_sql = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
             &[
@@ -2891,12 +2893,14 @@ mod tests {
         assert_eq!(
             multi_run_sql,
             [
-                format_identity_setval_sql("\"public\".\"dual_step\"", "a", &[7], 2).as_str(),
+                format_identity_setval_sql("\"public\".\"dual_step\"", "a", &[7]).as_str(),
                 "INSERT INTO \"public\".\"dual_step\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 1, 'r1');",
+                format_identity_setval_sql("\"public\".\"dual_step\"", "a", &[7]).as_str(),
                 "INSERT INTO \"public\".\"dual_step\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (DEFAULT, 2, 'r2');",
-                format_identity_setval_sql("\"public\".\"dual_step\"", "b", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual_step\"", "b", &[]).as_str(),
                 "INSERT INTO \"public\".\"dual_step\" (\"a\", \"b\", \"label\") OVERRIDING SYSTEM VALUE VALUES (7, DEFAULT, 'r3');",
-                format_identity_setval_sql("\"public\".\"dual_step\"", "a", &[], 1).as_str(),
+                format_identity_setval_sql("\"public\".\"dual_step\"", "a", &[]).as_str(),
+                format_identity_setval_sql("\"public\".\"dual_step\"", "b", &[]).as_str(),
             ]
             .join("\n")
         );
