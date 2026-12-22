@@ -549,7 +549,7 @@ export function reconcileRedisDbChange(
 
   const nextSession = {
     ...session,
-    info: { ...session.info, db: targetDb, dbSize: 0 },
+    info: { ...session.info, db: targetDb, dbSize: 0, dbSizeKnown: false },
     databases: ensureRedisDatabases(session.databases, targetDb),
     keys: [],
     cursor: 0,

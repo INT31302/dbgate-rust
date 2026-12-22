@@ -1269,9 +1269,18 @@
                                     {t(lang, redisCaVerified ? 'redis.tlsVerifiedBadge' : 'redis.tlsUnverifiedBadge')}
                                   </span>
                                 {/if}
-                                <span class="mini-badge" title={t(lang, 'redis.dbSizeTitle', { db: session.info.db })}>
-                                  {t(lang, 'redis.dbSize', { count: session.info.dbSize })}
-                                </span>
+                                {#if session.info.dbSizeKnown === false}
+                                  <span
+                                    class="mini-badge"
+                                    title={t(lang, 'redis.dbSizeUnknownTitle', { db: session.info.db })}
+                                  >
+                                    {t(lang, 'redis.dbSizeUnknown')}
+                                  </span>
+                                {:else}
+                                  <span class="mini-badge" title={t(lang, 'redis.dbSizeTitle', { db: session.info.db })}>
+                                    {t(lang, 'redis.dbSize', { count: session.info.dbSize })}
+                                  </span>
+                                {/if}
                                 <EngineIcon engine={session.engine} version={session.info.serverVersion} />
                               </div>
 

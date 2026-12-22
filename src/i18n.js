@@ -508,6 +508,8 @@ export const MESSAGES = {
     'redis.plainModeTitle': '평문 연결',
     'redis.dbSize': '{count}개 키',
     'redis.dbSizeTitle': 'db{db}의 전체 키 수 (근사치)',
+    'redis.dbSizeUnknown': '?개 키',
+    'redis.dbSizeUnknownTitle': 'db{db}의 전체 키 수를 확인할 수 없습니다 (DBSIZE 권한 없음)',
     'redis.serverVersionTitle': 'Redis 서버 버전 {version}',
     'redis.sessionLostTitle': '세션이 종료되었습니다.',
     'redis.sessionLostBody':
@@ -1162,6 +1164,8 @@ export const MESSAGES = {
     'redis.plainModeTitle': 'Plaintext connection',
     'redis.dbSize': '{count} keys',
     'redis.dbSizeTitle': 'Approximate total keys in db{db}',
+    'redis.dbSizeUnknown': '? keys',
+    'redis.dbSizeUnknownTitle': 'Total key count for db{db} is unavailable (DBSIZE permission denied)',
     'redis.serverVersionTitle': 'Redis server version {version}',
     'redis.sessionLostTitle': 'Session ended.',
     'redis.sessionLostBody':

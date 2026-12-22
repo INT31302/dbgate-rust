@@ -1702,7 +1702,7 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
     const session = {
       id: 'conn-1',
       engine: 'redis',
-      info: { host: 'localhost', port: 6379, db: 0, dbSize: 12 },
+      info: { host: 'localhost', port: 6379, db: 0, dbSize: 12, dbSizeKnown: true },
       databases: [0, 1],
       keys: [{ key: 'db0:key', keyType: 'string', ttlSeconds: null }],
       cursor: 42,
@@ -1733,6 +1733,7 @@ describe('ipc.js — Redis expectedDb forwarding, redisCurrentDb, and DB-change 
     assert.equal(res.changed, true);
     assert.equal(res.session.info.db, 3);
     assert.equal(res.session.info.dbSize, 0);
+    assert.equal(res.session.info.dbSizeKnown, false);
     assert.deepEqual(res.session.databases, [0, 1, 3]);
     assert.deepEqual(res.session.keys, []);
     assert.equal(res.session.cursor, 0);

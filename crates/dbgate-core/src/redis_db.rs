@@ -91,6 +91,8 @@ pub struct RedisConnectionInfo {
     pub tls_verified: bool,
     pub server_version: String,
     pub db_size: u64,
+    #[serde(default = "default_true")]
+    pub db_size_known: bool,
     pub ssh_tunnel: Option<SshTunnelInfo>,
     pub ssl_certs: Option<SslCertSummary>,
 }
@@ -258,13 +260,28 @@ struct RedisSpec {
 
 pub struct RedisSession {
     conn: MultiplexedConnection,
+    conn_tx_lock: tokio::sync::RwLock<()>,
     ssh_tunnel: Option<Arc<SshTunnel>>,
     info: RedisConnectionInfo,
     spec: RedisSpec,
     configured_db_count: Option<i64>,
     db_size: AtomicU64,
+    db_size_known: AtomicBool,
     closed: AtomicBool,
     query_timeout: Duration,
+}
+
+struct WatchTxAbortGuard<'a> {
+    closed: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for WatchTxAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.closed.store(true, Ordering::Release);
+        }
+    }
 }
 
 fn percent_decode_str(raw: &str) -> String {
@@ -976,6 +993,7 @@ async fn open_with_spec(
         tls_verified: spec.tls_verified,
         server_version,
         db_size: 0,
+        db_size_known: false,
         ssl_certs: if spec.tls {
             spec.ssl_certs.as_ref().map(|c| c.summary.clone())
         } else {
@@ -985,11 +1003,13 @@ async fn open_with_spec(
 
     let session = RedisSession {
         conn,
+        conn_tx_lock: tokio::sync::RwLock::new(()),
         ssh_tunnel,
         info,
         spec,
         configured_db_count,
         db_size: AtomicU64::new(0),
+        db_size_known: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         query_timeout: Duration::from_secs(QUERY_TIMEOUT_SECS),
     };
@@ -1049,7 +1069,17 @@ impl RedisSession {
     pub fn info(&self) -> RedisConnectionInfo {
         let mut info = self.info.clone();
         info.db_size = self.db_size.load(Ordering::Relaxed);
+        info.db_size_known = self.db_size_known.load(Ordering::Relaxed);
         info
+    }
+
+    fn set_active_db(&mut self, db: i64) {
+        if self.info.db != db {
+            self.info.db = db;
+            self.spec.db = db;
+            self.db_size.store(0, Ordering::Relaxed);
+            self.db_size_known.store(false, Ordering::Relaxed);
+        }
     }
 
     pub fn databases(&self) -> Vec<i64> {
@@ -1104,6 +1134,7 @@ impl RedisSession {
         self.info.db = target_db;
         self.spec.db = target_db;
         self.db_size.store(0, Ordering::Relaxed);
+        self.db_size_known.store(false, Ordering::Relaxed);
         self.scan(None, Some(0), Some(DEFAULT_SCAN_COUNT)).await
     }
 
@@ -1113,6 +1144,15 @@ impl RedisSession {
     }
 
     async fn run_bounded<T>(
+        &self,
+        redact_args: bool,
+        fut: impl std::future::Future<Output = Result<T, RedisError>>,
+    ) -> Result<T, CommandError> {
+        let _read_guard = self.conn_tx_lock.read().await;
+        self.run_bounded_unlocked(redact_args, fut).await
+    }
+
+    async fn run_bounded_unlocked<T>(
         &self,
         redact_args: bool,
         fut: impl std::future::Future<Output = Result<T, RedisError>>,
@@ -1156,7 +1196,8 @@ impl RedisSession {
             .unwrap_or("*")
             .to_owned();
         let is_wildcard = pattern == "*";
-        let mut cur = cursor.unwrap_or(0);
+        let start_cursor = cursor.unwrap_or(0);
+        let mut cur = start_cursor;
         let limit = count
             .unwrap_or(DEFAULT_SCAN_COUNT)
             .clamp(1, MAX_PREVIEW_ROWS);
@@ -1215,9 +1256,17 @@ impl RedisSession {
                     })
                 })
                 .await?;
-            if db_size_known {
+            let (db_size, db_size_known) = if db_size_known {
                 self.db_size.store(db_size, Ordering::Relaxed);
-            }
+                self.db_size_known.store(true, Ordering::Relaxed);
+                (db_size, true)
+            } else if is_wildcard && start_cursor == 0 && next_cursor == 0 {
+                self.db_size.store(0, Ordering::Relaxed);
+                self.db_size_known.store(true, Ordering::Relaxed);
+                (0, true)
+            } else {
+                (db_size, false)
+            };
             return Ok(RedisScanResponse {
                 keys: Vec::new(),
                 cursor: next_cursor,
@@ -1252,10 +1301,6 @@ impl RedisSession {
             })
             .await?;
 
-        if db_size_known {
-            self.db_size.store(db_size, Ordering::Relaxed);
-        }
-
         let mut entries = Vec::with_capacity(raw_keys.len());
         for (idx, key) in raw_keys.into_iter().enumerate() {
             let key_type = pipe_values
@@ -1277,6 +1322,19 @@ impl RedisSession {
             });
         }
         entries.sort_by(|a, b| a.key.cmp(&b.key));
+
+        let (db_size, db_size_known) = if db_size_known {
+            self.db_size.store(db_size, Ordering::Relaxed);
+            self.db_size_known.store(true, Ordering::Relaxed);
+            (db_size, true)
+        } else if is_wildcard && start_cursor == 0 && next_cursor == 0 {
+            let exact_len = entries.len() as u64;
+            self.db_size.store(exact_len, Ordering::Relaxed);
+            self.db_size_known.store(true, Ordering::Relaxed);
+            (exact_len, true)
+        } else {
+            (db_size, false)
+        };
 
         Ok(RedisScanResponse {
             keys: entries,
@@ -2122,16 +2180,24 @@ impl RedisSession {
         }
     }
 
-    async fn best_effort_unwatch(&self) {
+    async fn best_effort_unwatch_unlocked(&self) -> bool {
         if self.is_closed() {
-            return;
+            return false;
         }
         let mut conn = self.conn.clone();
-        let _ = self
-            .run_bounded(false, async move {
+        match self
+            .run_bounded_unlocked(false, async move {
                 redis::cmd("UNWATCH").query_async::<Value>(&mut conn).await
             })
-            .await;
+            .await
+        {
+            Ok(Value::Okay) => true,
+            Ok(Value::SimpleString(s)) if s.eq_ignore_ascii_case("OK") => true,
+            _ => {
+                self.closed.store(true, Ordering::Release);
+                false
+            }
+        }
     }
 
     async fn list_set_cas(
@@ -2175,21 +2241,56 @@ impl RedisSession {
         expected: &str,
         value: &str,
     ) -> Result<bool, CommandError> {
+        // Exclusive lock over the shared MultiplexedConnection so concurrent requests cannot
+        // interleave into WATCH/MULTI/EXEC or cancel our watch via UNWATCH.
+        // Declared before `abort_guard` so on cancellation/return, `abort_guard` marks `closed`
+        // while `_tx_guard` is still held, preventing waiting tasks from seeing a poisoned conn.
+        let _tx_guard = self.conn_tx_lock.write().await;
+        if self.is_closed() {
+            return Err(CommandError::connection_closed(
+                None,
+                "Redis 연결이 종료되었습니다. 다시 연결해 주세요.",
+            ));
+        }
+
+        let mut abort_guard = WatchTxAbortGuard {
+            closed: &self.closed,
+            armed: true,
+        };
+
         let key_owned = key.to_owned();
         let mut conn = self.conn.clone();
-        let _: Value = self
-            .run_bounded(false, async move {
+        match self
+            .run_bounded_unlocked(false, async move {
                 redis::cmd("WATCH")
                     .arg(&key_owned)
-                    .query_async(&mut conn)
+                    .query_async::<Value>(&mut conn)
                     .await
             })
-            .await?;
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                abort_guard.armed = false;
+                return Err(CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if !err.disconnected {
+                    abort_guard.armed = false;
+                }
+                return Err(err);
+            }
+        }
 
         let key_owned = key.to_owned();
         let mut conn = self.conn.clone();
         let key_type = match self
-            .run_bounded(false, async move {
+            .run_bounded_unlocked(false, async move {
                 redis::cmd("TYPE")
                     .arg(&key_owned)
                     .query_async::<String>(&mut conn)
@@ -2198,23 +2299,33 @@ impl RedisSession {
             .await
         {
             Ok(kt) => kt,
-            Err(err) => {
+            Err(mut err) => {
                 if !err.disconnected {
-                    self.best_effort_unwatch().await;
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
                 }
                 return Err(err);
             }
         };
 
         if key_type != "list" {
-            self.best_effort_unwatch().await;
+            if !self.best_effort_unwatch_unlocked().await {
+                return Err(CommandError::connection_closed(
+                    None,
+                    "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                ));
+            }
+            abort_guard.armed = false;
             return Ok(false);
         }
 
         let key_owned = key.to_owned();
         let mut conn = self.conn.clone();
         let lindex_val = match self
-            .run_bounded(false, async move {
+            .run_bounded_unlocked(false, async move {
                 redis::cmd("LINDEX")
                     .arg(&key_owned)
                     .arg(index)
@@ -2224,11 +2335,15 @@ impl RedisSession {
             .await
         {
             Ok(val) => val,
-            Err(err) => {
+            Err(mut err) => {
                 if !err.disconnected {
-                    self.best_effort_unwatch().await;
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
                 }
-                if err.code.as_deref() == Some("WRONGTYPE") {
+                if !err.disconnected && err.code.as_deref() == Some("WRONGTYPE") {
                     return Ok(false);
                 }
                 return Err(err);
@@ -2236,28 +2351,55 @@ impl RedisSession {
         };
 
         if !redis_value_matches_expected(&lindex_val, expected) {
-            self.best_effort_unwatch().await;
+            if !self.best_effort_unwatch_unlocked().await {
+                return Err(CommandError::connection_closed(
+                    None,
+                    "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                ));
+            }
+            abort_guard.armed = false;
             return Ok(false);
         }
 
         let mut conn = self.conn.clone();
-        if let Err(err) = self
-            .run_bounded(false, async move {
+        match self
+            .run_bounded_unlocked(false, async move {
                 redis::cmd("MULTI").query_async::<Value>(&mut conn).await
             })
             .await
         {
-            if !err.disconnected {
-                self.best_effort_unwatch().await;
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if self.best_effort_unwatch_unlocked().await {
+                    abort_guard.armed = false;
+                } else {
+                    err.disconnected = true;
+                }
+                return Err(err);
             }
-            return Err(err);
+            Ok(_) => {}
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
         }
 
         let key_owned = key.to_owned();
         let val_owned = value.to_owned();
         let mut conn = self.conn.clone();
         match self
-            .run_bounded(false, async move {
+            .run_bounded_unlocked(false, async move {
                 redis::cmd("LSET")
                     .arg(&key_owned)
                     .arg(index)
@@ -2276,15 +2418,22 @@ impl RedisSession {
                 );
                 if !self.is_closed() {
                     let mut conn = self.conn.clone();
-                    if self
-                        .run_bounded(false, async move {
+                    match self
+                        .run_bounded_unlocked(false, async move {
                             redis::cmd("DISCARD").query_async::<Value>(&mut conn).await
                         })
                         .await
-                        .is_err()
                     {
-                        self.closed.store(true, Ordering::Release);
-                        err.disconnected = true;
+                        Ok(Value::Okay) => {
+                            abort_guard.armed = false;
+                        }
+                        Ok(Value::SimpleString(s)) if s.eq_ignore_ascii_case("OK") => {
+                            abort_guard.armed = false;
+                        }
+                        _ => {
+                            self.closed.store(true, Ordering::Release);
+                            err.disconnected = true;
+                        }
                     }
                 }
                 return Err(err);
@@ -2293,15 +2442,22 @@ impl RedisSession {
             Err(mut err) => {
                 if !err.disconnected && !self.is_closed() {
                     let mut conn = self.conn.clone();
-                    if self
-                        .run_bounded(false, async move {
+                    match self
+                        .run_bounded_unlocked(false, async move {
                             redis::cmd("DISCARD").query_async::<Value>(&mut conn).await
                         })
                         .await
-                        .is_err()
                     {
-                        self.closed.store(true, Ordering::Release);
-                        err.disconnected = true;
+                        Ok(Value::Okay) => {
+                            abort_guard.armed = false;
+                        }
+                        Ok(Value::SimpleString(s)) if s.eq_ignore_ascii_case("OK") => {
+                            abort_guard.armed = false;
+                        }
+                        _ => {
+                            self.closed.store(true, Ordering::Release);
+                            err.disconnected = true;
+                        }
                     }
                 }
                 return Err(err);
@@ -2310,15 +2466,36 @@ impl RedisSession {
 
         let mut conn = self.conn.clone();
         let exec_val = match self
-            .run_bounded(false, async move {
+            .run_bounded_unlocked(false, async move {
                 redis::cmd("EXEC").query_async::<Value>(&mut conn).await
             })
             .await
         {
-            Ok(val) => val,
-            Err(err) => {
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if self.best_effort_unwatch_unlocked().await {
+                    abort_guard.armed = false;
+                } else {
+                    err.disconnected = true;
+                }
+                return Err(err);
+            }
+            Ok(val) => {
+                abort_guard.armed = false;
+                val
+            }
+            Err(mut err) => {
                 if !err.disconnected {
-                    self.best_effort_unwatch().await;
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
                 }
                 return Err(err);
             }
@@ -2336,12 +2513,6 @@ impl RedisSession {
                 Some(_) => Ok(true),
                 None => Ok(false),
             },
-            Value::ServerError(se) => Err(CommandError::redis_command(
-                Some(se.code().to_owned()),
-                se.details()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| se.to_string()),
-            )),
             _ => Ok(true),
         }
     }
@@ -2376,8 +2547,7 @@ impl RedisSession {
         };
 
         if let Some(db) = parse_redis_client_info_db(&info_text) {
-            self.info.db = db;
-            self.spec.db = db;
+            self.set_active_db(db);
             Ok(db)
         } else {
             self.closed.store(true, Ordering::Release);
@@ -2484,8 +2654,7 @@ impl RedisSession {
                                 match replies.get(q_idx) {
                                     Some(Value::ServerError(_)) => {}
                                     Some(_) => {
-                                        self.info.db = db_num;
-                                        self.spec.db = db_num;
+                                        self.set_active_db(db_num);
                                     }
                                     None => {
                                         needs_resync = true;
@@ -2525,20 +2694,17 @@ impl RedisSession {
                     queued_cmd_idx = 0;
                     queued_db_changes.clear();
                     queued_uncertain_db = false;
-                    self.info.db = 0;
-                    self.spec.db = 0;
+                    self.set_active_db(0);
                 }
             } else if is_reset {
                 if !matches!(val, Value::ServerError(_)) {
-                    self.info.db = 0;
-                    self.spec.db = 0;
+                    self.set_active_db(0);
                 }
             } else if let Some(db_num) = maybe_select_db {
                 if matches!(val, Value::Okay)
                     || matches!(&val, Value::SimpleString(s) if s.eq_ignore_ascii_case("OK"))
                 {
-                    self.info.db = db_num;
-                    self.spec.db = db_num;
+                    self.set_active_db(db_num);
                 }
             } else if cmd_name == "SELECT"
                 && (matches!(val, Value::Okay)
@@ -6145,5 +6311,644 @@ mod tests {
         assert_eq!(res.current_db, 0);
         assert!(res.formatted.len() <= MAX_PREVIEW_BYTES);
         assert!(res.formatted.chars().all(|c| c == '가'));
+    }
+
+    fn read_mock_resp_command(
+        reader: &mut std::io::BufReader<std::net::TcpStream>,
+    ) -> Option<Vec<String>> {
+        use std::io::{BufRead, Read};
+
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let count: usize = line.trim().strip_prefix('*')?.parse().ok()?;
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            line.clear();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let len: usize = line.trim().strip_prefix('$')?.parse().ok()?;
+            let mut buf = vec![0u8; len + 2];
+            reader.read_exact(&mut buf).ok()?;
+            args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+        }
+        Some(args)
+    }
+
+    #[test]
+    fn redis_list_set_cas_watch_serializes_concurrent_session_requests() {
+        use std::io::{BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let (lindex_a_tx_b, lindex_a_rx_b) = tokio::sync::oneshot::channel::<()>();
+        let (lindex_a_tx_c, lindex_a_rx_c) = tokio::sync::oneshot::channel::<()>();
+        let (peer_b_started_tx, peer_b_started_rx) = std::sync::mpsc::channel::<()>();
+        let (peer_c_started_tx, peer_c_started_rx) = std::sync::mpsc::channel::<()>();
+
+        let violations = Arc::new(Mutex::new(Vec::<String>::new()));
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let unwatch_count = Arc::new(AtomicUsize::new(0));
+        let rpush_count = Arc::new(AtomicUsize::new(0));
+
+        let violations_srv = Arc::clone(&violations);
+        let exec_srv = Arc::clone(&exec_count);
+        let unwatch_srv = Arc::clone(&unwatch_count);
+        let rpush_srv = Arc::clone(&rpush_count);
+
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut active_watch_key: Option<String> = None;
+            let mut in_multi = false;
+            let mut pending_lset: Option<(String, String)> = None;
+            let mut list_a_val = "A".to_owned();
+            let mut list_c_vals: Vec<String> = Vec::new();
+            let mut lindex_a_tx_b = Some(lindex_a_tx_b);
+            let mut lindex_a_tx_c = Some(lindex_a_tx_c);
+
+            while let Some(args) = read_mock_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                let key = args.get(1).map(String::as_str).unwrap_or("");
+
+                if let Some(ref wk) = active_watch_key {
+                    let allowed = match cmd.as_str() {
+                        "TYPE" | "LINDEX" | "LSET" => key == wk.as_str(),
+                        "MULTI" | "EXEC" | "DISCARD" | "UNWATCH" => true,
+                        _ => false,
+                    };
+                    if !allowed {
+                        violations_srv.lock().unwrap().push(format!(
+                            "interleaved command {args:?} while WATCH active on {wk}"
+                        ));
+                    }
+                }
+
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":3\r\n");
+                    }
+                    "EVAL" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM this user has no permissions to run the 'eval' command\r\n",
+                        );
+                    }
+                    "WATCH" => {
+                        active_watch_key = Some(key.to_owned());
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "UNWATCH" => {
+                        unwatch_srv.fetch_add(1, Ordering::SeqCst);
+                        active_watch_key = None;
+                        in_multi = false;
+                        pending_lset = None;
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "DISCARD" => {
+                        active_watch_key = None;
+                        in_multi = false;
+                        pending_lset = None;
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "TYPE" => {
+                        let _ = writer.write_all(b"+list\r\n");
+                    }
+                    "TTL" => {
+                        let _ = writer.write_all(b":-1\r\n");
+                    }
+                    "LINDEX" => {
+                        if key == "listA" {
+                            if let Some(tx) = lindex_a_tx_b.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(tx) = lindex_a_tx_c.take() {
+                                let _ = tx.send(());
+                            }
+                            let _ = peer_b_started_rx.recv_timeout(Duration::from_secs(2));
+                            let _ = peer_c_started_rx.recv_timeout(Duration::from_secs(2));
+                            // Hold listA's WATCH transaction open briefly so concurrent tasks
+                            // definitely queue against conn_tx_lock (and would interleave if unlocked).
+                            std::thread::sleep(Duration::from_millis(60));
+                            let _ = write!(writer, "${}\r\n{}\r\n", list_a_val.len(), list_a_val);
+                        } else if key == "listB" {
+                            let val = "B-changed";
+                            let _ = write!(writer, "${}\r\n{}\r\n", val.len(), val);
+                        } else {
+                            let _ = writer.write_all(b"$-1\r\n");
+                        }
+                    }
+                    "MULTI" => {
+                        in_multi = true;
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "LSET" if in_multi => {
+                        let new_val = args.get(3).cloned().unwrap_or_default();
+                        pending_lset = Some((key.to_owned(), new_val));
+                        let _ = writer.write_all(b"+QUEUED\r\n");
+                    }
+                    "EXEC" => {
+                        exec_srv.fetch_add(1, Ordering::SeqCst);
+                        if let Some((k, v)) = pending_lset.take() {
+                            if k == "listA" {
+                                list_a_val = v;
+                            }
+                        }
+                        in_multi = false;
+                        active_watch_key = None;
+                        let _ = writer.write_all(b"*1\r\n+OK\r\n");
+                    }
+                    "RPUSH" => {
+                        rpush_srv.fetch_add(1, Ordering::SeqCst);
+                        if key == "listC" {
+                            list_c_vals.push(args.get(2).cloned().unwrap_or_default());
+                        }
+                        let _ = write!(writer, ":{}\r\n", list_c_vals.len());
+                    }
+                    "LLEN" => {
+                        let len = if key == "listC" {
+                            list_c_vals.len()
+                        } else {
+                            1
+                        };
+                        let _ = write!(writer, ":{len}\r\n");
+                    }
+                    "LRANGE" => {
+                        if key == "listA" {
+                            let _ = write!(
+                                writer,
+                                "*1\r\n${}\r\n{}\r\n",
+                                list_a_val.len(),
+                                list_a_val
+                            );
+                        } else if key == "listC" {
+                            let _ = write!(writer, "*{}\r\n", list_c_vals.len());
+                            for item in &list_c_vals {
+                                let _ = write!(writer, "${}\r\n{}\r\n", item.len(), item);
+                            }
+                        } else {
+                            let _ = writer.write_all(b"*0\r\n");
+                        }
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+            let session = Arc::new(session);
+
+            let input_a = RedisKeyMutationInput::ListSet {
+                key: "listA".into(),
+                index: 0,
+                value: "A-edited".into(),
+                expected_value: Some("A".into()),
+            };
+            let input_b = RedisKeyMutationInput::ListSet {
+                key: "listB".into(),
+                index: 0,
+                value: "B-edited".into(),
+                expected_value: Some("B".into()),
+            };
+            let input_c = RedisKeyMutationInput::ListPush {
+                key: "listC".into(),
+                value: "x".into(),
+                position: Some(RedisListPushPosition::Tail),
+            };
+
+            let s_a = Arc::clone(&session);
+            let s_b = Arc::clone(&session);
+            let s_c = Arc::clone(&session);
+
+            let (res_a, res_b, res_c) = tokio::join!(
+                async move { s_a.mutate_key(&input_a).await },
+                async move {
+                    let _ = lindex_a_rx_b.await;
+                    let _ = peer_b_started_tx.send(());
+                    s_b.mutate_key(&input_b).await
+                },
+                async move {
+                    let _ = lindex_a_rx_c.await;
+                    let _ = peer_c_started_tx.send(());
+                    s_c.mutate_key(&input_c).await
+                },
+            );
+
+            let preview_a = res_a.expect("listA CAS should succeed cleanly");
+            assert_eq!(preview_a.rows, vec![vec!["0", "A-edited"]]);
+
+            let err_b = res_b.expect_err("listB CAS mismatch should fail with conflict");
+            assert_eq!(err_b.kind, ErrorKind::Validation);
+            assert_eq!(err_b.code.as_deref(), Some(REDIS_LIST_ITEM_CHANGED_CODE));
+            assert!(!err_b.disconnected);
+
+            let preview_c = res_c.expect("listC RPUSH should succeed cleanly");
+            assert_eq!(preview_c.rows, vec![vec!["0", "x"]]);
+            assert!(!session.is_closed());
+
+            drop(session);
+        });
+        let _ = server.join();
+
+        let recorded_violations = violations.lock().unwrap();
+        assert!(
+            recorded_violations.is_empty(),
+            "expected zero interleaved commands during WATCH..EXEC, got: {recorded_violations:?}"
+        );
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+        assert_eq!(unwatch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(rpush_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn redis_list_set_cas_watch_drop_marks_session_closed_and_blocks_subsequent_commands() {
+        use std::io::{BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (lindex_tx, lindex_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut lindex_tx = Some(lindex_tx);
+
+            while let Some(args) = read_mock_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":1\r\n");
+                    }
+                    "EVAL" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM this user has no permissions to run the 'eval' command\r\n",
+                        );
+                    }
+                    "WATCH" => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "TYPE" => {
+                        let _ = writer.write_all(b"+list\r\n");
+                    }
+                    "LINDEX" => {
+                        if let Some(tx) = lindex_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        let _ = writer.write_all(b"$1\r\nA\r\n");
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+            let session = Arc::new(session);
+
+            let task_session = Arc::clone(&session);
+            let handle = tokio::spawn(async move {
+                task_session
+                    .mutate_key(&RedisKeyMutationInput::ListSet {
+                        key: "cancel_list".into(),
+                        index: 0,
+                        value: "updated".into(),
+                        expected_value: Some("A".into()),
+                    })
+                    .await
+            });
+
+            // Wait until WATCH succeeded and LINDEX is in-flight before aborting the task.
+            lindex_rx.await.unwrap();
+            handle.abort();
+            let join_err = handle.await.unwrap_err();
+            assert!(join_err.is_cancelled());
+
+            assert!(session.is_closed());
+            let get_err = session.get_key("cancel_list").await.unwrap_err();
+            assert_eq!(get_err.kind, ErrorKind::ConnectionClosed);
+            assert!(get_err.disconnected);
+
+            let scan_err = session.scan(None, Some(0), Some(10)).await.unwrap_err();
+            assert_eq!(scan_err.kind, ErrorKind::ConnectionClosed);
+            assert!(scan_err.disconnected);
+
+            let _ = release_tx.send(());
+            drop(session);
+        });
+        let _ = server.join();
+    }
+
+    #[test]
+    fn redis_list_set_cas_watch_unwatch_error_marks_session_closed() {
+        use std::io::{BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+
+            while let Some(args) = read_mock_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SCAN" => {
+                        let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(b":0\r\n");
+                    }
+                    "EVAL" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM this user has no permissions to run the 'eval' command\r\n",
+                        );
+                    }
+                    "WATCH" => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "TYPE" => {
+                        let _ = writer.write_all(b"+string\r\n");
+                    }
+                    "UNWATCH" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM this user has no permissions to run the 'unwatch' command\r\n",
+                        );
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (session, _) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+
+            let err = session
+                .list_set_cas_watch("str_key", 0, "A", "B")
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::ConnectionClosed);
+            assert!(err.disconnected);
+            assert!(session.is_closed());
+
+            let next_err = session.get_key("str_key").await.unwrap_err();
+            assert_eq!(next_err.kind, ErrorKind::ConnectionClosed);
+            assert!(next_err.disconnected);
+            drop(session);
+        });
+        let _ = server.join();
+    }
+
+    #[test]
+    fn redis_db_size_known_tracks_dbsize_noperm_on_connect_and_switch_database() {
+        use std::io::{BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut current_db = 0i64;
+            let mut db0_scan_calls = 0usize;
+
+            while let Some(args) = read_mock_resp_command(&mut reader) {
+                let cmd = args[0].to_ascii_uppercase();
+                let key = args.get(1).map(String::as_str).unwrap_or("");
+                match cmd.as_str() {
+                    "INFO" => {
+                        let body = "redis_version:7.4.0\r\n";
+                        let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                    }
+                    "CONFIG" => {
+                        let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                    }
+                    "SELECT" => {
+                        current_db = key.parse::<i64>().unwrap_or(0);
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                    "DBSIZE" => {
+                        let _ = writer.write_all(
+                            b"-NOPERM User has no permissions to run the 'dbsize' command\r\n",
+                        );
+                    }
+                    "SCAN" => {
+                        let pattern = args.get(3).map(String::as_str).unwrap_or("*");
+                        match current_db {
+                            0 => {
+                                db0_scan_calls += 1;
+                                if db0_scan_calls <= MAX_SCAN_ROUNDTRIPS {
+                                    // Non-zero cursor across the first scan page (`has_more = true`).
+                                    let _ = writer
+                                        .write_all(b"*2\r\n$1\r\n7\r\n*1\r\n$2\r\nk0\r\n");
+                                } else {
+                                    let _ = writer
+                                        .write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$2\r\nk1\r\n");
+                                }
+                            }
+                            1 => {
+                                // Complete unfiltered page 0 (`cursor == 0`) with 2 live + 1 expired key.
+                                let _ = writer.write_all(
+                                    b"*2\r\n$1\r\n0\r\n*3\r\n$6\r\nlive:1\r\n$9\r\nexpired:1\r\n$6\r\nlive:2\r\n",
+                                );
+                            }
+                            2 => {
+                                if pattern == "*" {
+                                    let _ = writer
+                                        .write_all(b"*2\r\n$2\r\n11\r\n*1\r\n$2\r\nk2\r\n");
+                                } else {
+                                    // Filtered scan returning cursor 0 must still leave db_size_known false.
+                                    let _ = writer
+                                        .write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$2\r\nk2\r\n");
+                                }
+                            }
+                            3 => {
+                                // Complete empty DB scan (`cursor == 0`, 0 keys).
+                                let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                            }
+                            _ => {
+                                let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                            }
+                        }
+                    }
+                    "TYPE" => {
+                        if key == "expired:1" {
+                            let _ = writer.write_all(b"+none\r\n");
+                        } else {
+                            let _ = writer.write_all(b"+string\r\n");
+                        }
+                    }
+                    "TTL" => {
+                        if key == "expired:1" {
+                            let _ = writer.write_all(b":-2\r\n");
+                        } else {
+                            let _ = writer.write_all(b":-1\r\n");
+                        }
+                    }
+                    _ => {
+                        let _ = writer.write_all(b"+OK\r\n");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        crate::block_on(async {
+            let (mut session, initial_scan) = open(&RedisConnectInput::Params {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                db: Some(0),
+                username: None,
+                password: None,
+                tls: Some(false),
+                tls_verify: None,
+                ssl_certs: None,
+                ssh_tunnel: None,
+            })
+            .await
+            .unwrap();
+
+            // Initial connect on DB 0: DBSIZE NOPERM + cursor != 0 -> unknown total
+            assert!(initial_scan.has_more);
+            assert!(!initial_scan.db_size_known);
+            assert!(!session.info().db_size_known);
+            assert_eq!(session.info().db_size, 0);
+            let info_json = serde_json::to_value(session.info()).unwrap();
+            assert_eq!(info_json["dbSizeKnown"], false);
+
+            // Second page (start_cursor = 7, next_cursor = 0) with DBSIZE NOPERM -> still unknown
+            let page2 = session.scan(None, Some(7), Some(10)).await.unwrap();
+            assert!(!page2.has_more);
+            assert!(!page2.db_size_known);
+            assert!(!session.info().db_size_known);
+
+            // switch_database to DB 1: unfiltered cursor 0 -> 0 enumerates all 2 live keys
+            let db1_scan = session.switch_database("1").await.unwrap();
+            assert!(!db1_scan.has_more);
+            assert_eq!(db1_scan.keys.len(), 2);
+            assert!(db1_scan.db_size_known);
+            assert_eq!(db1_scan.db_size, 2);
+            assert!(session.info().db_size_known);
+            assert_eq!(session.info().db_size, 2);
+
+            // switch_database to DB 2: DBSIZE NOPERM + has_more = true resets db_size_known to false
+            let db2_scan = session.switch_database("2").await.unwrap();
+            assert!(db2_scan.has_more);
+            assert!(!db2_scan.db_size_known);
+            assert!(!session.info().db_size_known);
+            assert_eq!(session.info().db_size, 0);
+
+            // Filtered scan on DB 2 with cursor 0 must not mark db_size_known true
+            let db2_filtered = session.scan(Some("k2*"), Some(0), Some(10)).await.unwrap();
+            assert!(!db2_filtered.has_more);
+            assert!(!db2_filtered.db_size_known);
+            assert!(!session.info().db_size_known);
+
+            // switch_database to DB 3: empty DB complete scan sets db_size_known = true, db_size = 0
+            let db3_scan = session.switch_database("3").await.unwrap();
+            assert!(!db3_scan.has_more);
+            assert!(db3_scan.keys.is_empty());
+            assert!(db3_scan.db_size_known);
+            assert_eq!(db3_scan.db_size, 0);
+            assert!(session.info().db_size_known);
+            assert_eq!(session.info().db_size, 0);
+
+            drop(session);
+        });
+        let _ = server.join();
     }
 }

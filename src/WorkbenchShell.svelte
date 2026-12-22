@@ -2007,6 +2007,13 @@
       const latest = getSession(connectionId);
       if (!latest || latest.info?.db !== expectedDb || latest.scanSeq !== scanSeq) return;
       const nextKeys = append ? dedupeKeys([...(latest.keys || []), ...(data.keys || [])]) : dedupeKeys(data.keys);
+      const trimmedPattern = String(pattern ?? '').trim();
+      const nextDbSizeInfo =
+        data.dbSizeKnown !== false
+          ? { dbSize: data.dbSize ?? latest.info.dbSize, dbSizeKnown: true }
+          : !append && (!trimmedPattern || trimmedPattern === '*') && !data.hasMore
+            ? { dbSize: nextKeys.length, dbSizeKnown: true }
+            : { dbSize: latest.info.dbSize, dbSizeKnown: latest.info.dbSizeKnown };
       updateSession(connectionId, {
         busy: '',
         keys: nextKeys,
@@ -2014,7 +2021,7 @@
         hasMore: Boolean(data.hasMore),
         info: {
           ...latest.info,
-          dbSize: data.dbSizeKnown !== false ? (data.dbSize ?? latest.info.dbSize) : latest.info.dbSize,
+          ...nextDbSizeInfo,
         },
       });
     } catch (e) {

@@ -1332,6 +1332,7 @@ mod tests {
                 tls_verified: true,
                 server_version: "7.4.7".into(),
                 db_size: 12,
+                db_size_known: true,
                 ssl_certs: Some(SslCertSummary {
                     ca_cert_path: Some("/tmp/ca.crt".into()),
                     client_cert_path: None,
@@ -1352,6 +1353,7 @@ mod tests {
         assert_eq!(redis_json["connectionId"], "conn-2");
         assert_eq!(redis_json["info"]["tlsActive"], true);
         assert_eq!(redis_json["info"]["dbSize"], 12);
+        assert_eq!(redis_json["info"]["dbSizeKnown"], true);
         assert_eq!(
             redis_json["info"]["sslCerts"],
             serde_json::json!({
