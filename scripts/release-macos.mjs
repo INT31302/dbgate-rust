@@ -1,11 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dmgName, packageInfo, productName, rootDir } from './gpui-package.mjs';
 
 const REPO = 'INT31302/dbgate-rust';
-const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 function parseArgs(argv) {
   const opts = {
@@ -43,15 +41,15 @@ function parseArgs(argv) {
 function printHelp() {
   console.log(`Usage: npm run release:macos -- [options]
 
-Builds, signs, and uploads a macOS Apple Silicon GitHub Release locally.
+Builds the GPUI disk image for Apple Silicon and prepares a GitHub release.
 
 Options:
-  --notes <text>        Release notes text for latest.json
-  --notes-file <path>   File containing release notes for latest.json
+  --notes <text>        Release notes text
+  --notes-file <path>   File containing release notes
   --dry-run             Run checks, tests, and build without tagging or uploading
   --publish             Publish the GitHub Release immediately (default: --draft)
   --allow-dirty         Allow running with uncommitted local changes
-  --skip-tests          Skip local cargo test --locked before building
+  --skip-tests          Skip tooling and Rust tests before building
   -h, --help            Show this help message
 `);
 }
@@ -84,42 +82,6 @@ function runInherit(cmd, args, env = process.env) {
   if (res.status !== 0) {
     process.exit(res.status ?? 1);
   }
-}
-
-function verifyVersions() {
-  const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'));
-  const metaRes = runCapture('cargo', [
-    'metadata',
-    '--locked',
-    '--no-deps',
-    '--format-version',
-    '1',
-    '--manifest-path',
-    'src-tauri/Cargo.toml',
-  ]);
-  const meta = JSON.parse(metaRes.stdout);
-  const cargoVersion = meta.packages?.[0]?.version;
-  if (!cargoVersion) {
-    throw new Error('Could not read package version from src-tauri/Cargo.toml via cargo metadata.');
-  }
-  if (pkg.version !== cargoVersion) {
-    throw new Error(`Version mismatch: package.json=${pkg.version} vs src-tauri/Cargo.toml=${cargoVersion}`);
-  }
-  const tauriConf = JSON.parse(readFileSync(join(rootDir, 'src-tauri', 'tauri.conf.json'), 'utf8'));
-  return {
-    version: cargoVersion,
-    productName: tauriConf.productName || 'Dbgate-rs',
-  };
-}
-
-function verifySigningKeyExists() {
-  const fromEnv = process.env.TAURI_SIGNING_PRIVATE_KEY?.trim();
-  if (fromEnv) return;
-  const defaultPath = join(homedir(), '.tauri', 'dbgate-rs.key');
-  if (existsSync(defaultPath)) return;
-  throw new Error(
-    `Missing TAURI_SIGNING_PRIVATE_KEY environment variable and default key file not found at ${defaultPath}.`,
-  );
 }
 
 function resolveCommitOfTagLocal(tag) {
@@ -161,8 +123,7 @@ function main() {
     }
   }
 
-  verifySigningKeyExists();
-  const { version, productName } = verifyVersions();
+  const { version, output } = packageInfo();
   const tag = `v${version}`;
   const headSha = runCapture('git', ['rev-parse', 'HEAD']).stdout.trim();
 
@@ -183,7 +144,7 @@ function main() {
       throw new Error(msg);
     }
   }
-  const remoteTagSha = resolveCommitOfTagRemote(tag);
+  const remoteTagSha = opts.dryRun ? null : resolveCommitOfTagRemote(tag);
   if (remoteTagSha && remoteTagSha !== headSha) {
     const msg = `Remote tag ${tag} on origin points to ${remoteTagSha.slice(0, 7)}, not HEAD (${headSha.slice(0, 7)}).`;
     if (opts.dryRun) {
@@ -195,32 +156,11 @@ function main() {
 
   console.log(`\n==> Preparing local macOS release for ${productName} ${tag} (${headSha.slice(0, 7)})`);
 
-  if (!opts.skipTests) {
-    console.log('\n==> Building frontend and running macOS Rust tests...');
-    runInherit('npm', ['run', 'build:web']);
-    runInherit('cargo', ['test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml']);
-  }
-
-  console.log('\n==> Building Apple Silicon DMG and signing OTA updater package...');
-  const buildArgs = ['scripts/build-release.mjs'];
-  if (opts.notes) buildArgs.push('--notes', opts.notes);
-  if (opts.notesFile) buildArgs.push('--notes-file', opts.notesFile);
-  runInherit('node', buildArgs);
-
-  const outDir = join(rootDir, 'src-tauri', 'target', 'release', 'bundle', 'release-assets');
-  const expectedFiles = [
-    `${productName}_${version}_aarch64.dmg`,
-    `${productName}_${version}_aarch64.app.tar.gz`,
-    `${productName}_${version}_aarch64.app.tar.gz.sig`,
-    'latest.json',
-  ];
-  const assetPaths = expectedFiles.map(name => {
-    const full = join(outDir, name);
-    if (!existsSync(full)) {
-      throw new Error(`Expected release asset missing: ${full}`);
-    }
-    return full;
-  });
+  if (!opts.skipTests) runInherit('npm', ['test']);
+  runInherit('npm', ['run', 'build:release']);
+  const image = join(output, dmgName(version, 'arm64'));
+  if (!existsSync(image)) throw new Error(`Missing GPUI disk image: ${image}`);
+  runInherit('hdiutil', ['verify', '-quiet', image]);
 
   const ghNotesArgs = opts.notesFile
     ? ['--notes-file', resolve(opts.notesFile)]
@@ -239,7 +179,7 @@ function main() {
     ...ghNotesArgs,
     '--title',
     `${productName} ${tag}`,
-    ...assetPaths,
+    image,
   ];
 
   if (opts.dryRun) {

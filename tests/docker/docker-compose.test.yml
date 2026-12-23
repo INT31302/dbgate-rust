@@ -1,0 +1,63 @@
+name: dbgate-functional-test
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: dbgate-test-postgres
+    environment:
+      POSTGRES_USER: ${DBGATE_TEST_PG_USER:-dbgate}
+      POSTGRES_PASSWORD: ${DBGATE_TEST_PG_PASS:-dbgate_local_test}
+      POSTGRES_DB: ${DBGATE_TEST_PG_DB:-mvp_primary}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=trust"
+    ports:
+      - "127.0.0.1:${DBGATE_TEST_PG_PORT:-55432}:5432"
+    volumes:
+      - ${DBGATE_DOCKER_CERT_DIR}:/etc/dbgate-certs:ro
+      - ./pg_hba.conf:/etc/dbgate-init/pg_hba.conf:ro
+      - ./init-postgres.sql:/etc/dbgate-init/init-postgres.sql:ro
+      - ./01-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+      - ./postgres-entrypoint.sh:/usr/local/bin/dbgate-pg-entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/dbgate-pg-entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DBGATE_TEST_PG_USER:-dbgate} -d ${DBGATE_TEST_PG_DB:-mvp_primary}"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
+  redis:
+    image: redis:7-alpine
+    container_name: dbgate-test-redis
+    ports:
+      - "127.0.0.1:${DBGATE_TEST_REDIS_PORT:-56379}:6379"
+      - "127.0.0.1:${DBGATE_TEST_REDIS_TLS_PORT:-56380}:6380"
+    volumes:
+      - ${DBGATE_DOCKER_CERT_DIR}:/etc/dbgate-certs:ro
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --requirepass
+      - "${DBGATE_TEST_REDIS_PASS:-dbgate_local_test}"
+      - --port
+      - "6379"
+      - --tls-port
+      - "6380"
+      - --tls-cert-file
+      - /etc/dbgate-certs/server.crt
+      - --tls-key-file
+      - /etc/dbgate-certs/server.key
+      - --tls-ca-cert-file
+      - /etc/dbgate-certs/ca.crt
+      - --tls-auth-clients
+      - optional
+      - --databases
+      - "16"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"${DBGATE_TEST_REDIS_PASS:-dbgate_local_test}\" ping | grep -q PONG"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 1s
