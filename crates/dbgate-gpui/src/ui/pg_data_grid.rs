@@ -747,7 +747,7 @@ impl TableDelegate for PgGridDelegate {
                 .px_1()
                 .gap_1()
                 .items_center()
-                .bg(palette.selected_cell_bg)
+                .bg(palette.field)
                 .border_1()
                 .border_color(palette.selected_cell_border)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1045,8 +1045,7 @@ impl PgDataGridView {
             _ => PageSizeOption::Page100,
         };
         let filter_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("빠른 검색 (Enter로 필터 적용)...")
+            InputState::new(window, cx).placeholder("전체 열 빠른 검색…")
         });
         let struct_filter_value_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("필터 값")
@@ -3311,6 +3310,7 @@ impl Render for PgDataGridView {
             // Main body: Virtualized Table or SQL DDL Editor
             .child(div().flex_1().min_h_0().w_full().child(match self.view_mode {
                 GridViewMode::Data => DataTable::new(&self.table_state)
+                    .header_row_height(px(44.))
                     .stripe(true)
                     .bordered(false)
                     .small()

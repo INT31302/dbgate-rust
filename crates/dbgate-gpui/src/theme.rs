@@ -286,21 +286,23 @@ pub fn apply_dbgate_theme_with_font_size(
         } else {
             rgb(0xedf4fc).into()
         };
-        c.table_active = palette.selected_cell_bg;
+        c.table_active = palette
+            .accent_blue
+            .opacity(if palette.is_dark { 0.14 } else { 0.12 });
         c.table_active_border = palette.selected_cell_border;
         c.table_row_border = palette.line_subtle;
         c.list = palette.panel;
         c.list_even = palette.panel;
         c.list_hover = palette.control;
-        c.list_active = palette.accent_blue_bg;
+        c.list_active = palette
+            .accent_blue
+            .opacity(if palette.is_dark { 0.18 } else { 0.14 });
         c.list_active_border = palette.accent_blue;
         c.ring = palette.accent_blue;
         c.caret = palette.accent_blue;
-        c.selection = if palette.is_dark {
-            rgb(0x26466d).into()
-        } else {
-            rgb(0xb8daff).into()
-        };
+        c.selection = palette
+            .accent_blue
+            .opacity(if palette.is_dark { 0.28 } else { 0.24 });
         c.scrollbar = palette.canvas;
         c.scrollbar_thumb = if palette.is_dark {
             rgb(0x394656).into()
@@ -348,6 +350,18 @@ mod tests {
             assert_eq!(theme.colors.sidebar_primary, dark.accent_blue);
             assert_eq!(theme.colors.status_bar, dark.panel);
             assert_eq!(theme.colors.link, dark.accent_blue);
+            // DataTable paints `table_active` as an absolute overlay on top of cell content;
+            // opaque overlays hide selected cell text completely.
+            assert!(
+                theme.colors.table_active.a > 0.0 && theme.colors.table_active.a < 0.35,
+                "table_active overlay must stay translucent in dark mode, got alpha={}",
+                theme.colors.table_active.a
+            );
+            assert!(
+                theme.tokens.table_active.color.a > 0.0 && theme.tokens.table_active.color.a < 0.35
+            );
+            assert!(theme.colors.list_active.a > 0.0 && theme.colors.list_active.a < 0.35);
+            assert!(theme.colors.selection.a > 0.0 && theme.colors.selection.a < 0.5);
 
             apply_dbgate_theme(ThemeMode::Light, None, cx);
             let light = DbGatePalette::light();
@@ -360,6 +374,13 @@ mod tests {
             assert_eq!(theme.colors.button, light.control);
             assert_eq!(theme.colors.button_foreground, light.text);
             assert_eq!(theme.colors.sidebar_primary, light.accent_blue);
+            assert!(
+                theme.colors.table_active.a > 0.0 && theme.colors.table_active.a < 0.35,
+                "table_active overlay must stay translucent in light mode, got alpha={}",
+                theme.colors.table_active.a
+            );
+            assert!(theme.colors.list_active.a > 0.0 && theme.colors.list_active.a < 0.35);
+            assert!(theme.colors.selection.a > 0.0 && theme.colors.selection.a < 0.5);
         });
     }
 }

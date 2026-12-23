@@ -1019,91 +1019,93 @@ impl Render for PgSqlEditorView {
                                                     .bordered(false),
                                             ),
                                     )
-                                    .child(
-                                        h_flex()
-                                            .px_3()
-                                            .py_1()
-                                            .gap_3()
-                                            .items_center()
-                                            .justify_between()
-                                            .bg(palette.panel)
-                                            .border_t_1()
-                                            .border_color(palette.line_subtle)
-                                            .text_size(px(11.))
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .text_color(palette.text_muted)
-                                                    .child(format!(
-                                                        "Ln {}, Col {}",
-                                                        cursor_pos.line + 1,
-                                                        cursor_pos.character + 1
-                                                    ))
-                                                    .child("tree-sitter-sql")
-                                                    .child(format!(
-                                                        "{char_count}자 · {byte_count}B UTF-8"
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .px(px(6.))
-                                                            .py(px(1.))
-                                                            .rounded(px(4.))
-                                                            .bg(if is_composing {
-                                                                palette.dirty_bg
-                                                            } else {
-                                                                palette.control
-                                                            })
-                                                            .text_color(if is_composing {
-                                                                palette.dirty_fg
-                                                            } else {
-                                                                palette.text_secondary
-                                                            })
-                                                            .child(if let Some(r) = marked_range {
-                                                                format!(
-                                                                    "IME 조합 중 ({}..{})",
-                                                                    r.start, r.end
+                                    .when(is_mock, |pane| {
+                                        pane.child(
+                                            h_flex()
+                                                .px_3()
+                                                .py_1()
+                                                .gap_3()
+                                                .items_center()
+                                                .justify_between()
+                                                .bg(palette.panel)
+                                                .border_t_1()
+                                                .border_color(palette.line_subtle)
+                                                .text_size(px(11.))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_3()
+                                                        .text_color(palette.text_muted)
+                                                        .child(format!(
+                                                            "Ln {}, Col {}",
+                                                            cursor_pos.line + 1,
+                                                            cursor_pos.character + 1
+                                                        ))
+                                                        .child("tree-sitter-sql")
+                                                        .child(format!(
+                                                            "{char_count}자 · {byte_count}B UTF-8"
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .px(px(6.))
+                                                                .py(px(1.))
+                                                                .rounded(px(4.))
+                                                                .bg(if is_composing {
+                                                                    palette.dirty_bg
+                                                                } else {
+                                                                    palette.control
+                                                                })
+                                                                .text_color(if is_composing {
+                                                                    palette.dirty_fg
+                                                                } else {
+                                                                    palette.text_secondary
+                                                                })
+                                                                .child(if let Some(r) = marked_range {
+                                                                    format!(
+                                                                        "IME 조합 중 ({}..{})",
+                                                                        r.start, r.end
+                                                                    )
+                                                                } else {
+                                                                    "IME 대기 (NSTextInputClient)"
+                                                                        .to_string()
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .when_some(
+                                                            self.ime_probe_note.clone(),
+                                                            |row, (note, ok)| {
+                                                                row.child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(if ok {
+                                                                            palette.success_fg
+                                                                        } else {
+                                                                            palette.prod_fg
+                                                                        })
+                                                                        .child(note),
                                                                 )
-                                                            } else {
-                                                                "IME 대기 (NSTextInputClient)"
-                                                                    .to_string()
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .when_some(
-                                                        self.ime_probe_note.clone(),
-                                                        |row, (note, ok)| {
-                                                            row.child(
-                                                                div()
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(if ok {
-                                                                        palette.success_fg
-                                                                    } else {
-                                                                        palette.prod_fg
-                                                                    })
-                                                                    .child(note),
-                                                            )
-                                                        },
-                                                    )
-                                                    .child(
-                                                        Button::new("ime-probe-btn")
-                                                            .label("한글 IME 진단")
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.run_korean_ime_probe(
-                                                                        window, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    ),
-                                            ),
-                                    ),
+                                                            },
+                                                        )
+                                                        .child(
+                                                            Button::new("ime-probe-btn")
+                                                                .label("한글 IME 진단")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.run_korean_ime_probe(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
