@@ -56,6 +56,20 @@ function resolveMacArch() {
   throw new Error(`Unsupported macOS architecture: ${process.arch}`);
 }
 
+function resolveOpenSslDir() {
+  const fromEnv = process.env.OPENSSL_DIR?.trim();
+  if (fromEnv) return fromEnv;
+  const brewRes = spawnSync('brew', ['--prefix', 'openssl@3'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (brewRes.status === 0) {
+    const prefix = brewRes.stdout.trim();
+    if (prefix && existsSync(prefix)) return prefix;
+  }
+  return undefined;
+}
+
 export function resolveCargoTargetDir(options = {}) {
   const { cwd = rootDir, env = process.env, runCommand = spawnSync } = options;
   const resolvedCwd = resolve(cwd);
@@ -212,14 +226,16 @@ function main() {
     : (opts.notes || `DbGate.rs v${version}`).trim();
 
   if (!opts.skipBuild) {
+    const opensslDir = resolveOpenSslDir();
     const env = {
       ...process.env,
       CI: 'true',
       OPENSSL_STATIC: '1',
+      ...(opensslDir ? { OPENSSL_DIR: opensslDir } : {}),
       APPLE_SIGNING_IDENTITY: process.env.APPLE_SIGNING_IDENTITY || '-',
       TAURI_SIGNING_PRIVATE_KEY: signingKey,
     };
-    const res = spawnSync('npx', ['tauri', 'build', '--bundles', 'app,dmg'], {
+    const res = spawnSync('npx', ['tauri', 'build', '--bundles', 'app,dmg', '--', '--locked'], {
       cwd: rootDir,
       env,
       stdio: 'inherit',

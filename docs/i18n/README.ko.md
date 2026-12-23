@@ -104,8 +104,8 @@ PostgreSQL과 Redis 연결을 같은 탐색기 트리에서 동시에 관리하�
 ## 데이터 저장 위치 및 보안
 
 - **연결 프로필**: `~/Library/Application Support/org.dbgate.postgres/connections.json` (`0600` 권한, 비밀번호 미저장)
-- **자격 증명(비밀번호·SSH 암호·인증서 키 암호)**: **macOS Keychain** (`org.dbgate.tauri`)
-- 앱 내 연결 삭제 시 키체인에 저장된 관련 자격 증명도 함께 제거할 수 있습니다.
+- **자격 증명(비밀번호·SSH 암호·인증서 키 암호)**: **macOS Keychain**(`org.dbgate.tauri.vault`)에 보관된 단일 256비트 마스터 키로 보호되는 로컬 AES-256-GCM 암호화 볼트(`secrets.enc`, `0600` 권한)에 저장됩니다. 기존 버전의 프로필별 키체인 항목(`org.dbgate.tauri`)은 최초 사용 시 자동으로 안전하게 이관됩니다.
+- 앱 내 연결 삭제 시 암호화 볼트에 저장된 관련 자격 증명도 함께 제거됩니다.
 
 ---
 
@@ -136,17 +136,26 @@ npm install
 | `npm run build` | 프런트엔드 + Rust 릴리스 바이너리 빌드 (`--release`) |
 | `npm run build:dmg` | 로컬 테스트용 미서명(OTA 제외) macOS DMG 생성 |
 | `npm run build:release` | OTA 서명된 `.dmg`, `.app.tar.gz`, `.sig`, `latest.json` 릴리스 패키지 생성 |
+| `npm run release:macos` | macOS 테스트, 릴리스 빌드·서명, `v<version>` 태그 푸시, 드래프트 GitHub Release 업로드 일괄 실행 |
 | `npm run test:rust` | Rust 단위 테스트 실행 |
 
-### OTA 릴리스 패키지 빌드
+### OTA 릴리스 빌드 및 업로드 (macOS)
 
 OTA 업데이트 패키지를 서명하려면 `TAURI_SIGNING_PRIVATE_KEY` 환경 변수(또는 `~/.tauri/dbgate-rs.key`)가 필요합니다.
 
 ```bash
-TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --notes "릴리스 변경 사항"
+# 태그/업로드 없이 사전 점검, macOS 테스트, 릴리스 빌드만 검증
+npm run release:macos -- --dry-run
+
+# 점검·테스트·빌드·v<version> 태그 푸시 후 드래프트 GitHub Release 생성
+npm run release:macos -- --notes "릴리스 변경 사항"
 ```
 
-생성된 파일은 `target/release/bundle/release-assets/`에 모이며, 이를 GitHub Release에 업로드하면 기존 사용자 앱에서 OTA 업데이트가 감지됩니다.
+생성된 GitHub Release 초안의 파일(`target/release/bundle/release-assets/`에 생성)을 확인하고 공개하면 기존 사용자 앱에서 OTA 업데이트가 감지됩니다.
+
+### GitHub Actions
+
+`main` / `develop` 대상 PR과 버전 태그 푸시 시 Linux(`ubuntu-latest`)에서 버전 검사, 웹 테스트/빌드, 핵심 Rust 테스트를 빠르게 실행합니다. Apple Silicon `.dmg` 및 OTA 서명 릴리스는 서명 키가 외부에 노출되지 않고 macOS 러너 대기열 영향도 받지 않도록 로컬 Mac에서 `npm run release:macos`로 빌드·업로드합니다.
 
 </details>
 

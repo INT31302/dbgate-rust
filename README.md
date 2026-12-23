@@ -106,9 +106,9 @@ Manage PostgreSQL and Redis connections in one explorer tree. Edit values for fi
 ## Data storage and security
 
 - **Connection profiles** are stored in `~/Library/Application Support/org.dbgate.postgres/connections.json` with permissions set to `0600`. The file contains no passwords.
-- **Credentials** including passwords, SSH secrets, and certificate key passphrases are stored in **macOS Keychain** under `org.dbgate.tauri`.
+- **Credentials** including passwords, SSH secrets, and certificate key passphrases are stored in an AES-256-GCM encrypted vault (`secrets.enc`, `0600`) protected by a single 256-bit master key in **macOS Keychain** (`org.dbgate.tauri.vault`). Existing per-profile Keychain entries under `org.dbgate.tauri` are migrated automatically on first use.
 
-When deleting a connection in the app, you can also remove its credentials from Keychain.
+When deleting a connection in the app, its encrypted credentials are removed from the vault as well.
 
 ---
 
@@ -139,17 +139,26 @@ npm install
 | `npm run build` | Build the frontend and Rust release binary (`--release`) |
 | `npm run build:dmg` | Create an unsigned macOS DMG for local testing without OTA updates |
 | `npm run build:release` | Generate release assets with OTA signing (`.dmg`, `.app.tar.gz`, `.sig`, `latest.json`) |
+| `npm run release:macos` | Run macOS tests, build/sign release assets, push `v<version>` tag, and create a draft GitHub Release |
 | `npm run test:rust` | Run Rust unit tests |
 
-### Build an OTA release
+### Build and upload an OTA release (macOS)
 
 To sign update packages, set the `TAURI_SIGNING_PRIVATE_KEY` environment variable or place your key at `~/.tauri/dbgate-rs.key`.
 
 ```bash
-TAURI_SIGNING_PRIVATE_KEY=~/.tauri/dbgate-rs.key npm run build:release -- --notes "Release notes"
+# Dry-run checks, macOS tests, and local build without tagging or uploading
+npm run release:macos -- --dry-run
+
+# Run checks/tests, build, push v<version> tag, and create a draft GitHub Release
+npm run release:macos -- --notes "Release notes"
 ```
 
-Upload the files from `target/release/bundle/release-assets/` to a GitHub Release so existing installations can discover the update.
+Review the uploaded assets in the draft GitHub Release (generated under `target/release/bundle/release-assets/`) and publish it so existing installations can discover the OTA update.
+
+### GitHub Actions
+
+Pull requests to `main` / `develop` and version tag pushes run version checks, web tests/builds, and core Rust tests on Linux (`ubuntu-latest`) for fast, queue-free feedback. Apple Silicon `.dmg` and signed OTA releases are built and uploaded locally via `npm run release:macos` so signing keys never leave your Mac.
 
 </details>
 

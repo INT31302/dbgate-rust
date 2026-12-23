@@ -81,6 +81,7 @@
   let editor = null;
   let ddlEditor = null;
   let jsonAceEditor = null;
+  let usePlainJsonEditor = false;
   let editorContainer = null;
   let tableScrollEl = null;
   let dataTableEl = null;
@@ -879,7 +880,6 @@
         useWorker: false,
         value: jsonDraftText || '',
       });
-      jsonAceEditor = instance;
       instance.renderer.setScrollMargin(10, 10);
       instance.session.on('change', () => {
         const next = instance.getValue();
@@ -911,6 +911,11 @@
         });
         resizeObserver.observe(node);
       }
+      jsonAceEditor = instance;
+    }).catch(error => {
+      if (destroyed) return;
+      console.warn('Unable to initialize Ace JSON editor', error);
+      usePlainJsonEditor = true;
     });
 
     return {
@@ -1822,6 +1827,7 @@
       temporalPickerVal = parsePgDateTimeForPicker(raw, editorKind);
       temporalPos = computeTemporalPos(anchorEl);
     } else if (editorKind === 'json') {
+      usePlainJsonEditor = false;
       if (current.kind === 'value') {
         const check = validateAndFormatJson(current.value);
         jsonInitialRaw = current.value;
@@ -4112,11 +4118,28 @@
                       </div>
                     </div>
                     <div class="json-ace-stage">
-                      <div
-                        class="json-ace-host"
-                        data-testid="PostgresWorkbench_jsonAce"
-                        use:mountJsonEditor
-                      ></div>
+                      {#if !usePlainJsonEditor}
+                        <div
+                          class="json-ace-host"
+                          data-testid="PostgresWorkbench_jsonAce"
+                          use:mountJsonEditor
+                        ></div>
+                      {/if}
+                      {#if !jsonAceEditor}
+                        <textarea
+                          class="longtext-textarea json-fallback"
+                          style:font-size={`${editorFontSize}px`}
+                          aria-label={t(lang, 'pg.jsonModalTitle', { col: editingCell.colName })}
+                          spellcheck="false"
+                          value={jsonDraftText}
+                          on:input={event => {
+                            // Keep the selection and undo history if typing starts before Ace loads.
+                            usePlainJsonEditor = true;
+                            jsonDraftText = event.currentTarget.value;
+                            jsonModalSpecial = null;
+                          }}
+                        ></textarea>
+                      {/if}
                     </div>
                     <div class="json-modal-foot">
                       <small>{t(lang, 'pg.jsonHint')}</small>
@@ -5709,7 +5732,9 @@
     min-height: 0;
     min-width: 0;
   }
-  .json-ace-host {
+  .json-ace-host,
+  .json-fallback {
+    box-sizing: border-box;
     position: absolute;
     inset: 0;
     width: 100%;

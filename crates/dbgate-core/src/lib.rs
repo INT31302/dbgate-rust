@@ -10,6 +10,7 @@ pub mod redis_db;
 pub mod service;
 pub mod ssh;
 pub mod ssl;
+pub mod vault;
 
 pub use error::{
     CommandError, ErrorKind, TruncationReason, CONNECT_TIMEOUT_SECS, MAX_PREVIEW_BYTES,
@@ -42,11 +43,11 @@ pub use postgres::{
 };
 pub use profiles::{
     default_app_data_dir, resolve_default_profiles_file_path,
-    resolve_profiles_file_path_from_dir, ConnectSecretsOverride, KeyringSecretStore,
-    ProfilePlacementInput, ProfileStore, ReorderConnectionsInput, SaveConnectionInput,
-    SaveFolderInput, SavedConnectionFolder, SavedConnectionProfile, SavedEngine,
-    SavedSshTunnelProfile, SavedWorkspaceLayout, SecretBundle, SecretStore,
-    DEFAULT_APP_IDENTIFIER, DEFAULT_KEYCHAIN_SERVICE,
+    resolve_profiles_file_path_from_dir, ConnectSecretsOverride, ProfilePlacementInput,
+    ProfileStore, ReorderConnectionsInput, SaveConnectionInput, SaveFolderInput,
+    SavedConnectionFolder, SavedConnectionProfile, SavedEngine, SavedSshTunnelProfile,
+    SavedWorkspaceLayout, SecretBundle, SecretStore, DEFAULT_APP_IDENTIFIER,
+    DEFAULT_KEYCHAIN_SERVICE,
 };
 pub use redis_db::{
     detect_redis_db_change_in_script, ensure_rustls_crypto_provider, parse_redis_command_line,
@@ -64,6 +65,7 @@ pub use ssh::{default_ssh_key_dir, expand_tilde, SshAuthMode, SshTunnel, SshTunn
 pub use ssl::{
     default_ssl_file_start_dir, resolve_ssl_file_dialog_title, SslCertConfig, SslCertSummary,
 };
+pub use vault::{VaultManager, VAULT_FILE_NAME};
 
 /// Ensures the process-wide rustls CryptoProvider is installed before any TLS connection.
 pub fn init_crypto_provider() {
