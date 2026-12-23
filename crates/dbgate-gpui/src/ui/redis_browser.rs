@@ -15,7 +15,7 @@ use gpui_component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState,
 };
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4292,124 +4292,62 @@ impl RedisBrowserView {
 impl Render for RedisBrowserView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
+        let single_key_view =
+            self.mode == RedisViewMode::KeyBrowser && self.selected_key.is_some();
+        let show_mode_strip = !single_key_view && self.mode != RedisViewMode::Console;
 
         v_flex()
             .size_full()
             .bg(palette.canvas)
-            // Mode strip + DB Switcher
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_1p5()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .bg(palette.panel)
-                    .border_b_1()
-                    .border_color(palette.line)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("redis-mode-browser")
-                                    .icon(IconName::Search)
-                                    .label(self.key_browser_header_label())
-                                    .xsmall()
-                                    .when(self.mode == RedisViewMode::KeyBrowser, |b| b.primary())
-                                    .when(self.mode != RedisViewMode::KeyBrowser, |b| b.ghost())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mode = RedisViewMode::KeyBrowser;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("redis-mode-console")
-                                    .icon(IconName::SquareTerminal)
-                                    .label("콘솔")
-                                    .xsmall()
-                                    .when(self.mode == RedisViewMode::Console, |b| b.primary())
-                                    .when(self.mode != RedisViewMode::Console, |b| b.ghost())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mode = RedisViewMode::Console;
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(self.is_production, |row| {
-                                row.child(
+            // Mode strip shown only when browsing keys without a selected key (sidebar owns DB/key navigation in existing UI)
+            .when(show_mode_strip, |root| {
+                root.child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(palette.panel)
+                        .border_b_1()
+                        .border_color(palette.line)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
                                     div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(palette.prod_bg)
-                                        .border_1()
-                                        .border_color(palette.prod_fg.opacity(0.45))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(palette.prod_fg)
-                                        .child("▲ 운영"),
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.text)
+                                        .child(self.key_browser_header_label()),
                                 )
-                            })
-                            .when(!self.disconnected && self.reconnect_required, |row| {
-                                row.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(palette.dirty_bg)
-                                        .border_1()
-                                        .border_color(palette.dirty_border)
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(palette.dirty_fg)
-                                        .child("재연결 필요"),
-                                )
-                            })
-                            .when(
-                                self.db_switching || self.loading_keys || self.loading_detail,
-                                |row| {
+                                .when(self.is_production, |row| {
                                     row.child(
                                         div()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child(if self.db_switching {
-                                                "DB 전환 중..."
-                                            } else {
-                                                "동기화 중..."
-                                            }),
+                                            .text_size(px(11.))
+                                            .text_color(palette.prod_fg)
+                                            .child("⚠ 운영"),
                                     )
-                                },
-                            ),
-                    )
-                    // Real Redis DB Switcher (renders every database including db8+ and current_db)
-                    .child({
-                        let all_dbs = normalized_redis_databases(&self.databases, self.current_db);
-                        h_flex()
-                            .gap(px(3.))
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(palette.text_muted)
-                                    .child("DB"),
-                            )
-                            .children(all_dbs.into_iter().map(|db| {
-                                let active = db == self.current_db;
-                                Button::new(SharedString::from(format!("rb-db-{db}")))
-                                    .label(format!("db{db}"))
-                                    .xsmall()
-                                    .when(active, |b| b.primary())
-                                    .when(!active, |b| b.ghost())
-                                    .disabled(
-                                        self.db_switching || self.disconnected || self.mutating,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_switch_db(db, cx);
-                                    }))
-                            }))
-                    }),
-            )
+                                })
+                                .when(
+                                    self.db_switching || self.loading_keys || self.loading_detail,
+                                    |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(if self.db_switching {
+                                                    "DB 전환 중..."
+                                                } else {
+                                                    "동기화 중..."
+                                                }),
+                                        )
+                                    },
+                                ),
+                        ),
+                )
+            })
             .when(!self.disconnected && self.reconnect_required, |this| {
                 this.child(
                     div()
@@ -4518,6 +4456,9 @@ impl Render for RedisBrowserView {
                 )
             })
             .child(div().flex_1().min_h_0().w_full().child(match self.mode {
+                RedisViewMode::KeyBrowser if single_key_view => {
+                    self.render_key_detail(cx).into_any_element()
+                }
                 RedisViewMode::KeyBrowser => h_resizable("redis-browser-split")
                     .child(
                         resizable_panel()

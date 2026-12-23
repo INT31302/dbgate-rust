@@ -11,13 +11,17 @@ pub struct DbGatePalette {
     pub is_dark: bool,
     pub canvas: Hsla,
     pub panel: Hsla,
+    pub toolbar: Hsla,
+    pub field: Hsla,
     pub control: Hsla,
     pub control_hover: Hsla,
     pub line: Hsla,
+    pub control_line: Hsla,
     pub line_subtle: Hsla,
     pub text: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
+    pub brand_suffix: Hsla,
     pub accent_blue: Hsla,
     pub accent_blue_bg: Hsla,
     pub pg_color: Hsla,
@@ -64,51 +68,56 @@ impl DbGatePalette {
     }
 
     pub fn dark() -> Self {
+        // Exact color tokens from existing DbGate.rs WorkbenchShell.svelte / ConnectionTree.svelte
         Self {
             is_dark: true,
-            canvas: rgb(0x13171d).into(),
-            panel: rgb(0x181e26).into(),
-            control: rgb(0x202833).into(),
-            control_hover: rgb(0x283341).into(),
-            line: rgb(0x2a3340).into(),
-            line_subtle: rgb(0x202731).into(),
-            text: rgb(0xe7eef6).into(),
-            text_secondary: rgb(0xb8c5d3).into(),
-            text_muted: rgb(0x8090a2).into(),
-            accent_blue: rgb(0x52a8ff).into(),
-            accent_blue_bg: rgb(0x1c3148).into(),
-            pg_color: rgb(0x63b3ff).into(),
-            pg_badge_bg: rgb(0x1d3147).into(),
+            canvas: rgb(0x14181d).into(),
+            panel: rgb(0x191e25).into(),
+            toolbar: rgb(0x1c222a).into(),
+            field: rgb(0x11151a).into(),
+            control: rgb(0x252d37).into(),
+            control_hover: rgb(0x2d3744).into(),
+            line: rgb(0x2c343f).into(),
+            control_line: rgb(0x384350).into(),
+            line_subtle: rgb(0x262e38).into(),
+            text: rgb(0xe7edf4).into(),
+            text_secondary: rgb(0xc5d0dc).into(),
+            text_muted: rgb(0xa3afbe).into(),
+            brand_suffix: rgb(0xff8647).into(),
+            accent_blue: rgb(0x69b4ff).into(),
+            accent_blue_bg: rgb(0x1e3148).into(),
+            pg_color: rgb(0x74baff).into(),
+            pg_badge_bg: rgb(0x22354a).into(),
             pg_view_color: rgb(0xc8a2ff).into(),
-            pg_view_bg: rgb(0x312545).into(),
-            redis_color: rgb(0xff846e).into(),
-            redis_badge_bg: rgb(0x3d221d).into(),
+            pg_view_bg: rgb(0x36294a).into(),
+            redis_color: rgb(0xff9d70).into(),
+            redis_badge_bg: rgb(0x3b211c).into(),
             prod_fg: rgb(0xff9999).into(),
             prod_bg: rgb(0x3a1f24).into(),
             ssh_fg: rgb(0xa9c7ff).into(),
-            ssh_bg: rgb(0x1f2d4c).into(),
+            ssh_bg: rgb(0x1f2b48).into(),
             dirty_fg: rgb(0xffcc73).into(),
             dirty_bg: rgb(0x332a17).into(),
-            dirty_border: rgb(0xd99b38).into(),
+            dirty_border: rgb(0xcc9039).into(),
             deleted_bg: rgb(0x381d22).into(),
             inserted_bg: rgb(0x1a3026).into(),
-            selected_cell_bg: rgb(0x1d324a).into(),
-            selected_cell_border: rgb(0x59afff).into(),
-            null_fg: rgb(0x6c7c8f).into(),
+            selected_cell_bg: rgb(0x263547).into(),
+            selected_cell_border: rgb(0x69b4ff).into(),
+            null_fg: rgb(0x7c8a99).into(),
             pk_fg: rgb(0xf5c35b).into(),
-            fk_fg: rgb(0x6ec5ff).into(),
-            success_fg: rgb(0x7be6b4).into(),
+            fk_fg: rgb(0x82c2ff).into(),
+            success_fg: rgb(0x45c486).into(),
             success_bg: rgb(0x193429).into(),
-            str_fg: rgb(0x7ee0a8).into(),
-            str_bg: rgb(0x1c3629).into(),
-            hash_fg: rgb(0x7cbcff).into(),
-            hash_bg: rgb(0x1b3048).into(),
-            list_fg: rgb(0xd1a3ff).into(),
-            list_bg: rgb(0x302342).into(),
-            set_fg: rgb(0xffc978).into(),
-            set_bg: rgb(0x3b2d18).into(),
-            zset_fg: rgb(0xff988c).into(),
-            zset_bg: rgb(0x3f2222).into(),
+            str_fg: rgb(0x7ee3bd).into(),
+            str_bg: rgb(0x1b3629).into(),
+            hash_fg: rgb(0x82c2ff).into(),
+            hash_bg: rgb(0x21344d).into(),
+            list_fg: rgb(0xc8a2ff).into(),
+            list_bg: rgb(0x382a4c).into(),
+            set_fg: rgb(0xf3c47d).into(),
+            set_bg: rgb(0x3d2c1b).into(),
+            zset_fg: rgb(0xff9ec7).into(),
+            zset_bg: rgb(0x3f2232).into(),
         }
     }
 
@@ -117,13 +126,17 @@ impl DbGatePalette {
             is_dark: false,
             canvas: rgb(0xf5f7fa).into(),
             panel: rgb(0xffffff).into(),
+            toolbar: rgb(0xf1f4f8).into(),
+            field: rgb(0xffffff).into(),
             control: rgb(0xedf1f6).into(),
             control_hover: rgb(0xe1e8f0).into(),
             line: rgb(0xd4dde7).into(),
+            control_line: rgb(0xc2cedb).into(),
             line_subtle: rgb(0xe5ebf2).into(),
             text: rgb(0x16202c).into(),
             text_secondary: rgb(0x3d4d5e).into(),
             text_muted: rgb(0x687788).into(),
+            brand_suffix: rgb(0xd95f24).into(),
             accent_blue: rgb(0x1672d6).into(),
             accent_blue_bg: rgb(0xdbeeff).into(),
             pg_color: rgb(0x1b6ec2).into(),
@@ -175,7 +188,16 @@ impl DbGatePalette {
 
 /// Applies DbGate.rs colors onto `gpui_component::Theme` so built-in components
 /// (`Table`, `Input`, `Button`, `Resizable`, `Scrollbars`) match the DbGate.rs aesthetic.
-pub fn apply_dbgate_theme(mode: ThemeMode, mut window: Option<&mut Window>, cx: &mut App) {
+pub fn apply_dbgate_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
+    apply_dbgate_theme_with_font_size(mode, 13.0, window, cx);
+}
+
+pub fn apply_dbgate_theme_with_font_size(
+    mode: ThemeMode,
+    font_size_px: f32,
+    mut window: Option<&mut Window>,
+    cx: &mut App,
+) {
     Theme::change(mode, window.as_deref_mut(), cx);
     let palette = if mode.is_dark() {
         DbGatePalette::dark()
@@ -184,16 +206,16 @@ pub fn apply_dbgate_theme(mode: ThemeMode, mut window: Option<&mut Window>, cx: 
     };
 
     Theme::update(cx, |theme| {
-        theme.font_size = px(13.);
-        theme.mono_font_size = px(13.);
-        theme.radius = px(6.);
+        theme.font_size = px(font_size_px);
+        theme.mono_font_size = px(font_size_px);
+        theme.radius = px(5.);
         theme.radius_lg = px(8.);
 
         let c = &mut theme.colors;
         c.background = palette.canvas;
         c.foreground = palette.text;
         c.border = palette.line;
-        c.input = palette.line;
+        c.input = palette.control_line;
         c.muted = palette.control;
         c.muted_foreground = palette.text_muted;
         c.accent = palette.control_hover;
@@ -202,17 +224,17 @@ pub fn apply_dbgate_theme(mode: ThemeMode, mut window: Option<&mut Window>, cx: 
         c.popover_foreground = palette.text;
         c.primary = palette.accent_blue;
         c.primary_hover = if palette.is_dark {
-            rgb(0x6eb8ff).into()
+            rgb(0x7cc0ff).into()
         } else {
             rgb(0x1f7fe8).into()
         };
         c.primary_active = if palette.is_dark {
-            rgb(0x3a93eb).into()
+            rgb(0x52a0f2).into()
         } else {
             rgb(0x125fb5).into()
         };
         c.primary_foreground = if palette.is_dark {
-            rgb(0x0b1420).into()
+            rgb(0x0b1929).into()
         } else {
             rgb(0xffffff).into()
         };
@@ -232,14 +254,14 @@ pub fn apply_dbgate_theme(mode: ThemeMode, mut window: Option<&mut Window>, cx: 
         c.button_secondary_hover = c.secondary_hover;
         c.button_secondary_active = c.secondary_active;
         c.button_secondary_foreground = c.secondary_foreground;
-        c.sidebar = palette.panel;
+        c.sidebar = palette.canvas;
         c.sidebar_foreground = palette.text;
         c.sidebar_border = palette.line;
         c.sidebar_accent = palette.control;
         c.sidebar_accent_foreground = palette.text;
         c.sidebar_primary = c.primary;
         c.sidebar_primary_foreground = c.primary_foreground;
-        c.title_bar = palette.panel;
+        c.title_bar = palette.field;
         c.title_bar_border = palette.line;
         c.status_bar = palette.panel;
         c.status_bar_border = palette.line;
@@ -317,9 +339,9 @@ mod tests {
             let theme = cx.theme();
             assert_eq!(theme.colors.button_primary, dark.accent_blue);
             assert_eq!(theme.tokens.button_primary.color, dark.accent_blue);
-            assert_eq!(theme.colors.button_primary_foreground, rgb(0x0b1420).into());
-            assert_eq!(theme.colors.button_primary_hover, rgb(0x6eb8ff).into());
-            assert_eq!(theme.colors.button_primary_active, rgb(0x3a93eb).into());
+            assert_eq!(theme.colors.button_primary_foreground, rgb(0x0b1929).into());
+            assert_eq!(theme.colors.button_primary_hover, rgb(0x7cc0ff).into());
+            assert_eq!(theme.colors.button_primary_active, rgb(0x52a0f2).into());
             assert_eq!(theme.colors.button, dark.control);
             assert_eq!(theme.colors.button_foreground, dark.text);
             assert_eq!(theme.colors.button_secondary, dark.control);

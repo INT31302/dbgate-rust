@@ -1,3 +1,4 @@
+use crate::assets::engine_icon;
 use crate::backend::{
     APPEARANCE_COLORS, CommandError, ConnectInput, ConnectSecretsOverride, ConnectSession,
     DbGateBackend, EngineKind, PostgresConnectInput, ProfileAppearance, RedisConnectInput,
@@ -1156,38 +1157,96 @@ impl Render for ConnectModal {
                                                             .border_color(palette.line)
                                                             .gap(px(2.))
                                                             .child(
-                                                                Button::new("eng-pg")
-                                                                    .label("PostgreSQL")
-                                                                    .xsmall()
-                                                                    .when(is_pg, |b| b.primary())
-                                                                    .when(!is_pg, |b| b.ghost())
-                                                                    .disabled(is_editing)
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, window, cx| {
-                                                                            this.switch_engine(
-                                                                                EngineKind::Postgres,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
+                                                                h_flex()
+                                                                    .id("eng-pg")
+                                                                    .px_2p5()
+                                                                    .py_1()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .rounded(px(5.))
+                                                                    .bg(if is_pg {
+                                                                        palette.control
+                                                                    } else {
+                                                                        Hsla::transparent_black()
+                                                                    })
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(if is_pg {
+                                                                        palette.text
+                                                                    } else {
+                                                                        palette.text_muted
+                                                                    })
+                                                                    .when(!is_editing, |d| {
+                                                                        d.cursor_pointer()
+                                                                    })
+                                                                    .when(is_editing, |d| {
+                                                                        d.opacity(0.55)
+                                                                    })
+                                                                    .child(engine_icon(
+                                                                        EngineKind::Postgres,
+                                                                        15.,
+                                                                    ))
+                                                                    .child("PostgreSQL")
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                if !is_editing {
+                                                                                    this.switch_engine(
+                                                                                        EngineKind::Postgres,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        ),
+                                                                    ),
                                                             )
                                                             .child(
-                                                                Button::new("eng-redis")
-                                                                    .label("Redis")
-                                                                    .xsmall()
-                                                                    .when(!is_pg, |b| b.primary())
-                                                                    .when(is_pg, |b| b.ghost())
-                                                                    .disabled(is_editing)
-                                                                    .on_click(cx.listener(
-                                                                        |this, _, window, cx| {
-                                                                            this.switch_engine(
-                                                                                EngineKind::Redis,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
+                                                                h_flex()
+                                                                    .id("eng-redis")
+                                                                    .px_2p5()
+                                                                    .py_1()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .rounded(px(5.))
+                                                                    .bg(if !is_pg {
+                                                                        palette.control
+                                                                    } else {
+                                                                        Hsla::transparent_black()
+                                                                    })
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(if !is_pg {
+                                                                        palette.text
+                                                                    } else {
+                                                                        palette.text_muted
+                                                                    })
+                                                                    .when(!is_editing, |d| {
+                                                                        d.cursor_pointer()
+                                                                    })
+                                                                    .when(is_editing, |d| {
+                                                                        d.opacity(0.55)
+                                                                    })
+                                                                    .child(engine_icon(
+                                                                        EngineKind::Redis,
+                                                                        15.,
+                                                                    ))
+                                                                    .child("Redis")
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                if !is_editing {
+                                                                                    this.switch_engine(
+                                                                                        EngineKind::Redis,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        ),
+                                                                    ),
                                                             ),
                                                     ),
                                             )

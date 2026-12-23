@@ -581,6 +581,14 @@ impl PgSqlEditorView {
         });
     }
 
+    pub fn set_sql_text(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let owned = sql.to_string();
+        self.sql_input.update(cx, |input, cx| {
+            input.set_value(owned, window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn set_sql_and_run(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         let owned = sql.to_string();
         self.sql_input.update(cx, |input, cx| {
@@ -768,7 +776,7 @@ impl Render for PgSqlEditorView {
                                                         div()
                                                             .text_xs()
                                                             .text_color(palette.text_muted)
-                                                            .child("실행 · ⌘ + Enter"),
+                                                            .child("선택 영역 또는 전체 실행 · ⌘ + Enter"),
                                                     )
                                                     .when(is_mock, |row| {
                                                         row.child(

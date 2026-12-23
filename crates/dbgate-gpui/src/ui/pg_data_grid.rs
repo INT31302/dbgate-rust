@@ -28,6 +28,10 @@ pub enum PgDataGridEvent {
         connection_id: String,
         error: CommandError,
     },
+    OpenInSqlTab {
+        connection_id: String,
+        sql: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2725,35 +2729,61 @@ impl Render for PgDataGridView {
                                     .border_color(palette.line)
                                     .gap(px(2.))
                                     .child(
-                                        Button::new("mode-data")
-                                            .label("데이터")
-                                            .xsmall()
-                                            .when(self.view_mode == GridViewMode::Data, |b| {
-                                                b.primary()
+                                        div()
+                                            .id("mode-data")
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(if self.view_mode == GridViewMode::Data {
+                                                palette.control
+                                            } else {
+                                                Hsla::transparent_black()
                                             })
-                                            .when(self.view_mode != GridViewMode::Data, |b| {
-                                                b.ghost()
+                                            .text_color(if self.view_mode == GridViewMode::Data {
+                                                palette.text
+                                            } else {
+                                                palette.text_muted
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.view_mode = GridViewMode::Data;
-                                                cx.notify();
-                                            })),
+                                            .child("데이터")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.view_mode = GridViewMode::Data;
+                                                    cx.notify();
+                                                }),
+                                            ),
                                     )
                                     .child(
-                                        Button::new("mode-ddl")
-                                            .label("DDL")
-                                            .xsmall()
-                                            .when(self.view_mode == GridViewMode::Ddl, |b| {
-                                                b.primary()
+                                        div()
+                                            .id("mode-ddl")
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(if self.view_mode == GridViewMode::Ddl {
+                                                palette.control
+                                            } else {
+                                                Hsla::transparent_black()
                                             })
-                                            .when(self.view_mode != GridViewMode::Ddl, |b| {
-                                                b.ghost()
+                                            .text_color(if self.view_mode == GridViewMode::Ddl {
+                                                palette.text
+                                            } else {
+                                                palette.text_muted
                                             })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.view_mode = GridViewMode::Ddl;
-                                                this.load_ddl_if_needed(window, cx);
-                                                cx.notify();
-                                            })),
+                                            .child("DDL")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.view_mode = GridViewMode::Ddl;
+                                                    this.load_ddl_if_needed(window, cx);
+                                                    cx.notify();
+                                                }),
+                                            ),
                                     ),
                             ),
                     )
@@ -2846,6 +2876,34 @@ impl Render for PgDataGridView {
                                     .disabled(refresh_disabled)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_current_view(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("open-in-sql-tab")
+                                    .label("SQL 탭으로 열기")
+                                    .xsmall()
+                                    .when(dirty_count == 0, |b| b.primary())
+                                    .disabled(self.disconnected)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let sql = if this.view_mode == GridViewMode::Ddl {
+                                            this.ddl_input.read(cx).value().to_string()
+                                        } else {
+                                            let quote = |s: &str| {
+                                                format!("\"{}\"", s.replace('"', "\"\""))
+                                            };
+                                            format!(
+                                                "SELECT * FROM {}.{} LIMIT {};",
+                                                quote(&this.schema),
+                                                quote(&this.table_name),
+                                                this.page_size.as_limit().unwrap_or(100)
+                                            )
+                                        };
+                                        if !sql.trim().is_empty() {
+                                            cx.emit(PgDataGridEvent::OpenInSqlTab {
+                                                connection_id: this.connection_id.clone(),
+                                                sql,
+                                            });
+                                        }
                                     })),
                             ),
                     ),
@@ -3268,6 +3326,21 @@ impl Render for PgDataGridView {
                     )
                     .into_any_element(),
             }))
+            // Bottom shortcut hint bar (matching PostgresWorkbench.svelte screenshot)
+            .when(self.view_mode == GridViewMode::Data, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .bg(palette.canvas)
+                        .border_t_1()
+                        .border_color(palette.line)
+                        .text_size(px(11.))
+                        .text_color(palette.text_muted)
+                        .child("클릭 선택 · 더블클릭/Enter 편집 · 방향키 이동 · ⌘↓ 관련 테이블 · ⌘⌫ 행 삭제 · ⌘↵ 저장"),
+                )
+            })
     }
 }
 

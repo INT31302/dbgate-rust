@@ -1,3 +1,4 @@
+use crate::assets::engine_icon;
 use crate::backend::{
     ConnectSession, EngineKind, PgRelation, SavedFolder, SavedProfile, format_ttl_short,
     normalized_redis_databases,
@@ -36,6 +37,10 @@ pub enum SidebarEvent {
     NewRedisConsole {
         connection_id: String,
     },
+    ScanRedis {
+        connection_id: String,
+        pattern: String,
+    },
     SwitchDatabase {
         connection_id: String,
         database: String,
@@ -47,11 +52,16 @@ pub struct ConnectionSidebar {
     profiles: Vec<SavedProfile>,
     sessions: Vec<ConnectSession>,
     collapsed_folders: HashSet<String>,
+    collapsed_nodes: HashSet<String>,
     collapsed_schemas: HashSet<String>,
+    expanded_actions: Option<String>,
+    open_db_picker: Option<String>,
     connecting_profiles: HashSet<String>,
     switching_connections: HashSet<String>,
     profile_errors: HashMap<String, String>,
     pg_kind_filter: &'static str,
+    redis_type_filters: HashMap<String, &'static str>,
+    redis_pattern_inputs: HashMap<String, Entity<InputState>>,
     search_input: Entity<InputState>,
     creating_folder: bool,
     new_folder_input: Entity<InputState>,
@@ -64,10 +74,10 @@ impl EventEmitter<SidebarEvent> for ConnectionSidebar {}
 impl ConnectionSidebar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("테이블, 뷰, 키 검색...")
+            InputState::new(window, cx).placeholder("테이블, 뷰, 키 검색")
         });
         let new_folder_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("새 폴더 이름 (Enter)")
+            InputState::new(window, cx).placeholder("폴더 이름 입력…")
         });
         let sub_search = cx.subscribe_in(
             &search_input,
@@ -92,11 +102,16 @@ impl ConnectionSidebar {
             profiles: Vec::new(),
             sessions: Vec::new(),
             collapsed_folders: HashSet::new(),
+            collapsed_nodes: HashSet::new(),
             collapsed_schemas: HashSet::new(),
+            expanded_actions: None,
+            open_db_picker: None,
             connecting_profiles: HashSet::new(),
             switching_connections: HashSet::new(),
             profile_errors: HashMap::new(),
             pg_kind_filter: "all",
+            redis_type_filters: HashMap::new(),
+            redis_pattern_inputs: HashMap::new(),
             search_input,
             creating_folder: false,
             new_folder_input,
@@ -117,6 +132,16 @@ impl ConnectionSidebar {
     }
 
     pub fn set_sessions(&mut self, sessions: Vec<ConnectSession>, cx: &mut Context<Self>) {
+        let active_cids: HashSet<&str> = sessions.iter().map(ConnectSession::connection_id).collect();
+        self.redis_pattern_inputs
+            .retain(|cid, _| active_cids.contains(cid.as_str()));
+        self.redis_type_filters
+            .retain(|cid, _| active_cids.contains(cid.as_str()));
+        if let Some(ref open_cid) = self.open_db_picker
+            && !active_cids.contains(open_cid.as_str())
+        {
+            self.open_db_picker = None;
+        }
         self.sessions = sessions;
         cx.notify();
     }
@@ -202,6 +227,53 @@ impl ConnectionSidebar {
         cx.notify();
     }
 
+    fn toggle_actions(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.expanded_actions.as_deref() == Some(key.as_str()) {
+            self.expanded_actions = None;
+        } else {
+            self.expanded_actions = Some(key);
+        }
+        cx.notify();
+    }
+
+    fn ensure_redis_pattern_input(
+        &mut self,
+        connection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(existing) = self.redis_pattern_inputs.get(connection_id) {
+            return existing.clone();
+        }
+        let cid_enter = connection_id.to_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value("*").placeholder("*"));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |_this, entity, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let pattern = entity.read(cx).value().trim().to_string();
+                    let pat = if pattern.is_empty() {
+                        "*".to_string()
+                    } else {
+                        pattern
+                    };
+                    cx.emit(SidebarEvent::ScanRedis {
+                        connection_id: cid_enter.clone(),
+                        pattern: pat,
+                    });
+                    cx.notify();
+                } else if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        self._subscriptions.push(sub);
+        self.redis_pattern_inputs
+            .insert(connection_id.to_owned(), input.clone());
+        input
+    }
+
     fn primary_session_for_profile(&self, profile_id: &str) -> Option<&ConnectSession> {
         self.sessions
             .iter()
@@ -258,202 +330,283 @@ impl ConnectionSidebar {
         cx: &mut Context<Self>,
     ) -> Div {
         let is_pg = session.engine() == EngineKind::Postgres;
-        let engine_color = if is_pg {
-            palette.pg_color
-        } else {
-            palette.redis_color
-        };
-        let engine_bg = if is_pg {
-            palette.pg_badge_bg
-        } else {
-            palette.redis_badge_bg
-        };
+        let accent: Hsla = rgb(session.accent_hex()).into();
         let cid = session.connection_id().to_string();
+        let node_key = format!("sess:{cid}");
+        let collapsed = self.collapsed_nodes.contains(&node_key) && query.is_empty();
+        let show_actions = self.expanded_actions.as_deref() == Some(node_key.as_str());
+        let reconnect_required = session.reconnect_required();
         let cid_new = cid.clone();
         let cid_refresh = cid.clone();
         let cid_disc = cid.clone();
-        let reconnect_required = session.reconnect_required();
+        let node_key_toggle = node_key.clone();
+        let node_key_more = node_key.clone();
+        let endpoint_sub = match session {
+            ConnectSession::Postgres { info, .. } => {
+                format!("{}:{}/{}", info.host, info.port, info.database)
+            }
+            ConnectSession::Redis { info, .. } => {
+                format!("{}:{}/db{}", info.host, info.port, info.db)
+            }
+        };
 
         v_flex()
-            .p_2()
-            .gap_1()
-            .rounded(px(6.))
-            .bg(palette.panel)
-            .border_1()
+            .w_full()
+            .border_b_1()
+            .border_l_2()
             .border_color(if reconnect_required {
                 palette.dirty_border
             } else {
                 palette.line
             })
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
+                v_flex()
+                    .w_full()
+                    .px(px(5.))
+                    .py(px(4.))
+                    .gap(px(4.))
+                    .bg(if show_actions {
+                        rgb(0x202935).into()
+                    } else {
+                        Hsla::transparent_black()
+                    })
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1()
-                            .min_w_0()
+                            .justify_between()
+                            .gap(px(5.))
                             .child(
-                                div()
-                                    .px(px(4.))
-                                    .py(px(1.))
-                                    .rounded(px(3.))
-                                    .bg(engine_bg)
-                                    .text_color(engine_color)
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(if is_pg { "PG" } else { "RD" }),
-                            )
-                            .when(session.ssh_tunnel(), |r| {
-                                r.child(
-                                    div()
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .bg(palette.ssh_bg)
-                                        .text_color(palette.ssh_fg)
-                                        .text_size(px(9.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("SSH"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(engine_color)
-                                    .truncate()
-                                    .child(session.profile_name().to_string()),
-                            )
-                            .when(session.is_production(), |r| {
-                                r.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(palette.prod_fg)
-                                        .child("▲ 운영"),
-                                )
-                            })
-                            .when(reconnect_required, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .bg(palette.dirty_bg)
-                                        .text_color(palette.dirty_fg)
-                                        .text_size(px(9.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("재연결 필요"),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded(px(99.))
-                                    .bg(palette.success_fg),
+                                h_flex()
+                                    .id(SharedString::from(format!("adhoc-toggle-{cid}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if this.collapsed_nodes.contains(&node_key_toggle) {
+                                                this.collapsed_nodes.remove(&node_key_toggle);
+                                            } else {
+                                                this.collapsed_nodes
+                                                    .insert(node_key_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(11.))
+                                            .text_center()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(0x8f9ca9))
+                                            .child(if collapsed { "▸" } else { "▾" }),
+                                    )
+                                    .child(engine_icon(session.engine(), 16.))
+                                    .when(session.ssh_tunnel(), |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(palette.ssh_bg)
+                                                .text_color(palette.ssh_fg)
+                                                .text_size(px(9.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .child("SSH"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(accent)
+                                            .child(session.profile_name().to_string()),
+                                    )
+                                    .when(session.is_production(), |r| {
+                                        r.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(0xffa6a6))
+                                                .child("⚠ 운영"),
+                                        )
+                                    }),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("adhoc-new-{cid}")))
-                                    .label(if is_pg { "+ SQL" } else { "+ 콘솔" })
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        if is_pg {
-                                            cx.emit(SidebarEvent::NewPgSql {
-                                                connection_id: cid_new.clone(),
-                                            });
-                                        } else {
-                                            cx.emit(SidebarEvent::NewRedisConsole {
-                                                connection_id: cid_new.clone(),
-                                            });
-                                        }
-                                    })),
-                            )
-                            .when(is_pg, |r| {
-                                r.child(
-                                    Button::new(SharedString::from(format!(
-                                        "adhoc-ref-{cid_refresh}"
-                                    )))
-                                    .label("↻")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SidebarEvent::RefreshSession(cid_refresh.clone()));
-                                    })),
-                                )
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!("adhoc-disc-{cid_disc}")))
-                                    .label("×")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SidebarEvent::DisconnectSession(cid_disc.clone()));
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("adhoc-more-{cid}")))
+                                            .px(px(4.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(0xaebdcc))
+                                            .hover(|s| s.bg(palette.control))
+                                            .child("•••")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_actions(node_key_more.clone(), cx);
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(7.))
+                                            .h(px(7.))
+                                            .rounded(px(999.))
+                                            .bg(palette.success_fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("adhoc-new-{cid}")))
+                                            .px(px(4.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(accent)
+                                            .hover(|s| s.bg(palette.control))
+                                            .child(if is_pg { "+ SQL" } else { "+ 콘솔" })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_, _, _, cx| {
+                                                    if is_pg {
+                                                        cx.emit(SidebarEvent::NewPgSql {
+                                                            connection_id: cid_new.clone(),
+                                                        });
+                                                    } else {
+                                                        cx.emit(SidebarEvent::NewRedisConsole {
+                                                            connection_id: cid_new.clone(),
+                                                        });
+                                                    }
+                                                }),
+                                            ),
+                                    ),
                             ),
-                    ),
+                    )
+                    .when(show_actions, |hdr| {
+                        hdr.child(
+                            h_flex()
+                                .pl(px(16.))
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(0x8a97a4))
+                                        .child(endpoint_sub),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(4.))
+                                        .when(is_pg, |row| {
+                                            row.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "adhoc-ref-{cid_refresh}"
+                                                )))
+                                                .label("↻")
+                                                .xsmall()
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(SidebarEvent::RefreshSession(
+                                                        cid_refresh.clone(),
+                                                    ));
+                                                })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "adhoc-disc-{cid_disc}"
+                                            )))
+                                            .label("연결 해제")
+                                            .xsmall()
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(SidebarEvent::DisconnectSession(
+                                                    cid_disc.clone(),
+                                                ));
+                                            })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(reconnect_required, |card| {
+                        card.child(
+                            div()
+                                .px_1p5()
+                                .py_1()
+                                .rounded(px(4.))
+                                .bg(palette.dirty_bg)
+                                .border_1()
+                                .border_color(palette.dirty_border)
+                                .text_color(palette.dirty_fg)
+                                .text_size(px(10.5))
+                                .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                        )
+                    }),
             )
-            .when(reconnect_required, |card| {
+            .when(!collapsed, |card| {
                 card.child(
                     div()
-                        .px_1p5()
-                        .py_1()
-                        .rounded(px(4.))
-                        .bg(palette.dirty_bg)
-                        .border_1()
-                        .border_color(palette.dirty_border)
-                        .text_color(palette.dirty_fg)
-                        .text_size(px(10.5))
-                        .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                        .pl(px(14.))
+                        .pr(px(5.))
+                        .pb(px(6.))
+                        .pt(px(2.))
+                        .child(match session {
+                            ConnectSession::Postgres {
+                                connection_id,
+                                info,
+                                relations,
+                                databases,
+                                ..
+                            } => self
+                                .render_pg_tree(
+                                    connection_id,
+                                    &info.database,
+                                    databases,
+                                    relations,
+                                    query,
+                                    palette,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            ConnectSession::Redis {
+                                connection_id,
+                                keys_stale,
+                                info,
+                                keys,
+                                databases,
+                                ..
+                            } => self
+                                .render_redis_tree(
+                                    connection_id,
+                                    info.db,
+                                    info.db_size,
+                                    info.db_size_known,
+                                    *keys_stale,
+                                    databases,
+                                    keys,
+                                    query,
+                                    palette,
+                                    cx,
+                                )
+                                .into_any_element(),
+                        }),
                 )
-            })
-            .child(match session {
-                ConnectSession::Postgres {
-                    connection_id,
-                    info,
-                    relations,
-                    databases,
-                    ..
-                } => self
-                    .render_pg_tree(
-                        connection_id,
-                        &info.database,
-                        databases,
-                        relations,
-                        query,
-                        palette,
-                        cx,
-                    )
-                    .into_any_element(),
-                ConnectSession::Redis {
-                    connection_id,
-                    keys_stale,
-                    info,
-                    keys,
-                    databases,
-                    ..
-                } => self
-                    .render_redis_tree(
-                        connection_id,
-                        info.db,
-                        info.db_size,
-                        info.db_size_known,
-                        *keys_stale,
-                        databases,
-                        keys,
-                        query,
-                        palette,
-                        cx,
-                    )
-                    .into_any_element(),
             })
     }
 
@@ -469,16 +622,13 @@ impl ConnectionSidebar {
         let is_connecting = self.connecting_profiles.contains(pid);
         let profile_error = self.profile_errors.get(pid).cloned();
         let is_pg = profile.engine() == EngineKind::Postgres;
-        let engine_color = if is_pg {
-            palette.pg_color
-        } else {
-            palette.redis_color
-        };
-        let engine_bg = if is_pg {
-            palette.pg_badge_bg
-        } else {
-            palette.redis_badge_bg
-        };
+        let accent_hex = session
+            .map(ConnectSession::accent_hex)
+            .unwrap_or(profile.accent_hex);
+        let accent: Hsla = rgb(accent_hex).into();
+        let node_key = format!("prof:{pid}");
+        let collapsed = self.collapsed_nodes.contains(&node_key) && query.is_empty();
+        let show_actions = self.expanded_actions.as_deref() == Some(node_key.as_str());
         let pid_connect = pid.to_string();
         let profile_delete = profile.clone();
         let profile_edit = profile.clone();
@@ -494,265 +644,409 @@ impl ConnectionSidebar {
             .map(|s| s.ssh_tunnel())
             .unwrap_or_else(|| profile.has_ssh_tunnel());
         let reconnect_required = session.is_some_and(|s| s.reconnect_required());
+        let has_keychain = profile.profile.has_saved_password
+            || profile.profile.has_saved_ssh_password
+            || profile.profile.has_saved_ssh_passphrase
+            || profile.profile.has_saved_client_key_password;
+        let node_key_toggle = node_key.clone();
+        let node_key_more = node_key.clone();
 
         v_flex()
-            .p_2()
-            .gap_1()
-            .rounded(px(6.))
-            .bg(palette.panel)
-            .border_1()
-            .border_color(if reconnect_required {
-                palette.dirty_border
-            } else if session.is_some() {
-                palette.line
-            } else {
-                palette.line_subtle
-            })
+            .w_full()
+            .border_b_1()
+            .border_color(palette.line)
+            .border_l_2()
+            .when(session.is_some(), |n| n.border_color(palette.line))
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
+                v_flex()
+                    .w_full()
+                    .px(px(5.))
+                    .py(px(5.))
+                    .gap(px(4.))
+                    .border_l_2()
+                    .border_color(if session.is_some() {
+                        accent
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .bg(if session.is_some() && show_actions {
+                        rgb(0x202935).into()
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .hover(|s| s.bg(palette.panel))
+                    // Compact 1-row header matching ConnectionTree.svelte
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1()
-                            .min_w_0()
+                            .justify_between()
+                            .gap(px(5.))
                             .child(
-                                div()
-                                    .px(px(4.))
-                                    .py(px(1.))
-                                    .rounded(px(3.))
-                                    .bg(engine_bg)
-                                    .text_color(engine_color)
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(if is_pg { "PG" } else { "RD" }),
-                            )
-                            .when(display_ssh_tunnel, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .bg(palette.ssh_bg)
-                                        .text_color(palette.ssh_fg)
-                                        .text_size(px(9.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("SSH"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(engine_color)
-                                    .truncate()
-                                    .child(display_name),
-                            )
-                            .when(display_is_production, |r| {
-                                r.child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(palette.prod_fg)
-                                        .child("▲ 운영"),
-                                )
-                            })
-                            .when(reconnect_required, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(4.))
-                                        .py(px(1.))
-                                        .rounded(px(3.))
-                                        .bg(palette.dirty_bg)
-                                        .text_color(palette.dirty_fg)
-                                        .text_size(px(9.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("재연결 필요"),
-                                )
-                            }),
-                    )
-                    .child(match session {
-                        Some(sess) => {
-                            let cid = sess.connection_id().to_string();
-                            let cid_new = cid.clone();
-                            let cid_ref = cid.clone();
-                            let cid_disc = cid.clone();
-                            h_flex()
-                                .items_center()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .w(px(6.))
-                                        .h(px(6.))
-                                        .rounded(px(99.))
-                                        .bg(palette.success_fg),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("quick-new-{cid}")))
-                                        .label(if is_pg { "+ SQL" } else { "+ 콘솔" })
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            if is_pg {
-                                                cx.emit(SidebarEvent::NewPgSql {
-                                                    connection_id: cid_new.clone(),
-                                                });
+                                h_flex()
+                                    .id(SharedString::from(format!("prof-hdr-{pid}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .when(session.is_some(), |row| {
+                                        row.cursor_pointer().on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.collapsed_nodes.contains(&node_key_toggle) {
+                                                    this.collapsed_nodes.remove(&node_key_toggle);
+                                                } else {
+                                                    this.collapsed_nodes
+                                                        .insert(node_key_toggle.clone());
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })
+                                    .when(session.is_some(), |row| {
+                                        row.child(
+                                            div()
+                                                .w(px(11.))
+                                                .text_center()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(0x8f9ca9))
+                                                .child(if collapsed { "▸" } else { "▾" }),
+                                        )
+                                    })
+                                    .child(engine_icon(profile.engine(), 16.))
+                                    .when(display_ssh_tunnel, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(palette.ssh_bg)
+                                                .text_color(palette.ssh_fg)
+                                                .text_size(px(9.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .child("SSH"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if session.is_some() {
+                                                accent
                                             } else {
-                                                cx.emit(SidebarEvent::NewRedisConsole {
-                                                    connection_id: cid_new.clone(),
-                                                });
-                                            }
-                                        })),
-                                )
-                                .when(is_pg, |r| {
-                                    r.child(
-                                        Button::new(SharedString::from(format!("ref-btn-{cid}")))
-                                            .label("↻")
-                                            .xsmall()
-                                            .ghost()
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.emit(SidebarEvent::RefreshSession(
-                                                    cid_ref.clone(),
-                                                ));
-                                            })),
+                                                rgb(0xdce4ec).into()
+                                            })
+                                            .child(display_name),
                                     )
-                                })
+                                    .when(display_is_production, |r| {
+                                        r.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(0xffa6a6))
+                                                .child("⚠ 운영"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("prof-more-{pid}")))
+                                            .px(px(4.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(0xaebdcc))
+                                            .hover(|s| s.bg(palette.control))
+                                            .child("•••")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_actions(node_key_more.clone(), cx);
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(7.))
+                                            .h(px(7.))
+                                            .rounded(px(999.))
+                                            .bg(if session.is_some() {
+                                                palette.success_fg
+                                            } else if is_connecting {
+                                                palette.accent_blue
+                                            } else {
+                                                rgb(0x5c6875).into()
+                                            }),
+                                    )
+                                    .child(match session {
+                                        Some(sess) => {
+                                            let cid_new = sess.connection_id().to_string();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "quick-new-{cid_new}"
+                                                )))
+                                                .px(px(4.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(accent)
+                                                .hover(|s| s.bg(palette.control))
+                                                .child(if is_pg { "+ SQL" } else { "+ 콘솔" })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        if is_pg {
+                                                            cx.emit(SidebarEvent::NewPgSql {
+                                                                connection_id: cid_new.clone(),
+                                                            });
+                                                        } else {
+                                                            cx.emit(
+                                                                SidebarEvent::NewRedisConsole {
+                                                                    connection_id: cid_new.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                    }),
+                                                )
+                                                .into_any_element()
+                                        }
+                                        None => div()
+                                            .id(SharedString::from(format!(
+                                                "conn-btn-{pid_connect}"
+                                            )))
+                                            .px(px(4.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .when(!is_connecting, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(palette.control))
+                                            })
+                                            .when(is_connecting, |d| d.opacity(0.5))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(accent)
+                                            .child(if is_connecting { "연결 중…" } else { "연결" })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_, _, _, cx| {
+                                                    if !is_connecting {
+                                                        cx.emit(SidebarEvent::ConnectProfile(
+                                                            pid_connect.clone(),
+                                                        ));
+                                                    }
+                                                }),
+                                            )
+                                            .into_any_element(),
+                                    }),
+                            ),
+                    )
+                    // Secondary details & action buttons (revealed via •••, matching ConnectionTree.svelte)
+                    .when(show_actions, |hdr| {
+                        let pid_ref = pid.to_string();
+                        let session_ref = session.map(|s| s.connection_id().to_string());
+                        hdr.child(
+                            v_flex()
+                                .gap(px(4.))
+                                .pt(px(2.))
                                 .child(
-                                    Button::new(SharedString::from(format!("edit-conn-{pid}")))
-                                        .label("편집")
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SidebarEvent::EditProfile(Box::new(
-                                            profile_edit_conn.clone(),
-                                        )));
-                                        })),
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(0x8f9ca9))
+                                                .child(profile.endpoint_summary()),
+                                        )
+                                        .when(has_keychain, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(rgb(0x23203b))
+                                                    .border_1()
+                                                    .border_color(rgb(0x4b4280))
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xc7beff))
+                                                    .child("키체인"),
+                                            )
+                                        }),
                                 )
-                                .child(
-                                    Button::new(SharedString::from(format!("disc-btn-{cid_disc}")))
-                                        .label("×")
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(SidebarEvent::DisconnectSession(
-                                                cid_disc.clone(),
-                                            ));
-                                        })),
-                                )
-                                .into_any_element()
-                        }
-                        None => h_flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(
-                                Button::new(SharedString::from(format!("edit-btn-{pid}")))
-                                    .label("편집")
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(is_connecting)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SidebarEvent::EditProfile(Box::new(
-                                            profile_edit.clone(),
-                                        )));
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("del-btn-{pid}")))
-                                    .label("삭제")
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(is_connecting)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SidebarEvent::DeleteProfile(Box::new(
-                                            profile_delete.clone(),
-                                        )));
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("conn-btn-{pid_connect}")))
-                                    .label(if is_connecting { "..." } else { "연결" })
-                                    .xsmall()
-                                    .disabled(is_connecting)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SidebarEvent::ConnectProfile(pid_connect.clone()));
-                                    })),
-                            )
-                            .into_any_element(),
+                                .child(match session_ref {
+                                    Some(cid) => {
+                                        let cid_r = cid.clone();
+                                        let cid_d = cid.clone();
+                                        h_flex()
+                                            .gap(px(4.))
+                                            .when(is_pg, |r| {
+                                                r.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "ref-btn-{cid_r}"
+                                                    )))
+                                                    .label("새로고침")
+                                                    .xsmall()
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(SidebarEvent::RefreshSession(
+                                                            cid_r.clone(),
+                                                        ));
+                                                    })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "edit-conn-{pid_ref}"
+                                                )))
+                                                .label("편집")
+                                                .xsmall()
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(SidebarEvent::EditProfile(Box::new(
+                                                        profile_edit_conn.clone(),
+                                                    )));
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "disc-btn-{cid_d}"
+                                                )))
+                                                .label("연결 해제")
+                                                .xsmall()
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(SidebarEvent::DisconnectSession(
+                                                        cid_d.clone(),
+                                                    ));
+                                                })),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    None => h_flex()
+                                        .gap(px(4.))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "edit-btn-{pid_ref}"
+                                            )))
+                                            .label("편집")
+                                            .xsmall()
+                                            .disabled(is_connecting)
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(SidebarEvent::EditProfile(Box::new(
+                                                    profile_edit.clone(),
+                                                )));
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "del-btn-{pid_ref}"
+                                            )))
+                                            .label("삭제")
+                                            .xsmall()
+                                            .disabled(is_connecting)
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(SidebarEvent::DeleteProfile(Box::new(
+                                                    profile_delete.clone(),
+                                                )));
+                                            })),
+                                        )
+                                        .into_any_element(),
+                                }),
+                        )
+                    })
+                    .when_some(profile_error, |card, err| {
+                        card.child(
+                            div()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(5.))
+                                .bg(rgb(0x2b1619))
+                                .border_1()
+                                .border_color(rgb(0x6e2d35))
+                                .text_color(rgb(0xffd5d9))
+                                .text_size(px(11.))
+                                .child(err),
+                        )
+                    })
+                    .when(reconnect_required, |card| {
+                        card.child(
+                            div()
+                                .px_1p5()
+                                .py_1()
+                                .rounded(px(4.))
+                                .bg(palette.dirty_bg)
+                                .border_1()
+                                .border_color(palette.dirty_border)
+                                .text_color(palette.dirty_fg)
+                                .text_size(px(10.5))
+                                .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                        )
                     }),
             )
-            // Subtle endpoint hint when disconnected
-            .when(session.is_none(), |card| {
-                card.child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(profile.endpoint_summary()),
-                )
-            })
-            .when_some(profile_error, |card, err| {
-                card.child(
-                    div()
-                        .px_1p5()
-                        .py_1()
-                        .rounded(px(4.))
-                        .bg(palette.prod_bg)
-                        .text_color(palette.prod_fg)
-                        .text_size(px(10.5))
-                        .child(err),
-                )
-            })
-            .when(reconnect_required, |card| {
-                card.child(
-                    div()
-                        .px_1p5()
-                        .py_1()
-                        .rounded(px(4.))
-                        .bg(palette.dirty_bg)
-                        .border_1()
-                        .border_color(palette.dirty_border)
-                        .text_color(palette.dirty_fg)
-                        .text_size(px(10.5))
-                        .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
-                )
-            })
-            .when_some(session, |card, sess| match sess {
-                ConnectSession::Postgres {
-                    connection_id,
-                    info,
-                    relations,
-                    databases,
-                    ..
-                } => card.child(self.render_pg_tree(
-                    connection_id,
-                    &info.database,
-                    databases,
-                    relations,
-                    query,
-                    palette,
-                    cx,
-                )),
-                ConnectSession::Redis {
-                    connection_id,
-                    keys_stale,
-                    info,
-                    keys,
-                    databases,
-                    ..
-                } => card.child(self.render_redis_tree(
-                    connection_id,
-                    info.db,
-                    info.db_size,
-                    info.db_size_known,
-                    *keys_stale,
-                    databases,
-                    keys,
-                    query,
-                    palette,
-                    cx,
-                )),
-            })
+            .when_some(
+                if !collapsed { session } else { None },
+                |card, sess| {
+                    card.child(
+                        div()
+                            .pl(px(14.))
+                            .pr(px(5.))
+                            .pb(px(6.))
+                            .pt(px(2.))
+                            .child(match sess {
+                                ConnectSession::Postgres {
+                                    connection_id,
+                                    info,
+                                    relations,
+                                    databases,
+                                    ..
+                                } => self
+                                    .render_pg_tree(
+                                        connection_id,
+                                        &info.database,
+                                        databases,
+                                        relations,
+                                        query,
+                                        palette,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                ConnectSession::Redis {
+                                    connection_id,
+                                    keys_stale,
+                                    info,
+                                    keys,
+                                    databases,
+                                    ..
+                                } => self
+                                    .render_redis_tree(
+                                        connection_id,
+                                        info.db,
+                                        info.db_size,
+                                        info.db_size_known,
+                                        *keys_stale,
+                                        databases,
+                                        keys,
+                                        query,
+                                        palette,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                            }),
+                    )
+                },
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -793,71 +1087,145 @@ impl ConnectionSidebar {
         }
 
         let conn_db = connection_id.to_string();
+        let conn_picker = connection_id.to_string();
         let conn_rel = connection_id.to_string();
         let is_switching = self.switching_connections.contains(connection_id);
+        let picker_open = self.open_db_picker.as_deref() == Some(connection_id);
 
         v_flex()
-            .gap_1p5()
-            .pt_1()
-            // Database switcher chips (shows all databases cleanly wrapped)
+            .gap(px(5.))
+            // DB [commerce ▾] dropdown row matching ConnectionTree.svelte
             .child(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
-                    .items_center()
+                v_flex()
+                    .gap(px(3.))
                     .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_muted)
-                            .child(if is_switching { "DB (전환 중...)" } else { "DB" }),
-                    )
-                    .children(databases.iter().map(|db| {
-                        let is_curr = db == database;
-                        let db_target = db.clone();
-                        let cid = conn_db.clone();
-                        div()
-                            .id(SharedString::from(format!("pg-db-{cid}-{db}")))
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .when(!is_switching, |d| d.cursor_pointer())
-                            .when(is_switching, |d| d.opacity(0.6))
-                            .text_size(px(11.))
-                            .bg(if is_curr {
-                                palette.control_hover
-                            } else {
-                                palette.canvas
-                            })
-                            .border_1()
-                            .border_color(if is_curr {
-                                palette.pg_color
-                            } else {
-                                palette.line
-                            })
-                            .text_color(if is_curr {
-                                palette.text
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(db.clone())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, cx| {
-                                    if !is_curr && !is_switching {
-                                        cx.emit(SidebarEvent::SwitchDatabase {
-                                            connection_id: cid.clone(),
-                                            database: db_target.clone(),
-                                        });
-                                    }
-                                }),
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0x8f9ba8))
+                                    .child("DB"),
                             )
-                    })),
+                            .child(
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "pg-db-select-{connection_id}"
+                                    )))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(25.))
+                                    .px(px(7.))
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(px(5.))
+                                    .bg(palette.field)
+                                    .border_1()
+                                    .border_color(if picker_open {
+                                        palette.accent_blue
+                                    } else {
+                                        palette.control_line
+                                    })
+                                    .when(!is_switching, |d| d.cursor_pointer())
+                                    .when(is_switching, |d| d.opacity(0.55))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(0xdfe7ef))
+                                            .child(if is_switching {
+                                                format!("{database} (전환 중…)")
+                                            } else {
+                                                database.to_string()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(palette.text_muted)
+                                            .child("▾"),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if !is_switching {
+                                                if this.open_db_picker.as_deref()
+                                                    == Some(conn_picker.as_str())
+                                                {
+                                                    this.open_db_picker = None;
+                                                } else {
+                                                    this.open_db_picker =
+                                                        Some(conn_picker.clone());
+                                                }
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .when(picker_open && !databases.is_empty(), |wrap| {
+                        wrap.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pg-db-menu-{connection_id}"
+                                )))
+                                .ml(px(22.))
+                                .max_h(px(150.))
+                                .overflow_y_scroll()
+                                .rounded(px(5.))
+                                .bg(palette.panel)
+                                .border_1()
+                                .border_color(palette.control_line)
+                                .p(px(2.))
+                                .child(v_flex().gap(px(1.)).children(databases.iter().map(|db| {
+                                    let is_curr = db == database;
+                                    let db_target = db.clone();
+                                    let cid = conn_db.clone();
+                                    div()
+                                        .id(SharedString::from(format!("pg-db-{cid}-{db}")))
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .text_size(px(12.))
+                                        .bg(if is_curr {
+                                            palette.selected_cell_bg
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .text_color(if is_curr {
+                                            rgb(0xffffff).into()
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .hover(|s| s.bg(palette.control))
+                                        .child(db.clone())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_db_picker = None;
+                                                if !is_curr && !is_switching {
+                                                    cx.emit(SidebarEvent::SwitchDatabase {
+                                                        connection_id: cid.clone(),
+                                                        database: db_target.clone(),
+                                                    });
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                }))),
+                        )
+                    }),
             )
-            // Kind filter strip (전체 / 테이블 / 뷰)
+            // Kind filter strip (전체 / 테이블 / 뷰) — 3 equal tabs matching ConnectionTree.svelte
             .child(
                 h_flex()
-                    .gap_1()
+                    .w_full()
+                    .gap(px(3.))
                     .children(
                         [
                             ("all", format!("전체 ({})", table_count + view_count)),
@@ -869,15 +1237,18 @@ impl ConnectionSidebar {
                             let active = self.pg_kind_filter == key;
                             div()
                                 .id(SharedString::from(format!("pg-kf-{connection_id}-{key}")))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
+                                .flex_1()
+                                .py(px(4.))
+                                .px(px(3.))
+                                .rounded(px(5.))
                                 .cursor_pointer()
-                                .text_size(px(10.5))
+                                .text_center()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .bg(if active {
-                                    palette.control_hover
+                                    palette.control
                                 } else {
-                                    palette.canvas
+                                    Hsla::transparent_black()
                                 })
                                 .text_color(if active {
                                     palette.text
@@ -906,17 +1277,24 @@ impl ConnectionSidebar {
                     .child(
                         h_flex()
                             .id(SharedString::from(format!("schema-hdr-{schema_key}")))
-                            .px_1()
-                            .py(px(2.))
-                            .gap_1()
+                            .px(px(4.))
+                            .py(px(3.))
+                            .gap(px(4.))
+                            .rounded(px(4.))
                             .items_center()
                             .cursor_pointer()
                             .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text_muted)
-                            .hover(|s| s.text_color(palette.text))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x8f9dab))
+                            .hover(|s| s.bg(rgb(0x1f262f)).text_color(rgb(0xcdd8e4)))
                             .child(if collapsed { "▸" } else { "▾" })
-                            .child(format!("{} ({})", schema.to_uppercase(), rels.len()))
+                            .child(schema.to_uppercase())
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x72808e))
+                                    .child(format!("({})", rels.len())),
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -938,19 +1316,12 @@ impl ConnectionSidebar {
                             let schema_name = rel.schema.clone();
                             let table_name = rel.name.clone();
                             let kind = rel.kind.clone();
-                            let row_hint = rel.estimated_rows.map(|rows| {
-                                if rows >= 1000 {
-                                    format!("{}k", rows / 1000)
-                                } else {
-                                    rows.to_string()
-                                }
-                            });
 
                             h_flex()
                                 .id(SharedString::from(format!("pg-rel-{target_key}")))
-                                .px_1p5()
-                                .py(px(4.))
-                                .gap_1p5()
+                                .px(px(6.))
+                                .py(px(5.))
+                                .gap(px(6.))
                                 .rounded(px(5.))
                                 .items_center()
                                 .cursor_pointer()
@@ -968,12 +1339,11 @@ impl ConnectionSidebar {
                                 })
                                 .child(
                                     div()
-                                        .w(px(17.))
-                                        .h(px(16.))
-                                        .rounded(px(3.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
+                                        .min_w(px(22.))
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .text_center()
                                         .bg(if is_view {
                                             palette.pg_view_bg
                                         } else {
@@ -995,20 +1365,12 @@ impl ConnectionSidebar {
                                         .truncate()
                                         .text_size(px(12.5))
                                         .text_color(if is_active {
-                                            palette.text
+                                            rgb(0xffffff)
                                         } else {
-                                            palette.text_secondary
+                                            rgb(0xdce4ec)
                                         })
                                         .child(rel.name.clone()),
                                 )
-                                .when_some(row_hint, |row, hint| {
-                                    row.child(
-                                        div()
-                                            .text_size(px(10.))
-                                            .text_color(palette.text_muted)
-                                            .child(hint),
-                                    )
-                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |_, _, _, cx| {
@@ -1039,119 +1401,274 @@ impl ConnectionSidebar {
         palette: DbGatePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let type_filter = self
+            .redis_type_filters
+            .get(connection_id)
+            .copied()
+            .unwrap_or("all");
+        let pattern_input = self.redis_pattern_inputs.get(connection_id).cloned();
         let filtered: Vec<_> = keys
             .iter()
             .filter(|k| {
-                query.is_empty()
-                    || k.key.to_lowercase().contains(query)
-                    || k.key_type.as_str().contains(query)
+                (type_filter == "all" || k.key_type.as_str() == type_filter)
+                    && (query.is_empty()
+                        || k.key.to_lowercase().contains(query)
+                        || k.key_type.as_str().contains(query))
             })
-            .take(8)
+            .take(50)
             .collect();
-        let conn_browse = connection_id.to_string();
+        let visible_count = keys
+            .iter()
+            .filter(|k| {
+                (type_filter == "all" || k.key_type.as_str() == type_filter)
+                    && (query.is_empty()
+                        || k.key.to_lowercase().contains(query)
+                        || k.key_type.as_str().contains(query))
+            })
+            .count();
         let conn_items = connection_id.to_string();
         let conn_db = connection_id.to_string();
+        let conn_picker = connection_id.to_string();
+        let conn_scan = connection_id.to_string();
         let is_switching = self.switching_connections.contains(connection_id);
+        let picker_open = self.open_db_picker.as_deref() == Some(connection_id);
         let all_dbs = normalized_redis_databases(databases, db_idx);
 
         v_flex()
-            .gap_1()
-            .pt_1()
-            // Redis DB switcher chips (renders every database including db8+ and current_db)
+            .gap(px(5.))
+            // DB [db0 ▾] dropdown matching ConnectionTree.svelte
             .child(
-                div()
-                    .id(SharedString::from(format!("rd-db-strip-{connection_id}")))
-                    .max_h(px(88.))
-                    .overflow_y_scroll()
+                v_flex()
+                    .gap(px(3.))
                     .child(
                         h_flex()
-                            .gap(px(3.))
-                            .flex_wrap()
                             .items_center()
-                            .children(all_dbs.into_iter().map(|db| {
-                                let is_curr = db == db_idx;
-                                let cid = conn_db.clone();
+                            .gap(px(6.))
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("rd-db-{cid}-{db}")))
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .when(!is_switching, |d| d.cursor_pointer())
-                                    .when(is_switching, |d| d.opacity(0.6))
-                                    .text_size(px(10.))
-                                    .bg(if is_curr {
-                                        palette.redis_badge_bg
-                                    } else {
-                                        palette.canvas
-                                    })
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0x8f9ba8))
+                                    .child("DB"),
+                            )
+                            .child(
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "rd-db-select-{connection_id}"
+                                    )))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(25.))
+                                    .px(px(7.))
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(px(5.))
+                                    .bg(palette.field)
                                     .border_1()
-                                    .border_color(if is_curr {
-                                        palette.redis_color
+                                    .border_color(if picker_open {
+                                        palette.accent_blue
                                     } else {
-                                        palette.line
+                                        palette.control_line
                                     })
-                                    .text_color(if is_curr {
-                                        palette.redis_color
-                                    } else {
-                                        palette.text_muted
-                                    })
-                                    .child(format!("db{db}"))
+                                    .when(!is_switching, |d| d.cursor_pointer())
+                                    .when(is_switching, |d| d.opacity(0.55))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(0xdfe7ef))
+                                            .child(if is_switching {
+                                                format!("db{db_idx} (전환 중…)")
+                                            } else {
+                                                format!("db{db_idx}")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(palette.text_muted)
+                                            .child("▾"),
+                                    )
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |_, _, _, cx| {
-                                            if !is_curr && !is_switching {
-                                                cx.emit(SidebarEvent::SwitchDatabase {
-                                                    connection_id: cid.clone(),
-                                                    database: db.to_string(),
-                                                });
+                                        cx.listener(move |this, _, _, cx| {
+                                            if !is_switching {
+                                                if this.open_db_picker.as_deref()
+                                                    == Some(conn_picker.as_str())
+                                                {
+                                                    this.open_db_picker = None;
+                                                } else {
+                                                    this.open_db_picker =
+                                                        Some(conn_picker.clone());
+                                                }
+                                                cx.notify();
                                             }
                                         }),
-                                    )
-                            })),
-                    ),
+                                    ),
+                            ),
+                    )
+                    .when(picker_open, |wrap| {
+                        wrap.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "rd-db-menu-{connection_id}"
+                                )))
+                                .ml(px(22.))
+                                .max_h(px(150.))
+                                .overflow_y_scroll()
+                                .rounded(px(5.))
+                                .bg(palette.panel)
+                                .border_1()
+                                .border_color(palette.control_line)
+                                .p(px(2.))
+                                .child(v_flex().gap(px(1.)).children(all_dbs.into_iter().map(
+                                    |db| {
+                                        let is_curr = db == db_idx;
+                                        let cid = conn_db.clone();
+                                        div()
+                                            .id(SharedString::from(format!("rd-db-{cid}-{db}")))
+                                            .px(px(7.))
+                                            .py(px(3.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .bg(if is_curr {
+                                                palette.selected_cell_bg
+                                            } else {
+                                                Hsla::transparent_black()
+                                            })
+                                            .text_color(if is_curr {
+                                                rgb(0xffffff).into()
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .hover(|s| s.bg(palette.control))
+                                            .child(format!("db{db}"))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.open_db_picker = None;
+                                                    if !is_curr && !is_switching {
+                                                        cx.emit(SidebarEvent::SwitchDatabase {
+                                                            connection_id: cid.clone(),
+                                                            database: db.to_string(),
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                    },
+                                ))),
+                        )
+                    }),
             )
+            // Pattern [*] + 스캔 button matching ConnectionTree.svelte
+            .when_some(pattern_input, |col, pat_input| {
+                let pat_for_click = pat_input.clone();
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&pat_input).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("rd-scan-{connection_id}")))
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(palette.control)
+                                .border_1()
+                                .border_color(rgb(0x3d4754))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.control_hover))
+                                .child("스캔")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        let raw = pat_for_click.read(cx).value().trim().to_string();
+                                        let pattern = if raw.is_empty() { "*".into() } else { raw };
+                                        cx.emit(SidebarEvent::ScanRedis {
+                                            connection_id: conn_scan.clone(),
+                                            pattern,
+                                        });
+                                    }),
+                                ),
+                        ),
+                )
+            })
+            // Type tabs: 전체 | STR | HASH | LIST | SET | ZSET
             .child(
                 h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(if keys_stale {
-                                palette.prod_fg
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(format_redis_sidebar_summary(
-                                db_idx,
-                                db_size,
-                                db_size_known,
-                                keys_stale,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("open-redis-all-{connection_id}")))
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .bg(palette.redis_badge_bg)
-                            .text_color(palette.redis_color)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("전체 키 브라우저 →")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, cx| {
-                                    cx.emit(SidebarEvent::OpenRedisBrowser {
-                                        connection_id: conn_browse.clone(),
-                                        key: None,
-                                    });
-                                }),
-                            ),
+                    .w_full()
+                    .gap(px(2.))
+                    .children(
+                        [
+                            ("all", "전체"),
+                            ("string", "STR"),
+                            ("hash", "HASH"),
+                            ("list", "LIST"),
+                            ("set", "SET"),
+                            ("zset", "ZSET"),
+                        ]
+                        .into_iter()
+                        .map(|(tk, label)| {
+                            let active = type_filter == tk;
+                            let cid_t = connection_id.to_string();
+                            div()
+                                .id(SharedString::from(format!("rd-tf-{cid_t}-{tk}")))
+                                .flex_1()
+                                .py(px(3.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_center()
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .bg(if active {
+                                    palette.control
+                                } else {
+                                    Hsla::transparent_black()
+                                })
+                                .text_color(if active {
+                                    palette.text
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(label)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.redis_type_filters.insert(cid_t.clone(), tk);
+                                        cx.notify();
+                                    }),
+                                )
+                        }),
                     ),
             )
+            // Scan notice matching ConnectionTree.svelte
+            .child(
+                div()
+                    .px(px(2.))
+                    .text_size(px(11.))
+                    .text_color(if keys_stale {
+                        palette.prod_fg
+                    } else {
+                        rgb(0x8b98a6).into()
+                    })
+                    .child(if keys_stale {
+                        format_redis_sidebar_summary(db_idx, db_size, db_size_known, keys_stale)
+                    } else {
+                        format!("스캔된 {}개 중 {}개 표시", keys.len(), visible_count)
+                    }),
+            )
+            // Key rows
             .children(filtered.into_iter().map(|entry| {
                 let (fg, bg) = palette.redis_type_colors(entry.key_type.as_str());
                 let key_name = entry.key.clone();
@@ -1161,9 +1678,9 @@ impl ConnectionSidebar {
 
                 h_flex()
                     .id(SharedString::from(format!("sb-redis-key-{target_key}")))
-                    .px_1p5()
-                    .py(px(3.5))
-                    .gap_1p5()
+                    .px(px(6.))
+                    .py(px(5.))
+                    .gap(px(6.))
                     .rounded(px(5.))
                     .items_center()
                     .cursor_pointer()
@@ -1181,12 +1698,13 @@ impl ConnectionSidebar {
                     })
                     .child(
                         div()
-                            .w(px(34.))
+                            .min_w(px(32.))
+                            .px(px(4.))
                             .py(px(1.))
-                            .rounded(px(3.))
+                            .rounded(px(4.))
                             .bg(bg)
                             .text_color(fg)
-                            .text_size(px(9.))
+                            .text_size(px(9.5))
                             .font_weight(FontWeight::BOLD)
                             .text_center()
                             .flex_shrink_0()
@@ -1197,19 +1715,19 @@ impl ConnectionSidebar {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(if is_active {
-                                palette.text
+                                rgb(0xffffff)
                             } else {
-                                palette.text_secondary
+                                rgb(0xdce4ec)
                             })
                             .child(entry.key.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .text_color(palette.text_muted)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.5))
+                            .text_color(rgb(0x8b98a6))
                             .flex_shrink_0()
                             .child(format_ttl_short(entry.ttl_seconds)),
                     )
@@ -1227,7 +1745,20 @@ impl ConnectionSidebar {
 }
 
 impl Render for ConnectionSidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Lazily prepare per-connection Redis pattern input states
+        let redis_cids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|s| match s {
+                ConnectSession::Redis { connection_id, .. } => Some(connection_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for cid in redis_cids {
+            self.ensure_redis_pattern_input(&cid, window, cx);
+        }
+
         let palette = DbGatePalette::for_cx(cx);
         let query = self.search_input.read(cx).value().trim().to_lowercase();
         let (root_profiles, folder_groups) =
@@ -1243,70 +1774,79 @@ impl Render for ConnectionSidebar {
             .iter()
             .filter(|s| !primary_session_ids.contains(s.connection_id()))
             .collect();
+        let header_count = if !self.sessions.is_empty() {
+            self.sessions.len()
+        } else {
+            self.profiles.len()
+        };
 
         v_flex()
             .size_full()
-            .bg(palette.panel)
-            // Sidebar header + New Connection / New Folder buttons
+            .bg(palette.canvas)
+            .border_r_1()
+            .border_color(palette.line)
+            // Explorer header (height 33px, #191e25) matching ConnectionTree.svelte
             .child(
                 h_flex()
-                    .px_2p5()
-                    .py_2()
+                    .h(px(33.))
+                    .pl(px(12.))
+                    .pr(px(10.))
                     .items_center()
                     .justify_between()
-                    .gap_1()
+                    .gap_2()
+                    .bg(palette.panel)
                     .border_b_1()
-                    .border_color(palette.line)
+                    .border_color(rgb(0x272d35))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap(px(6.))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.text)
-                                    .child("탐색기"),
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette.text_muted)
+                                    .child("데이터베이스 탐색기"),
                             )
                             .child(
                                 div()
-                                    .px(px(6.))
+                                    .px(px(7.))
                                     .py(px(1.))
-                                    .rounded(px(99.))
-                                    .bg(palette.control)
-                                    .text_size(px(10.5))
-                                    .text_color(palette.text_secondary)
-                                    .child(self.sessions.len().to_string()),
+                                    .rounded(px(999.))
+                                    .bg(rgb(0x232b34))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xb7c4d1))
+                                    .child(header_count.to_string()),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("sb-new-folder")
-                                    .label("+ 폴더")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.creating_folder = !this.creating_folder;
-                                        if this.creating_folder {
-                                            this.new_folder_input.update(cx, |i, cx| {
-                                                i.set_value("", window, cx);
-                                                i.focus(window, cx);
-                                            });
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("sb-new-conn")
-                                    .label("+ 새 연결")
-                                    .xsmall()
-                                    .primary()
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(SidebarEvent::OpenNewConnection);
-                                    })),
+                        div()
+                            .id("sb-new-folder")
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(rgb(0x212832))
+                            .border_1()
+                            .border_color(rgb(0x35414f))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xc8d7e6))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.control_hover))
+                            .child("+ 폴더")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.creating_folder = !this.creating_folder;
+                                    if this.creating_folder {
+                                        this.new_folder_input.update(cx, |i, cx| {
+                                            i.set_value("", window, cx);
+                                            i.focus(window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                }),
                             ),
                     ),
             )
@@ -1317,8 +1857,8 @@ impl Render for ConnectionSidebar {
                         .w_full()
                         .px_2()
                         .py_1p5()
-                        .gap_1()
-                        .bg(palette.canvas)
+                        .gap(px(5.))
+                        .bg(rgb(0x181e26))
                         .border_b_1()
                         .border_color(palette.line)
                         .child(
@@ -1329,7 +1869,7 @@ impl Render for ConnectionSidebar {
                         )
                         .child(
                             Button::new("sb-folder-create-ok")
-                                .label("생성")
+                                .label("추가")
                                 .xsmall()
                                 .primary()
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1338,15 +1878,14 @@ impl Render for ConnectionSidebar {
                         ),
                 )
             })
-            // Search input
+            // Search input matching ConnectionTree.svelte .search
             .child(
                 h_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px_2()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(palette.line)
+                    .px(px(9.))
+                    .pt(px(6.))
+                    .pb(px(3.))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.search_input)
@@ -1356,17 +1895,19 @@ impl Render for ConnectionSidebar {
                         ),
                     ),
             )
-            // Scrollable root profiles + folder-grouped connections tree
+            // Scrollable explorer tree (flat layout matching ConnectionTree.svelte)
             .child(
                 div()
                     .id("sidebar-tree-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_2()
+                    .px(px(5.))
+                    .pt(px(3.))
+                    .pb(px(12.))
                     .child(
                         v_flex()
-                            .gap_2()
+                            .gap(px(4.))
                             .when(
                                 self.profiles.is_empty()
                                     && self.folders.is_empty()
@@ -1374,25 +1915,35 @@ impl Render for ConnectionSidebar {
                                 |tree| {
                                     tree.child(
                                         v_flex()
-                                            .p_3()
+                                            .mx_1()
+                                            .my_3()
+                                            .p_4()
                                             .gap_2()
                                             .items_center()
-                                            .rounded(px(7.))
-                                            .bg(palette.canvas)
+                                            .rounded(px(10.))
+                                            .bg(rgb(0x1a1f26))
                                             .border_1()
-                                            .border_color(palette.line)
+                                            .border_color(rgb(0x343d48))
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(palette.text_muted)
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xe4ebf2))
+                                                    .child("연결된 DB가 없습니다"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(0x99a6b3))
                                                     .text_center()
-                                                    .child("저장된 연결이 아직 없습니다."),
+                                                    .child("PostgreSQL 또는 Redis에 연결하면 여러 DB를 한 화면의 트리에서 동시에 탐색할 수 있습니다."),
                                             )
                                             .child(
                                                 Button::new("sb-empty-new-conn")
-                                                    .label("+ 새 연결 만들기")
-                                                    .xsmall()
+                                                    .label("+ 새 연결")
+                                                    .small()
                                                     .primary()
+                                                    .w_full()
                                                     .on_click(cx.listener(|_, _, _, cx| {
                                                         cx.emit(SidebarEvent::OpenNewConnection);
                                                     })),
@@ -1418,21 +1969,30 @@ impl Render for ConnectionSidebar {
                                     .iter()
                                     .filter(|p| self.primary_session_for_profile(p.id()).is_some())
                                     .count();
+                                let count_label = if connected_count > 0 {
+                                    format!("{connected_count}/{}", folder_profiles.len())
+                                } else {
+                                    folder_profiles.len().to_string()
+                                };
                                 let fid_toggle = fid.clone();
                                 let fid_delete = fid.clone();
 
                                 v_flex()
-                                    .rounded(px(7.))
-                                    .bg(palette.canvas)
-                                    .border_1()
-                                    .border_color(palette.line)
+                                    .w_full()
+                                    .rounded(px(3.))
+                                    .overflow_hidden()
                                     .child(
                                         h_flex()
                                             .id(SharedString::from(format!("folder-hdr-{fid}")))
-                                            .px_2p5()
-                                            .py_1p5()
+                                            .px(px(7.))
+                                            .py(px(6.))
                                             .justify_between()
                                             .items_center()
+                                            .gap_1()
+                                            .bg(rgb(0x1d242e))
+                                            .when(!collapsed, |row| {
+                                                row.border_b_1().border_color(rgb(0x29323e))
+                                            })
                                             .cursor_pointer()
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -1449,12 +2009,14 @@ impl Render for ConnectionSidebar {
                                             )
                                             .child(
                                                 h_flex()
-                                                    .gap_1p5()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(5.))
                                                     .items_center()
                                                     .child(
                                                         div()
-                                                            .text_xs()
-                                                            .text_color(palette.text_muted)
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(0x8f9ca9))
                                                             .child(if collapsed {
                                                                 "▸"
                                                             } else {
@@ -1463,37 +2025,46 @@ impl Render for ConnectionSidebar {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(palette.text)
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(12.))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(0xe7eef6))
                                                             .child(folder.name.clone()),
                                                     ),
                                             )
                                             .child(
                                                 h_flex()
                                                     .items_center()
-                                                    .gap_1()
+                                                    .gap(px(4.))
                                                     .child(
                                                         div()
+                                                            .px(px(6.))
+                                                            .rounded(px(999.))
+                                                            .bg(rgb(0x26313e))
                                                             .text_size(px(10.5))
-                                                            .text_color(palette.text_muted)
-                                                            .child(format!(
-                                                                "{connected_count}/{}",
-                                                                folder_profiles.len()
-                                                            )),
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xb4c4d4))
+                                                            .child(count_label),
                                                     )
                                                     .child(
                                                         div()
                                                             .id(SharedString::from(format!(
                                                                 "folder-del-{fid}"
                                                             )))
-                                                            .px(px(4.))
-                                                            .rounded(px(3.))
+                                                            .px(px(5.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(palette.control)
+                                                            .border_1()
+                                                            .border_color(palette.control_line)
                                                             .text_size(px(11.))
-                                                            .text_color(palette.text_muted)
+                                                            .text_color(palette.text)
                                                             .hover(|s| {
-                                                                s.bg(palette.control_hover)
-                                                                    .text_color(palette.prod_fg)
+                                                                s.bg(rgb(0x4d2228))
+                                                                    .border_color(rgb(0x843b45))
+                                                                    .text_color(rgb(0xffd7dc))
                                                             })
                                                             .child("×")
                                                             .on_mouse_down(
@@ -1513,13 +2084,20 @@ impl Render for ConnectionSidebar {
                                             ),
                                     )
                                     .when(!collapsed, |card| {
-                                        card.child(v_flex().px_2().pb_2().gap_2().children(
-                                            folder_profiles.into_iter().map(|profile| {
-                                                self.render_profile_card(
-                                                    profile, &query, palette, cx,
-                                                )
-                                            }),
-                                        ))
+                                        card.child(
+                                            v_flex()
+                                                .pl(px(6.))
+                                                .pr(px(2.))
+                                                .py(px(2.))
+                                                .gap(px(1.))
+                                                .children(folder_profiles.into_iter().map(
+                                                    |profile| {
+                                                        self.render_profile_card(
+                                                            profile, &query, palette, cx,
+                                                        )
+                                                    },
+                                                )),
+                                        )
                                     })
                             })),
                     ),
