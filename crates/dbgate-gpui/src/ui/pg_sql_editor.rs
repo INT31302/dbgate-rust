@@ -8,8 +8,8 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState};
 use gpui_component::resizable::{resizable_panel, v_resizable};
-use gpui_component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
+use gpui_component::{ActiveTheme, Disableable, Sizable, Size, h_flex, v_flex};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -76,25 +76,31 @@ pub fn resolve_execution_text(full_text: &str, selected_text: &str) -> String {
 }
 
 pub struct QueryResultDelegate {
+    base_columns: Vec<Column>,
     columns: Vec<Column>,
+    column_order: Vec<usize>,
     rows: Vec<Vec<Option<String>>>,
 }
 
 impl QueryResultDelegate {
     fn empty() -> Self {
         Self {
+            base_columns: Vec::new(),
             columns: Vec::new(),
+            column_order: Vec::new(),
             rows: Vec::new(),
         }
     }
 
     fn clear(&mut self) {
+        self.base_columns.clear();
         self.columns.clear();
+        self.column_order.clear();
         self.rows.clear();
     }
 
     fn set_result(&mut self, qr: &PgQueryResult) {
-        self.columns = qr
+        self.base_columns = qr
             .result
             .columns
             .iter()
@@ -109,11 +115,25 @@ impl QueryResultDelegate {
                 Column::new(format!("qcol-{ix}-{name}"), name.clone())
                     .width(width)
                     .resizable(true)
-                    .movable(false)
+                    .movable(true)
                     .p_0()
             })
             .collect();
+        self.columns = self.base_columns.clone();
+        self.column_order = (0..self.columns.len()).collect();
         self.rows = qr.result.rows.clone();
+    }
+
+    fn has_custom_column_order(&self) -> bool {
+        self.column_order
+            .iter()
+            .enumerate()
+            .any(|(visual_ix, &orig_ix)| visual_ix != orig_ix)
+    }
+
+    fn reset_column_order(&mut self) {
+        self.columns = self.base_columns.clone();
+        self.column_order = (0..self.columns.len()).collect();
     }
 }
 
@@ -130,6 +150,22 @@ impl TableDelegate for QueryResultDelegate {
         self.columns[col_ix].clone()
     }
 
+    fn move_column(
+        &mut self,
+        col_ix: usize,
+        to_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) {
+        if col_ix == to_ix || col_ix >= self.columns.len() || to_ix >= self.columns.len() {
+            return;
+        }
+        let col = self.columns.remove(col_ix);
+        self.columns.insert(to_ix, col);
+        let orig = self.column_order.remove(col_ix);
+        self.column_order.insert(to_ix, orig);
+    }
+
     fn render_th(
         &mut self,
         col_ix: usize,
@@ -137,19 +173,22 @@ impl TableDelegate for QueryResultDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
+        let data_px = f32::from(cx.theme().mono_font_size).clamp(10., 22.);
         let name = self
             .columns
             .get(col_ix)
             .map(|c| c.name.clone())
             .unwrap_or_default();
         h_flex()
+            .flex_1()
+            .min_w_0()
             .size_full()
             .px_2()
             .items_center()
-            .text_xs()
+            .text_size(px(data_px.clamp(12., 16.)))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette.text)
-            .child(name)
+            .child(div().truncate().child(name))
     }
 
     fn render_td(
@@ -160,10 +199,12 @@ impl TableDelegate for QueryResultDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
+        let data_px = f32::from(cx.theme().mono_font_size).clamp(10., 22.);
+        let orig_ix = self.column_order.get(col_ix).copied().unwrap_or(col_ix);
         let val = self
             .rows
             .get(row_ix)
-            .and_then(|r| r.get(col_ix))
+            .and_then(|r| r.get(orig_ix))
             .cloned()
             .flatten();
 
@@ -180,14 +221,14 @@ impl TableDelegate for QueryResultDelegate {
                         .w_full()
                         .truncate()
                         .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(12.5))
+                        .text_size(px(data_px))
                         .text_color(palette.text)
                         .child(disp.text)
                         .into_any_element()
                 }
                 None => div()
                     .italic()
-                    .text_size(px(11.5))
+                    .text_size(px((data_px - 1.).max(11.)))
                     .text_color(palette.null_fg)
                     .child("NULL")
                     .into_any_element(),
@@ -341,12 +382,17 @@ impl PgSqlEditorView {
         let result_table = cx.new(|cx| {
             TableState::new(QueryResultDelegate::empty(), window, cx)
                 .col_resizable(true)
-                .col_movable(false)
+                .col_movable(true)
                 .row_selectable(true)
                 .cell_selectable(true)
                 .row_header(false)
         });
         let observe_sql = cx.observe(&sql_input, |_, _, cx| cx.notify());
+        let observe_table = cx.subscribe(&result_table, |_, _, event: &TableEvent, cx| {
+            if matches!(event, TableEvent::MoveColumn(_, _)) {
+                cx.notify();
+            }
+        });
 
         let mut view = Self {
             backend,
@@ -372,7 +418,7 @@ impl PgSqlEditorView {
             status_notice: None,
             error_message: None,
             ime_probe_note: None,
-            _subscriptions: vec![observe_sql],
+            _subscriptions: vec![observe_sql, observe_table],
         };
         // Only auto-execute the demo SQL in mock mode when the connection is not switching DBs.
         if is_mock && !initial_db_switching {
@@ -383,6 +429,29 @@ impl PgSqlEditorView {
 
     pub fn sql_editor_state(&self) -> Entity<EditorState> {
         self.sql_input.clone()
+    }
+
+    pub fn result_table_state(&self) -> Entity<TableState<QueryResultDelegate>> {
+        self.result_table.clone()
+    }
+
+    pub fn result_column_names(&self, cx: &App) -> Vec<String> {
+        self.result_table
+            .read(cx)
+            .delegate()
+            .columns
+            .iter()
+            .map(|c| c.name.to_string())
+            .collect()
+    }
+
+    pub fn reset_result_column_order(&mut self, cx: &mut Context<Self>) {
+        self.result_table.update(cx, |table, cx| {
+            table.delegate_mut().reset_column_order();
+            table.refresh(cx);
+            cx.notify();
+        });
+        cx.notify();
     }
 
     pub fn sql_text(&self, cx: &App) -> String {
@@ -782,7 +851,7 @@ impl Render for PgSqlEditorView {
                                                         row.child(
                                                             Button::new("preset-sales")
                                                                 .label("매출 집계")
-                                                                .xsmall()
+                                                                .small()
                                                                 .ghost()
                                                                 .on_click(cx.listener(
                                                                     |this, _, window, cx| {
@@ -797,7 +866,7 @@ impl Render for PgSqlEditorView {
                                                         .child(
                                                             Button::new("preset-korean")
                                                                 .label("한글 쿼리")
-                                                                .xsmall()
+                                                                .small()
                                                                 .ghost()
                                                                 .on_click(cx.listener(
                                                                     |this, _, window, cx| {
@@ -812,7 +881,7 @@ impl Render for PgSqlEditorView {
                                                         .child(
                                                             Button::new("preset-count")
                                                                 .label("5만건 COUNT")
-                                                                .xsmall()
+                                                                .small()
                                                                 .ghost()
                                                                 .on_click(cx.listener(
                                                                     |this, _, window, cx| {
@@ -921,7 +990,7 @@ impl Render for PgSqlEditorView {
                                                             } else {
                                                                 "▶ 실행"
                                                             })
-                                                            .xsmall()
+                                                            .small()
                                                             .primary()
                                                             .disabled(run_disabled)
                                                             .on_click(cx.listener(
@@ -1148,7 +1217,7 @@ impl Render for PgSqlEditorView {
                                                 .gap_1p5()
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(12.))
                                                         .text_color(palette.text_muted)
                                                         .child(match (
                                                             &self.last_summary,
@@ -1160,10 +1229,31 @@ impl Render for PgSqlEditorView {
                                                             _ => "실행 대기".to_string(),
                                                         }),
                                                 )
+                                                .when(
+                                                    self.result_table
+                                                        .read(cx)
+                                                        .delegate()
+                                                        .has_custom_column_order(),
+                                                    |row| {
+                                                        row.child(
+                                                            Button::new("sql-reset-col-order")
+                                                                .label("열 초기화")
+                                                                .small()
+                                                                .ghost()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.reset_result_column_order(
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    },
+                                                )
                                                 .child(
                                                     Button::new("sql-export-csv")
                                                         .label("CSV")
-                                                        .xsmall()
+                                                        .small()
                                                         .ghost()
                                                         .disabled(!self.has_result || self.exporting)
                                                         .on_click(cx.listener(
@@ -1179,7 +1269,7 @@ impl Render for PgSqlEditorView {
                                                 .child(
                                                     Button::new("sql-export-json")
                                                         .label("JSON")
-                                                        .xsmall()
+                                                        .small()
                                                         .ghost()
                                                         .disabled(!self.has_result || self.exporting)
                                                         .on_click(cx.listener(
@@ -1195,7 +1285,7 @@ impl Render for PgSqlEditorView {
                                                 .child(
                                                     Button::new("sql-export-sql")
                                                         .label("SQL")
-                                                        .xsmall()
+                                                        .small()
                                                         .ghost()
                                                         .disabled(!self.has_result || self.exporting)
                                                         .on_click(cx.listener(
@@ -1223,10 +1313,15 @@ impl Render for PgSqlEditorView {
                                 })
                                 .child(div().flex_1().min_h_0().w_full().child(
                                     if self.has_result {
+                                        let data_px =
+                                            f32::from(cx.theme().mono_font_size).clamp(10., 22.);
+                                        let header_h = (data_px + 20.0).round().max(34.0);
+                                        let row_h = (data_px * 1.45 + 15.0).round().max(30.0);
                                         DataTable::new(&self.result_table)
+                                            .header_row_height(px(header_h))
                                             .stripe(true)
                                             .bordered(false)
-                                            .small()
+                                            .with_size(Size::Size(px(row_h)))
                                             .into_any_element()
                                     } else {
                                         h_flex()

@@ -2599,7 +2599,7 @@ impl RedisBrowserView {
                             .child(
                                 Button::new("redis-scan")
                                     .label("스캔")
-                                    .xsmall()
+                                    .small()
                                     .disabled(
                                         self.loading_keys
                                             || self.db_switching
@@ -3372,7 +3372,7 @@ impl RedisBrowserView {
                             .child(
                                 div().w(px(76.)).child(
                                     Input::new(&self.ttl_input)
-                                        .xsmall()
+                                        .small()
                                         .disabled(mutations_disabled),
                                 ),
                             )
@@ -3380,11 +3380,11 @@ impl RedisBrowserView {
                                 row.child(
                                     div()
                                         .px(px(6.))
-                                        .py(px(1.))
+                                        .py(px(2.))
                                         .rounded(px(4.))
                                         .bg(palette.dirty_bg)
                                         .text_color(palette.dirty_fg)
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child("TTL 미저장"),
                                 )
@@ -3392,7 +3392,7 @@ impl RedisBrowserView {
                             .child(
                                 Button::new("apply-ttl")
                                     .label("TTL")
-                                    .xsmall()
+                                    .small()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let raw =
@@ -3418,7 +3418,7 @@ impl RedisBrowserView {
                             .child(
                                 Button::new("persist-ttl")
                                     .label("영구")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3427,14 +3427,14 @@ impl RedisBrowserView {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.))
                                     .text_color(palette.text_muted)
                                     .child(item_summary),
                             )
                             .child(
                                 Button::new("refresh-redis-key")
                                     .label("새로고침")
-                                    .xsmall()
+                                    .small()
                                     .disabled(
                                         self.db_switching || self.disconnected || self.mutating,
                                     )
@@ -3564,7 +3564,7 @@ impl RedisBrowserView {
                             .child(
                                 Button::new("save-string")
                                     .label("저장 (SET)")
-                                    .xsmall()
+                                    .small()
                                     .primary()
                                     .disabled(is_binary || detail.truncated || mutations_disabled)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -3615,7 +3615,7 @@ impl RedisBrowserView {
                                     } else {
                                         "+ 추가 (HSET)"
                                     })
-                                    .xsmall()
+                                    .small()
                                     .primary()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3746,7 +3746,7 @@ impl RedisBrowserView {
                                 row.child(
                                     Button::new("list-save-edit")
                                         .label(format!("[{ix}] LSET 저장"))
-                                        .xsmall()
+                                        .small()
                                         .primary()
                                         .disabled(mutations_disabled)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3757,7 +3757,7 @@ impl RedisBrowserView {
                             .child(
                                 Button::new("list-lpush")
                                     .label("LPUSH")
-                                    .xsmall()
+                                    .small()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.submit_list_push(
@@ -3770,7 +3770,7 @@ impl RedisBrowserView {
                             .child(
                                 Button::new("list-rpush")
                                     .label("RPUSH")
-                                    .xsmall()
+                                    .small()
                                     .primary()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3853,7 +3853,7 @@ impl RedisBrowserView {
                             .child(
                                 Button::new("set-add")
                                     .label("+ SADD")
-                                    .xsmall()
+                                    .small()
                                     .primary()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3926,7 +3926,7 @@ impl RedisBrowserView {
                             .child(
                                 Button::new("zset-add")
                                     .label("+ ZADD")
-                                    .xsmall()
+                                    .small()
                                     .primary()
                                     .disabled(mutations_disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -4149,7 +4149,7 @@ impl RedisBrowserView {
                             } else {
                                 "▶ 실행 (⌘Enter)"
                             })
-                            .xsmall()
+                            .small()
                             .primary()
                             .disabled(console_disabled)
                             .on_click(cx.listener(|this, _, window, cx| {

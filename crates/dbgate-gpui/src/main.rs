@@ -14728,4 +14728,257 @@ mod tests {
         assert_eq!(sb_info, (3, 88, true));
         assert_eq!(sb_label, "db3 · 88 keys");
     }
+
+    #[test]
+    fn preserve_column_order_keeps_custom_order_across_reloads() {
+        use dbgate_gpui::ui::pg_data_grid::preserve_column_order;
+
+        let make_col = |name: &str| PgColumnMeta {
+            name: name.to_string(),
+            type_name: "text".to_string(),
+            type_oid: 25,
+            is_primary_key: false,
+            is_foreign_key: false,
+            nullable: true,
+            has_default: false,
+            is_identity: false,
+            is_generated: false,
+            editable: true,
+        };
+
+        let prev = vec![make_col("id"), make_col("status"), make_col("amount"), make_col("memo")];
+        let custom_order = vec![2, 0, 3, 1]; // amount, id, memo, status
+
+        // Same columns on reload -> exact custom order preserved
+        let same_next = prev.clone();
+        assert_eq!(
+            preserve_column_order(&prev, &custom_order, &same_next),
+            vec![2, 0, 3, 1]
+        );
+
+        // One column removed ("memo") and one added ("created_at") -> preserved relative order + new at end
+        let evolved_next = vec![
+            make_col("id"),
+            make_col("status"),
+            make_col("amount"),
+            make_col("created_at"),
+        ];
+        assert_eq!(
+            preserve_column_order(&prev, &custom_order, &evolved_next),
+            vec![2, 0, 1, 3]
+        );
+    }
+
+    #[gpui::test]
+    fn pg_data_grid_supports_column_reordering_preserves_order_and_edits_canonical_column(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::pg_data_grid::PgDataGridView;
+        use gpui_component::table::TableDelegate as _;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (grid, vcx) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).is_loading() || grid.read(cx).settled_load_count() == 0)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let original_order = vcx.update(|_, cx| grid.read(cx).column_order_names(cx));
+        assert!(original_order.len() >= 4, "expected >=4 columns, got {original_order:?}");
+        let moved_col_name = original_order[3].clone();
+
+        // TableState must allow moving data columns while keeping column 0 (#) pinned & immovable.
+        let (col_movable, col0_movable, col1_movable) = vcx.update(|_, cx| {
+            let ts = grid.read(cx).table_state();
+            let tbl = ts.read(cx);
+            (
+                tbl.col_movable,
+                tbl.delegate().column(0, cx).movable,
+                tbl.delegate().column(1, cx).movable,
+            )
+        });
+        assert!(col_movable, "PgDataGrid TableState must enable col_movable");
+        assert!(!col0_movable, "row action column 0 (#) must stay immovable");
+        assert!(col1_movable, "data columns must be movable");
+
+        // Attempting to move column 0 or move a data column into slot 0 must be ignored.
+        vcx.update(|window, cx| {
+            let ts = grid.read(cx).table_state();
+            ts.update(cx, |tbl, cx| {
+                tbl.delegate_mut().move_column(0, 2, window, cx);
+                tbl.delegate_mut().move_column(2, 0, window, cx);
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| grid.read(cx).column_order_names(cx)),
+            original_order,
+            "pinned row action column 0 must not move"
+        );
+
+        // Move visual column 4 (data index 3 = `moved_col_name`) to visual column 1 (first data slot).
+        vcx.update(|window, cx| {
+            let ts = grid.read(cx).table_state();
+            ts.update(cx, |tbl, cx| {
+                tbl.delegate_mut().move_column(4, 1, window, cx);
+                tbl.refresh(cx);
+            });
+        });
+        let reordered = vcx.update(|_, cx| grid.read(cx).column_order_names(cx));
+        assert_eq!(reordered[0], moved_col_name);
+        assert_eq!(reordered[1], original_order[0]);
+
+        // Reloading data must preserve the user's custom column order.
+        let prev_loads = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+        vcx.update(|window, cx| {
+            grid.update(cx, |v, cx| v.reload_data(window, cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).settled_load_count() <= prev_loads)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| grid.read(cx).column_order_names(cx)),
+            reordered,
+            "reload_data must preserve reordered columns"
+        );
+
+        // Selecting visual column 1 must resolve to moved canonical column 3, and editing it
+        // must keep TableState's visual selection at (0, 1) and update `moved_col_name`.
+        vcx.update(|_, cx| {
+            let ts = grid.read(cx).table_state();
+            ts.update(cx, |tbl, cx| {
+                tbl.set_selected_cell(0, 1, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).2),
+            Some((0, 1)),
+            "visual selection must remain at (0, 1) on the moved column"
+        );
+        vcx.update(|window, cx| {
+            grid.update(cx, |v, cx| {
+                v.begin_edit_cell(0, 3, window, cx);
+                v.set_inline_edit_text("refunded", window, cx);
+                assert!(v.commit_inline_edit(window, cx));
+            });
+        });
+        assert_eq!(
+            vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).2),
+            Some((0, 1)),
+            "begin_edit_cell on canonical col 3 must select its reordered visual col 1"
+        );
+        let preview = vcx.update(|_, cx| grid.read(cx).build_pending_changes_preview(cx));
+        assert_eq!(preview.updates.len(), 1);
+        assert!(
+            preview.updates[0].changes.contains_key(&moved_col_name),
+            "edit after column reorder must target canonical column '{moved_col_name}', got {:?}",
+            preview.updates[0].changes
+        );
+
+        // Reset restores canonical column order and re-syncs visual selection to (0, 4).
+        vcx.update(|_, cx| {
+            grid.update(cx, |v, cx| v.reset_column_order(cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| grid.read(cx).column_order_names(cx)),
+            original_order,
+            "reset_column_order must restore canonical column order"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).2),
+            Some((0, 4)),
+            "reset_column_order must re-sync visual selection to canonical col 3 -> visual col 4"
+        );
+    }
+
+    #[gpui::test]
+    fn pg_sql_editor_supports_result_column_reordering_and_reset(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        use dbgate_gpui::ui::pg_sql_editor::PgSqlEditorView;
+        use gpui_component::table::TableDelegate as _;
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (editor, vcx) = cx.add_window_view(|window, cx| {
+            PgSqlEditorView::new(
+                backend,
+                "conn-prof-shop-pg".into(),
+                "Shop PG · commerce".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| editor.read(cx).result_column_names(cx).is_empty())
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+
+        let original_cols = vcx.update(|_, cx| editor.read(cx).result_column_names(cx));
+        assert!(original_cols.len() >= 3, "expected >=3 SQL result columns, got {original_cols:?}");
+        assert!(
+            vcx.update(|_, cx| editor.read(cx).result_table_state().read(cx).col_movable),
+            "SQL result table must enable col_movable"
+        );
+
+        vcx.update(|window, cx| {
+            let ts = editor.read(cx).result_table_state();
+            ts.update(cx, |tbl, cx| {
+                tbl.delegate_mut().move_column(2, 0, window, cx);
+                tbl.refresh(cx);
+            });
+        });
+        let moved_cols = vcx.update(|_, cx| editor.read(cx).result_column_names(cx));
+        assert_eq!(moved_cols[0], original_cols[2]);
+        assert_eq!(moved_cols[1], original_cols[0]);
+
+        vcx.update(|_, cx| {
+            editor.update(cx, |v, cx| v.reset_result_column_order(cx));
+        });
+        assert_eq!(
+            vcx.update(|_, cx| editor.read(cx).result_column_names(cx)),
+            original_cols,
+            "reset_result_column_order must restore original SQL result column order"
+        );
+    }
 }

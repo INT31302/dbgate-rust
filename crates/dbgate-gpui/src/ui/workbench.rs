@@ -5436,6 +5436,7 @@ impl Render for WorkbenchApp {
             .relative()
             .bg(palette.canvas)
             .text_color(palette.text)
+            .text_size(px(13.))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let cmd = event.keystroke.modifiers.platform
                     && !event.keystroke.modifiers.control

@@ -186,15 +186,23 @@ impl DbGatePalette {
     }
 }
 
+/// Base rem size for `gpui-component` Tailwind spacing & typography tokens (`text_xs = 11.25px`,
+/// `text_sm = 13.125px`, `Button::small` / `Input::small` = `22.5px` height & `13.125px` text).
+/// Kept stable across `A- / A+` data-font adjustments so toolbar chrome never shrinks out of proportion.
+pub const DEFAULT_UI_REM_SIZE_PX: f32 = 15.0;
+
+/// Default data-grid / editor monospace font size (`13px`, matching `--data-font-size` in the web UI).
+pub const DEFAULT_DATA_FONT_SIZE_PX: f32 = 13.0;
+
 /// Applies DbGate.rs colors onto `gpui_component::Theme` so built-in components
 /// (`Table`, `Input`, `Button`, `Resizable`, `Scrollbars`) match the DbGate.rs aesthetic.
 pub fn apply_dbgate_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
-    apply_dbgate_theme_with_font_size(mode, 13.0, window, cx);
+    apply_dbgate_theme_with_font_size(mode, DEFAULT_DATA_FONT_SIZE_PX, window, cx);
 }
 
 pub fn apply_dbgate_theme_with_font_size(
     mode: ThemeMode,
-    font_size_px: f32,
+    data_font_size_px: f32,
     mut window: Option<&mut Window>,
     cx: &mut App,
 ) {
@@ -206,8 +214,8 @@ pub fn apply_dbgate_theme_with_font_size(
     };
 
     Theme::update(cx, |theme| {
-        theme.font_size = px(font_size_px);
-        theme.mono_font_size = px(font_size_px);
+        theme.font_size = px(DEFAULT_UI_REM_SIZE_PX);
+        theme.mono_font_size = px(data_font_size_px.clamp(10.0, 22.0));
         theme.radius = px(5.);
         theme.radius_lg = px(8.);
 
@@ -339,6 +347,8 @@ mod tests {
             apply_dbgate_theme(ThemeMode::Dark, None, cx);
             let dark = DbGatePalette::dark();
             let theme = cx.theme();
+            assert_eq!(theme.font_size, px(DEFAULT_UI_REM_SIZE_PX));
+            assert_eq!(theme.mono_font_size, px(DEFAULT_DATA_FONT_SIZE_PX));
             assert_eq!(theme.colors.button_primary, dark.accent_blue);
             assert_eq!(theme.tokens.button_primary.color, dark.accent_blue);
             assert_eq!(theme.colors.button_primary_foreground, rgb(0x0b1929).into());
@@ -363,9 +373,11 @@ mod tests {
             assert!(theme.colors.list_active.a > 0.0 && theme.colors.list_active.a < 0.35);
             assert!(theme.colors.selection.a > 0.0 && theme.colors.selection.a < 0.5);
 
-            apply_dbgate_theme(ThemeMode::Light, None, cx);
+            apply_dbgate_theme_with_font_size(ThemeMode::Light, 16.0, None, cx);
             let light = DbGatePalette::light();
             let theme = cx.theme();
+            assert_eq!(theme.font_size, px(DEFAULT_UI_REM_SIZE_PX));
+            assert_eq!(theme.mono_font_size, px(16.0));
             assert_eq!(theme.colors.button_primary, light.accent_blue);
             assert_eq!(theme.tokens.button_primary.color, light.accent_blue);
             assert_eq!(theme.colors.button_primary_foreground, rgb(0xffffff).into());

@@ -18,7 +18,7 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, Size, h_flex, v_flex};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -229,10 +229,45 @@ pub struct StagedInsertRow {
     pub values: BTreeMap<String, PgCellValue>,
 }
 
+/// Preserves any user-reordered column arrangement across table reloads (sort/filter/pagination)
+/// by matching column names from the previous order and appending newly discovered columns at the end.
+pub fn preserve_column_order(
+    prev_meta: &[PgColumnMeta],
+    prev_order: &[usize],
+    next_meta: &[PgColumnMeta],
+) -> Vec<usize> {
+    if prev_meta.is_empty() || prev_order.len() != prev_meta.len() {
+        return (0..next_meta.len()).collect();
+    }
+    let next_index_by_name: HashMap<&str, usize> = next_meta
+        .iter()
+        .enumerate()
+        .map(|(ix, col)| (col.name.as_str(), ix))
+        .collect();
+    let mut order = Vec::with_capacity(next_meta.len());
+    let mut seen = HashSet::with_capacity(next_meta.len());
+    for &prev_data_ix in prev_order {
+        if let Some(prev_col) = prev_meta.get(prev_data_ix)
+            && let Some(&next_ix) = next_index_by_name.get(prev_col.name.as_str())
+            && seen.insert(next_ix)
+        {
+            order.push(next_ix);
+        }
+    }
+    for next_ix in 0..next_meta.len() {
+        if seen.insert(next_ix) {
+            order.push(next_ix);
+        }
+    }
+    order
+}
+
 pub struct PgGridDelegate {
     owner: WeakEntity<PgDataGridView>,
     columns: Vec<Column>,
     col_meta: Vec<PgColumnMeta>,
+    /// Visual data-column index (`col_ix - 1`) -> canonical index in `col_meta` / `row.cells`.
+    column_order: Vec<usize>,
     rows: Vec<PgDataRow>,
     editable: bool,
     locked: bool,
@@ -368,6 +403,7 @@ impl PgGridDelegate {
             owner,
             columns: Vec::new(),
             col_meta: Vec::new(),
+            column_order: Vec::new(),
             rows: Vec::new(),
             editable: true,
             locked: false,
@@ -384,15 +420,38 @@ impl PgGridDelegate {
         }
     }
 
+    fn data_col_ix_for_visual(&self, visual_data_col_ix: usize) -> Option<usize> {
+        self.column_order
+            .get(visual_data_col_ix)
+            .copied()
+            .filter(|&ix| ix < self.col_meta.len())
+    }
+
+    fn visual_col_ix_for_data(&self, data_col_ix: usize) -> Option<usize> {
+        self.column_order
+            .iter()
+            .position(|&ix| ix == data_col_ix)
+    }
+
+    fn has_custom_column_order(&self) -> bool {
+        self.column_order
+            .iter()
+            .enumerate()
+            .any(|(visual_ix, &data_ix)| visual_ix != data_ix)
+    }
+
     fn set_table_data(&mut self, data: &PgTableData, active_sort: &[PgTableSortInput]) {
         self.editable = data.editable;
         self.identity_mode = data.identity_mode;
         self.read_only_reason = data.read_only_reason.clone();
+        let next_order = preserve_column_order(&self.col_meta, &self.column_order, &data.columns);
         self.col_meta = data.columns.clone();
+        self.column_order = next_order;
         self.rows = data.rows.clone();
-        self.columns = build_table_columns(&data.columns, active_sort);
+        self.columns = build_table_columns(&data.columns, &self.column_order, active_sort);
         if !self.rows.is_empty() && self.selected_cell.is_none() {
-            self.selected_cell = Some((0, 0));
+            let first_data_col = self.data_col_ix_for_visual(0).unwrap_or(0);
+            self.selected_cell = Some((0, first_data_col));
         } else if self.rows.is_empty() && self.staged_inserts.is_empty() {
             self.selected_cell = None;
         }
@@ -477,6 +536,7 @@ fn default_col_width(col: &PgColumnMeta) -> Pixels {
 
 fn build_table_columns(
     col_meta: &[PgColumnMeta],
+    column_order: &[usize],
     active_sort: &[PgTableSortInput],
 ) -> Vec<Column> {
     let mut cols = Vec::with_capacity(col_meta.len() + 1);
@@ -490,7 +550,10 @@ fn build_table_columns(
             .p_0(),
     );
 
-    for meta in col_meta {
+    for &data_col_ix in column_order {
+        let Some(meta) = col_meta.get(data_col_ix) else {
+            continue;
+        };
         let sort_state = match active_sort.iter().find(|s| s.column == meta.name) {
             Some(s) if s.direction == PgSortDirection::Asc => ColumnSort::Ascending,
             Some(_) => ColumnSort::Descending,
@@ -500,7 +563,7 @@ fn build_table_columns(
             .width(default_col_width(meta))
             .sort(sort_state)
             .resizable(true)
-            .movable(false)
+            .movable(true)
             .p_0();
         if dbgate_core::classify_pg_type(&meta.type_name).is_numeric() {
             col = col.text_right();
@@ -523,6 +586,31 @@ impl TableDelegate for PgGridDelegate {
         self.columns[col_ix].clone()
     }
 
+    fn move_column(
+        &mut self,
+        col_ix: usize,
+        to_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) {
+        if col_ix == 0
+            || to_ix == 0
+            || col_ix == to_ix
+            || col_ix >= self.columns.len()
+            || to_ix >= self.columns.len()
+        {
+            return;
+        }
+        let col = self.columns.remove(col_ix);
+        self.columns.insert(to_ix, col);
+        let from_data = col_ix - 1;
+        let to_data = to_ix - 1;
+        if from_data < self.column_order.len() && to_data < self.column_order.len() {
+            let orig_ix = self.column_order.remove(from_data);
+            self.column_order.insert(to_data, orig_ix);
+        }
+    }
+
     fn perform_sort(
         &mut self,
         col_ix: usize,
@@ -533,7 +621,10 @@ impl TableDelegate for PgGridDelegate {
         if col_ix == 0 {
             return;
         }
-        let Some(meta) = self.col_meta.get(col_ix - 1) else {
+        let Some(data_col_ix) = self.data_col_ix_for_visual(col_ix - 1) else {
+            return;
+        };
+        let Some(meta) = self.col_meta.get(data_col_ix) else {
             return;
         };
         let col_name = meta.name.clone();
@@ -561,33 +652,44 @@ impl TableDelegate for PgGridDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
+        let data_px = f32::from(cx.theme().mono_font_size).clamp(10., 22.);
+        let header_name_px = data_px.clamp(12., 16.);
+        let header_type_px = (data_px - 1.5).clamp(11., 14.);
+
         if col_ix == 0 {
             return h_flex()
                 .size_full()
                 .justify_center()
                 .items_center()
-                .text_xs()
+                .text_size(px(12.))
                 .text_color(palette.text_muted)
                 .child("#")
                 .into_any_element();
         }
 
-        let Some(meta) = self.col_meta.get(col_ix - 1) else {
+        let Some(data_col_ix) = self.data_col_ix_for_visual(col_ix - 1) else {
+            return div().into_any_element();
+        };
+        let Some(meta) = self.col_meta.get(data_col_ix) else {
             return div().into_any_element();
         };
 
         v_flex()
+            .flex_1()
+            .min_w_0()
             .size_full()
             .px_2()
             .justify_center()
-            .gap(px(1.))
+            .gap(px(2.))
             .child(
                 h_flex()
                     .items_center()
                     .gap_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .text_xs()
+                            .min_w_0()
+                            .text_size(px(header_name_px))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text)
                             .truncate()
@@ -600,8 +702,9 @@ impl TableDelegate for PgGridDelegate {
                                 .rounded(px(3.))
                                 .bg(palette.dirty_bg)
                                 .text_color(palette.pk_fg)
-                                .text_size(px(9.))
+                                .text_size(px(10.))
                                 .font_weight(FontWeight::BOLD)
+                                .flex_shrink_0()
                                 .child("PK"),
                         )
                     })
@@ -612,23 +715,25 @@ impl TableDelegate for PgGridDelegate {
                                 .rounded(px(3.))
                                 .bg(palette.pg_badge_bg)
                                 .text_color(palette.fk_fg)
-                                .text_size(px(9.))
+                                .text_size(px(10.))
                                 .font_weight(FontWeight::BOLD)
+                                .flex_shrink_0()
                                 .child("FK"),
                         )
                     })
                     .when(!meta.editable, |this| {
                         this.child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(px(10.))
                                 .text_color(palette.text_muted)
+                                .flex_shrink_0()
                                 .child("RO"),
                         )
                     }),
             )
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(header_type_px))
                     .text_color(palette.text_muted)
                     .truncate()
                     .child(meta.type_name.clone()),
@@ -644,6 +749,7 @@ impl TableDelegate for PgGridDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
+        let data_px = f32::from(cx.theme().mono_font_size).clamp(10., 22.);
         let Some((row_key, is_insert)) = self.row_key_at(row_ix) else {
             return div().into_any_element();
         };
@@ -663,22 +769,22 @@ impl TableDelegate for PgGridDelegate {
                 .when(is_insert, |this| this.bg(palette.inserted_bg))
                 .child(if !self.editable {
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(12.))
                         .text_color(palette.text_muted)
                         .child(format!("{}", row_ix + 1))
                         .into_any_element()
                 } else {
                     div()
                         .id(("row-del", row_ix))
-                        .w(px(20.))
-                        .h(px(20.))
+                        .w(px(22.))
+                        .h(px(22.))
                         .rounded(px(4.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .when(!locked, |d| d.cursor_pointer())
                         .when(locked, |d| d.opacity(0.5))
-                        .text_size(px(11.))
+                        .text_size(px(12.))
                         .font_weight(FontWeight::BOLD)
                         .bg(if is_deleted {
                             palette.prod_bg
@@ -724,7 +830,9 @@ impl TableDelegate for PgGridDelegate {
                 .into_any_element();
         }
 
-        let data_col_ix = col_ix - 1;
+        let Some(data_col_ix) = self.data_col_ix_for_visual(col_ix - 1) else {
+            return div().into_any_element();
+        };
         let Some(meta) = self.col_meta.get(data_col_ix) else {
             return div().into_any_element();
         };
@@ -759,7 +867,7 @@ impl TableDelegate for PgGridDelegate {
                 .child(
                     div().flex_1().min_w_0().child(
                         Input::new(&self.inline_input)
-                            .xsmall()
+                            .small()
                             .appearance(false),
                     ),
                 )
@@ -767,11 +875,11 @@ impl TableDelegate for PgGridDelegate {
                     this.child(
                         div()
                             .id(("set-null", cell_elem_id))
-                            .px(px(4.))
+                            .px(px(5.))
                             .py(px(1.))
                             .rounded(px(3.))
                             .bg(palette.control)
-                            .text_size(px(9.))
+                            .text_size(px(10.))
                             .text_color(palette.text_muted)
                             .cursor_pointer()
                             .hover(|s| s.bg(palette.control_hover).text_color(palette.text))
@@ -794,11 +902,11 @@ impl TableDelegate for PgGridDelegate {
                     this.child(
                         div()
                             .id(("set-def", cell_elem_id))
-                            .px(px(4.))
+                            .px(px(5.))
                             .py(px(1.))
                             .rounded(px(3.))
                             .bg(palette.control)
-                            .text_size(px(9.))
+                            .text_size(px(10.))
                             .text_color(palette.accent_blue)
                             .cursor_pointer()
                             .hover(|s| s.bg(palette.control_hover).text_color(palette.text))
@@ -841,13 +949,13 @@ impl TableDelegate for PgGridDelegate {
         let content = match cell_val {
             None | Some(PgCellValue::Null) => div()
                 .italic()
-                .text_size(px(11.5))
+                .text_size(px((data_px - 1.).max(11.)))
                 .text_color(palette.null_fg)
                 .child("NULL")
                 .into_any_element(),
             Some(PgCellValue::Default) => div()
                 .italic()
-                .text_size(px(11.5))
+                .text_size(px((data_px - 1.).max(11.)))
                 .text_color(palette.accent_blue)
                 .child("DEFAULT")
                 .into_any_element(),
@@ -865,7 +973,7 @@ impl TableDelegate for PgGridDelegate {
                     .rounded(px(4.))
                     .bg(bg)
                     .text_color(fg)
-                    .text_size(px(11.5))
+                    .text_size(px((data_px - 1.).max(11.)))
                     .font_weight(FontWeight::MEDIUM)
                     .child(value.clone())
                     .into_any_element()
@@ -882,7 +990,7 @@ impl TableDelegate for PgGridDelegate {
                             .min_w_0()
                             .truncate()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(12.5))
+                            .text_size(px(data_px))
                             .text_color(if is_deleted {
                                 palette.text_muted
                             } else if is_dirty {
@@ -901,7 +1009,7 @@ impl TableDelegate for PgGridDelegate {
                                 .px(px(4.))
                                 .rounded(px(3.))
                                 .bg(palette.control)
-                                .text_size(px(9.5))
+                                .text_size(px(10.))
                                 .text_color(palette.text_muted)
                                 .flex_shrink_0()
                                 .child(disp.size_label),
@@ -1065,7 +1173,7 @@ impl PgDataGridView {
         let table_state = cx.new(|cx| {
             TableState::new(delegate, window, cx)
                 .col_resizable(true)
-                .col_movable(false)
+                .col_movable(true)
                 .sortable(true)
                 .row_selectable(true)
                 .cell_selectable(true)
@@ -1076,12 +1184,37 @@ impl PgDataGridView {
         subscriptions.push(cx.subscribe_in(
             &table_state,
             window,
-            |this, _, event: &TableEvent, window, cx| match *event {
+            |this, table, event: &TableEvent, window, cx| match *event {
                 TableEvent::SelectCell(row_ix, col_ix) if col_ix >= 1 => {
-                    this.handle_cell_click(row_ix, col_ix - 1, false, window, cx);
+                    let Some(data_col_ix) =
+                        table.read(cx).delegate().data_col_ix_for_visual(col_ix - 1)
+                    else {
+                        return;
+                    };
+                    this.handle_cell_click(row_ix, data_col_ix, false, window, cx);
                 }
                 TableEvent::DoubleClickedCell(row_ix, col_ix) if col_ix >= 1 => {
-                    this.handle_cell_click(row_ix, col_ix - 1, true, window, cx);
+                    let Some(data_col_ix) =
+                        table.read(cx).delegate().data_col_ix_for_visual(col_ix - 1)
+                    else {
+                        return;
+                    };
+                    this.handle_cell_click(row_ix, data_col_ix, true, window, cx);
+                }
+                TableEvent::MoveColumn(_, _) => {
+                    let selected_visual = {
+                        let d = table.read(cx).delegate();
+                        d.selected_cell.and_then(|(row_ix, data_col_ix)| {
+                            d.visual_col_ix_for_data(data_col_ix)
+                                .map(|visual_ix| (row_ix, visual_ix + 1))
+                        })
+                    };
+                    if let Some((row_ix, visual_col_ix)) = selected_visual {
+                        this.table_state.update(cx, |tbl, cx| {
+                            tbl.set_selected_cell(row_ix, visual_col_ix, cx);
+                        });
+                    }
+                    cx.notify();
                 }
                 TableEvent::ClearSelection => {
                     this.commit_inline_edit(window, cx);
@@ -1185,6 +1318,33 @@ impl PgDataGridView {
 
     pub fn table_state(&self) -> Entity<TableState<PgGridDelegate>> {
         self.table_state.clone()
+    }
+
+    pub fn column_order_names(&self, cx: &App) -> Vec<String> {
+        let table = self.table_state.read(cx);
+        let d = table.delegate();
+        d.column_order
+            .iter()
+            .filter_map(|&ix| d.col_meta.get(ix).map(|c| c.name.clone()))
+            .collect()
+    }
+
+    pub fn reset_column_order(&mut self, cx: &mut Context<Self>) {
+        let active_sort = self.active_sort.clone();
+        self.table_state.update(cx, |table, cx| {
+            let d = table.delegate_mut();
+            d.column_order = (0..d.col_meta.len()).collect();
+            d.columns = build_table_columns(&d.col_meta, &d.column_order, &active_sort);
+            let selected = d.selected_cell;
+            table.refresh(cx);
+            if let Some((row_ix, data_col_ix)) = selected
+                && let Some(visual_ix) = table.delegate().visual_col_ix_for_data(data_col_ix)
+            {
+                table.set_selected_cell(row_ix, visual_ix + 1, cx);
+            }
+            cx.notify();
+        });
+        cx.notify();
     }
 
     fn sync_delegate_lock(&mut self, cx: &mut Context<Self>) {
@@ -1586,8 +1746,11 @@ impl PgDataGridView {
                             table.delegate_mut().set_table_data(&data, &active_sort);
                             let initial_cell = table.delegate().selected_cell;
                             table.refresh(cx);
-                            if let Some((row_ix, data_col_ix)) = initial_cell {
-                                table.set_selected_cell(row_ix, data_col_ix + 1, cx);
+                            if let Some((row_ix, data_col_ix)) = initial_cell
+                                && let Some(visual_ix) =
+                                    table.delegate().visual_col_ix_for_data(data_col_ix)
+                            {
+                                table.set_selected_cell(row_ix, visual_ix + 1, cx);
                             }
                             cx.notify();
                         });
@@ -1707,7 +1870,9 @@ impl PgDataGridView {
             let active_sort = self.active_sort.clone();
             self.table_state.update(cx, |table, cx| {
                 let col_meta = table.delegate().col_meta.clone();
-                table.delegate_mut().columns = build_table_columns(&col_meta, &active_sort);
+                let column_order = table.delegate().column_order.clone();
+                table.delegate_mut().columns =
+                    build_table_columns(&col_meta, &column_order, &active_sort);
                 table.refresh(cx);
                 cx.notify();
             });
@@ -2142,7 +2307,9 @@ impl PgDataGridView {
         self.table_state.update(cx, |table, cx| {
             table.delegate_mut().editing_cell = Some(active);
             table.delegate_mut().selected_cell = Some((row_ix, data_col_ix));
-            table.set_selected_cell(row_ix, data_col_ix + 1, cx);
+            if let Some(visual_ix) = table.delegate().visual_col_ix_for_data(data_col_ix) {
+                table.set_selected_cell(row_ix, visual_ix + 1, cx);
+            }
             cx.notify();
         });
     }
@@ -2557,8 +2724,18 @@ impl PgDataGridView {
 impl Render for PgDataGridView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
+        let data_px = f32::from(cx.theme().mono_font_size).clamp(10., 22.);
+        let header_row_h = (data_px * 2.0 + 20.0).round().max(46.0);
+        let data_row_h = (data_px * 1.45 + 15.0).round().max(30.0);
         let dirty_count = self.dirty_count(cx);
-        let (editable, read_only_reason, selected_cell, is_editing, filter_col_names) = {
+        let (
+            editable,
+            read_only_reason,
+            selected_cell,
+            is_editing,
+            filter_col_names,
+            has_custom_columns,
+        ) = {
             let table = self.table_state.read(cx);
             let d = table.delegate();
             (
@@ -2567,6 +2744,7 @@ impl Render for PgDataGridView {
                 d.selected_cell,
                 d.editing_cell.is_some(),
                 d.col_meta.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                d.has_custom_column_order(),
             )
         };
         let allow_all = self.backend.is_mock();
@@ -2676,6 +2854,7 @@ impl Render for PgDataGridView {
                             )
                             .child(
                                 div()
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text)
                                     .child(format!(
@@ -2698,7 +2877,7 @@ impl Render for PgDataGridView {
                                         .bg(palette.prod_bg)
                                         .border_1()
                                         .border_color(palette.prod_fg.opacity(0.45))
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.prod_fg)
                                         .child("▲ 운영"),
@@ -2713,7 +2892,7 @@ impl Render for PgDataGridView {
                                         .bg(palette.dirty_bg)
                                         .border_1()
                                         .border_color(palette.dirty_border)
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.dirty_fg)
                                         .child("재연결 필요"),
@@ -2730,11 +2909,11 @@ impl Render for PgDataGridView {
                                     .child(
                                         div()
                                             .id("mode-data")
-                                            .px(px(8.))
-                                            .py(px(2.))
+                                            .px(px(9.))
+                                            .py(px(3.))
                                             .rounded(px(4.))
                                             .cursor_pointer()
-                                            .text_xs()
+                                            .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .bg(if self.view_mode == GridViewMode::Data {
                                                 palette.control
@@ -2758,11 +2937,11 @@ impl Render for PgDataGridView {
                                     .child(
                                         div()
                                             .id("mode-ddl")
-                                            .px(px(8.))
-                                            .py(px(2.))
+                                            .px(px(9.))
+                                            .py(px(3.))
                                             .rounded(px(4.))
                                             .cursor_pointer()
-                                            .text_xs()
+                                            .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .bg(if self.view_mode == GridViewMode::Ddl {
                                                 palette.control
@@ -2792,7 +2971,7 @@ impl Render for PgDataGridView {
                             .gap_1p5()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.))
                                     .text_color(palette.text_muted)
                                     .child(if self.disconnected {
                                         "연결 끊김".to_string()
@@ -2817,7 +2996,7 @@ impl Render for PgDataGridView {
                                 row.child(
                                     Button::new("export-pg-csv")
                                         .label("CSV")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .disabled(export_disabled)
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2831,7 +3010,7 @@ impl Render for PgDataGridView {
                                 .child(
                                     Button::new("export-pg-json")
                                         .label("JSON")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .disabled(export_disabled)
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2845,7 +3024,7 @@ impl Render for PgDataGridView {
                                 .child(
                                     Button::new("export-pg-sql")
                                         .label("SQL")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .disabled(export_disabled)
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2861,7 +3040,7 @@ impl Render for PgDataGridView {
                                 this.child(
                                     Button::new("add-row")
                                         .label("+ 행 추가")
-                                        .xsmall()
+                                        .small()
                                         .disabled(edit_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_staged_insert(window, cx);
@@ -2871,7 +3050,7 @@ impl Render for PgDataGridView {
                             .child(
                                 Button::new("refresh-grid")
                                     .label("새로고침")
-                                    .xsmall()
+                                    .small()
                                     .disabled(refresh_disabled)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_current_view(window, cx);
@@ -2880,7 +3059,7 @@ impl Render for PgDataGridView {
                             .child(
                                 Button::new("open-in-sql-tab")
                                     .label("SQL 탭으로 열기")
-                                    .xsmall()
+                                    .small()
                                     .when(dirty_count == 0, |b| b.primary())
                                     .disabled(self.disconnected)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3014,7 +3193,7 @@ impl Render for PgDataGridView {
                                 .child(
                                     Button::new("discard-changes")
                                         .label("변경 취소 (Discard)")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .disabled(discard_disabled)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3028,7 +3207,7 @@ impl Render for PgDataGridView {
                                         } else {
                                             format!("적용 (Apply {dirty_count})")
                                         })
-                                        .xsmall()
+                                        .small()
                                         .primary()
                                         .disabled(edit_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -3063,7 +3242,7 @@ impl Render for PgDataGridView {
                                     Button::new("run-filter")
                                         .icon(IconName::Search)
                                         .label("검색")
-                                        .xsmall()
+                                        .small()
                                         .disabled(controls_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.run_quick_filter(window, cx);
@@ -3080,7 +3259,7 @@ impl Render for PgDataGridView {
                                     .child(
                                         Button::new("sf-col-cycle")
                                             .label(current_filter_col)
-                                            .xsmall()
+                                            .small()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if col_count > 0 {
                                                     this.filter_col_idx =
@@ -3092,7 +3271,7 @@ impl Render for PgDataGridView {
                                     .child(
                                         Button::new("sf-op-cycle")
                                             .label(current_op_label)
-                                            .xsmall()
+                                            .small()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.filter_op_idx = (this.filter_op_idx + 1)
                                                     % FILTER_OPERATORS.len();
@@ -3101,7 +3280,7 @@ impl Render for PgDataGridView {
                                     )
                                     .when(operator_needs_value(current_op), |r| {
                                         r.child(
-                                            div().w(px(120.)).child(
+                                            div().w(px(130.)).child(
                                                 Input::new(&self.struct_filter_value_input).small(),
                                             ),
                                         )
@@ -3109,7 +3288,7 @@ impl Render for PgDataGridView {
                                     .child(
                                         Button::new("sf-add-btn")
                                             .label("+ 필터")
-                                            .xsmall()
+                                            .small()
                                             .disabled(controls_locked)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_structured_filter(window, cx);
@@ -3117,15 +3296,26 @@ impl Render for PgDataGridView {
                                     )
                                 })
                                 .child(div().flex_1())
-                                // Pagination controls (Prev / Page Size / Next)
+                                // Pagination & column-order controls
                                 .child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
+                                        .when(has_custom_columns, |row| {
+                                            row.child(
+                                                Button::new("pg-reset-col-order")
+                                                    .label("열 초기화")
+                                                    .small()
+                                                    .ghost()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.reset_column_order(cx);
+                                                    })),
+                                            )
+                                        })
                                         .child(
                                             Button::new("pg-prev-page")
                                                 .label("← 이전")
-                                                .xsmall()
+                                                .small()
                                                 .disabled(
                                                     controls_locked
                                                         || self.loading
@@ -3139,7 +3329,7 @@ impl Render for PgDataGridView {
                                         .child(
                                             Button::new("limit-toggle")
                                                 .label(self.page_size.label())
-                                                .xsmall()
+                                                .small()
                                                 .disabled(controls_locked)
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     if !this.guard_reload_for_dirty_state(window, cx)
@@ -3154,7 +3344,7 @@ impl Render for PgDataGridView {
                                         .child(
                                             Button::new("pg-next-page")
                                                 .label("다음 →")
-                                                .xsmall()
+                                                .small()
                                                 .disabled(
                                                     controls_locked
                                                         || self.loading
@@ -3310,10 +3500,10 @@ impl Render for PgDataGridView {
             // Main body: Virtualized Table or SQL DDL Editor
             .child(div().flex_1().min_h_0().w_full().child(match self.view_mode {
                 GridViewMode::Data => DataTable::new(&self.table_state)
-                    .header_row_height(px(44.))
+                    .header_row_height(px(header_row_h))
                     .stripe(true)
                     .bordered(false)
-                    .small()
+                    .with_size(Size::Size(px(data_row_h)))
                     .into_any_element(),
                 GridViewMode::Ddl => div()
                     .size_full()
@@ -3336,9 +3526,9 @@ impl Render for PgDataGridView {
                         .bg(palette.canvas)
                         .border_t_1()
                         .border_color(palette.line)
-                        .text_size(px(11.))
+                        .text_size(px(11.5))
                         .text_color(palette.text_muted)
-                        .child("클릭 선택 · 더블클릭/Enter 편집 · 방향키 이동 · ⌘↓ 관련 테이블 · ⌘⌫ 행 삭제 · ⌘↵ 저장"),
+                        .child("클릭 선택 · 더블클릭/Enter 편집 · 방향키 이동 · 헤더 드래그 열 순서 변경 · ⌘↓ 관련 테이블 · ⌘⌫ 행 삭제 · ⌘↵ 저장"),
                 )
             })
     }
