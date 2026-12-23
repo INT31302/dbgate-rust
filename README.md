@@ -10,55 +10,32 @@
 
 <p align="center">
   A lightweight native <strong>PostgreSQL &amp; Redis</strong> desktop client for macOS<br />
-  <sub>Built with Rust and Tauri 2, DbGate.rs runs as a single native binary without Electron or a Node.js backend.</sub>
+  <sub>The desktop app uses Rust and GPUI and runs as a single native process on macOS.</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/INT31302/dbgate-rust/releases/latest"><strong>Download the latest release (macOS DMG)</strong></a>
+  <a href="https://github.com/INT31302/dbgate-rust/releases"><strong>View macOS releases</strong></a>
 </p>
 
 ![DbGate.rs PostgreSQL data viewer and unified explorer](assets/en/screenshot-postgres-data.png)
 
 ---
 
-## Download and install on macOS
+## Install and update on macOS
 
-1. Download the latest disk image (`.dmg`) from [GitHub Releases](https://github.com/INT31302/dbgate-rust/releases/latest).
-   - For Apple Silicon Macs (M1, M2, M3, M4), choose `Dbgate-rs_<version>_aarch64.dmg`.
-2. Open the disk image and drag **Dbgate-rs** into **Applications**.
-3. Launch the app.
+1. Choose a GPUI disk image on [GitHub Releases](https://github.com/INT31302/dbgate-rust/releases) or build one locally using the commands below. For Apple Silicon, use `Dbgate-rs_GPUI_<version>_aarch64.dmg`.
+2. Open the disk image and drag **Dbgate-rs** to **Applications**.
+3. Launch the app from Applications. Click the version in the title bar to view releases. To update, save your work, quit the app and install the new build.
 
-### If macOS displays a security warning on first launch
-
-The current release uses an ad hoc signature and has not been notarized by Apple. After a browser download, macOS may report that the app **is damaged and can’t be opened** or that the **developer cannot be verified**.
-
-Only if you trust the download, run the following command once in Terminal to clear the app’s extended attributes, including `com.apple.quarantine`, then open the app again.
-
-```bash
-xattr -cr /Applications/Dbgate-rs.app
-```
-
-> Automatic updates require the app to run from `/Applications`. Copy it there and open it from that folder. Do not launch it directly from the mounted disk image.
-
----
-
-## Automatic updates (OTA)
-
-DbGate.rs delivers over-the-air (OTA) updates through **GitHub Releases**.
-
-- **Automatic checks** run in the background at launch. When a new version is available, the top bar shows an `↑ Update vX.Y.Z` badge.
-- **Manual checks** are available by clicking the version badge (e.g. `v0.1.0`) in the top bar or choosing **Dbgate-rs → Check for Updates…** in the macOS menu bar.
-- **Installation** starts after the app verifies the downloaded package’s **Ed25519 signature**. If you have unsaved table or key edits, the app asks whether to save them before restarting.
-
----
+Local builds use an ad hoc signature without Apple notarization. macOS may request Keychain access again after the app is replaced.
 
 ## Screenshots
 
-### SQL editor and query results
+### PostgreSQL JSON editing
 
-Write SQL with syntax highlighting, run a selection with `⌘ Enter`, and copy or export results. A warning badge identifies production connections.
+Double-click a JSON cell to validate, format or minify its contents.
 
-![DbGate.rs PostgreSQL SQL editor and query results](assets/en/screenshot-postgres-sql.png)
+![GPUI JSON editor](assets/en/screenshot-json.png)
 
 ### Redis key browser and inline editing
 
@@ -91,7 +68,7 @@ Manage PostgreSQL and Redis connections in one explorer tree. Edit values for fi
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘ Enter` | Run the selected text, or the SQL query or Redis command if nothing is selected |
+| `⌘ Enter` | Save pending table changes or run SQL or Redis commands in the editor |
 | `⌘ P` | Find a table, view, or Redis key |
 | `⌘ ↓` | Jump to the related table from a selected primary or foreign key cell |
 | `Ctrl + Tab` | Switch tabs in most recently used order |
@@ -114,53 +91,19 @@ When deleting a connection in the app, its encrypted credentials are removed fro
 
 ## Build from source
 
-<details>
-<summary>Show prerequisites and build commands</summary>
+Install Xcode, the Rust toolchain in `rust-toolchain.toml`, and OpenSSL 3 on macOS. Build and test scripts use Node.js 24 or later and npm. They have no npm package dependencies.
 
-### Prerequisites
-
-- macOS on Apple Silicon or Intel
-- Node.js `>= 24` with `npm`
-- Latest stable Rust toolchain (`rustc`, `cargo`) and Xcode Command Line Tools
-- OpenSSL for static linking in DMG and release builds (`brew install openssl`)
-
-### Run and build
-
-```bash
-git clone https://github.com/INT31302/dbgate-rust.git
-cd dbgate-rust
-npm install
-```
-
-| Command | Description |
+| Command | Action |
 | --- | --- |
-| `npm run start` | Build the frontend in `dist/` and launch the Tauri desktop app |
-| `npm run build:web` | Bundle the frontend into `dist/` with `rolldown` and Svelte 4 |
-| `npm run build` | Build the frontend and Rust release binary (`--release`) |
-| `npm run build:dmg` | Create an unsigned macOS DMG for local testing without OTA updates |
-| `npm run build:release` | Generate release assets with OTA signing (`.dmg`, `.app.tar.gz`, `.sig`, `latest.json`) |
-| `npm run release:macos` | Run macOS tests, build/sign release assets, push `v<version>` tag, and create a draft GitHub Release |
-| `npm run test:rust` | Run Rust unit tests |
+| `cargo run --locked` or `npm start` | Launch the GPUI app |
+| `npm start -- --mock` | Explore the app using sample data |
+| `npm run build` | Create `target/release/bundle/gpui/Dbgate-rs.app` |
+| `npm run build:dmg` or `npm run build:release` | Build and verify the disk image in the same folder |
+| `npm test` | Run tooling, core and GPUI tests |
+| `npm run test:live` | Also run integration tests against disposable PostgreSQL and Redis containers in Docker |
+| `npm run release:macos -- --dry-run` | Check a local Apple Silicon release without tagging or uploading |
 
-### Build and upload an OTA release (macOS)
-
-To sign update packages, set the `TAURI_SIGNING_PRIVATE_KEY` environment variable or place your key at `~/.tauri/dbgate-rs.key`.
-
-```bash
-# Dry-run checks, macOS tests, and local build without tagging or uploading
-npm run release:macos -- --dry-run
-
-# Run checks/tests, build, push v<version> tag, and create a draft GitHub Release
-npm run release:macos -- --notes "Release notes"
-```
-
-Review the uploaded assets in the draft GitHub Release (generated under `target/release/bundle/release-assets/`) and publish it so existing installations can discover the OTA update.
-
-### GitHub Actions
-
-Pull requests to `main` / `develop` and version tag pushes run version checks, web tests/builds, and core Rust tests on Linux (`ubuntu-latest`) for fast, queue-free feedback. Apple Silicon `.dmg` and signed OTA releases are built and uploaded locally via `npm run release:macos` so signing keys never leave your Mac.
-
-</details>
+CI checks versions, runs tests and builds the DMG on macOS. For release, bump the version and commit the changes first. Running `npm run release:macos` pushes the version tag and creates a draft GitHub release with the disk image attached.
 
 ---
 

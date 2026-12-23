@@ -88,8 +88,19 @@ pub async fn write_export_to_path(path: PathBuf, content: String) -> BackendResu
 
 /// Opens a native OS save dialog via `rfd::AsyncFileDialog` and writes the formatted export file.
 /// Returns `Ok(None)` when the user cancels the dialog.
-pub async fn save_export_with_dialog(payload: ExportPayload) -> BackendResult<Option<String>> {
-    let title = resolve_save_dialog_title(Some(&format!("{} 내보내기", payload.filter_label)));
+pub fn save_export_with_dialog(
+    payload: ExportPayload,
+) -> impl Future<Output = BackendResult<Option<String>>> + Send {
+    // Capture the UI thread's locale before Tokio polls the dialog future.
+    let title = export_dialog_title(payload.filter_label);
+    save_with_title(payload, title)
+}
+
+fn export_dialog_title(label: &str) -> String {
+    resolve_save_dialog_title(Some(&tr_fmt!("{} 내보내기", "Export {}", label)))
+}
+
+async fn save_with_title(payload: ExportPayload, title: String) -> BackendResult<Option<String>> {
     let handle = rfd::AsyncFileDialog::new()
         .set_title(title)
         .set_file_name(&payload.default_filename)

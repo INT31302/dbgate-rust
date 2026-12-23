@@ -1,19 +1,18 @@
 #!/usr/bin/env node
 /**
- * One-command Pre-GPUI & Post-Phase-1 Functional Verification Runner for DbGate.rs.
+ * Functional verification for DbGate.rs core and GPUI.
  *
  * Flags:
- *   --unit-only   Run FE unit tests, web build, and Rust unit tests (default when --live/--keep/--down omitted)
+ *   --unit-only   Run tooling and Rust workspace tests (default when --live/--keep/--down omitted)
  *   --live        Run full unit suite + spin up disposable Docker PG/Redis (TLS + mTLS), seed fixtures,
  *                 execute all #[ignore] Rust live integration tests (--test-threads=1), and tear down
- *   --keep        Leave disposable Docker DBs running & print connection details for manual UI/GPUI testing.
+ *   --keep        Leave disposable Docker DBs running & print connection details for manual GPUI testing.
  *                 Can be used alone (spin up + seed only) or with --live (run live tests, then keep DBs up).
  *   --down        Tear down disposable Docker containers/volumes and remove ephemeral temp certificates
  *   --help, -h    Show this usage guide
  */
 import { spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -64,32 +63,13 @@ Usage:
   node tests/run-functional-tests.mjs [flags]
 
 Flags:
-  --unit-only   Run web unit tests, web build, and Rust unit tests (default)
+  --unit-only   Run tooling and Rust workspace tests (default)
   --live        Run unit suite + Docker PG/Redis (TLS & mTLS) live integration tests
-  --keep        Leave disposable Docker DBs running and print connection info for manual UI/GPUI testing
+  --keep        Leave disposable Docker DBs running and print connection info for manual GPUI testing
                 (use alone to only start/seed DBs, or combine with --live)
   --down        Tear down disposable Docker containers and clean up ephemeral temp certificates
   --help, -h    Show this message
 `);
-}
-
-function detectWorkspaceLayout() {
-  const coreManifest = path.join(repoRoot, 'crates', 'dbgate-core', 'Cargo.toml');
-  const rootManifest = path.join(repoRoot, 'Cargo.toml');
-  const tauriManifest = path.join(repoRoot, 'src-tauri', 'Cargo.toml');
-  const gpuiManifest = path.join(repoRoot, 'crates', 'dbgate-gpui', 'Cargo.toml');
-  const hasCoreCrate = fs.existsSync(coreManifest) && fs.existsSync(rootManifest);
-  const hasGpuiCrate = hasCoreCrate && fs.existsSync(gpuiManifest);
-  return {
-    hasCoreCrate,
-    hasGpuiCrate,
-    mode: hasGpuiCrate
-      ? 'workspace (crates/dbgate-core + crates/dbgate-gpui + src-tauri)'
-      : hasCoreCrate
-        ? 'workspace (crates/dbgate-core + src-tauri)'
-        : 'pre-gpui (src-tauri)',
-    tauriManifest,
-  };
 }
 
 function runStep(label, command, args, extraEnv = {}) {
@@ -301,19 +281,6 @@ async function waitForDockerHealth(certDir, pgPass, redisPass, timeoutMs = 60_00
   throw new Error(`Timed out after ${timeoutMs}ms waiting for Docker containers to become healthy`);
 }
 
-function listIgnoredRustTests(cargoArgs) {
-  const output = execFileSync('cargo', [...cargoArgs, '--', '--ignored', '--list'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  return output
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line.endsWith(': test'))
-    .map(line => line.slice(0, -': test'.length));
-}
-
 function printManualConnectionInfo({ pgPass, redisPass, certs }) {
   const pgUrl = `postgresql://${PG_USER}:${pgPass}@localhost:${PG_PORT}/${PG_DB}`;
   const redisUrl = `redis://:${redisPass}@127.0.0.1:${REDIS_PORT}/0`;
@@ -321,7 +288,7 @@ function printManualConnectionInfo({ pgPass, redisPass, certs }) {
 
   console.log(`
 ========================================================================
-Disposable Docker DBs are RUNNING (--keep) for manual UI / GPUI testing
+Disposable Docker DBs are RUNNING (--keep) for manual GPUI testing
 ========================================================================
 
 PostgreSQL 16 (plain + TLS + mTLS):
@@ -374,35 +341,16 @@ async function main() {
     return;
   }
 
-  const layout = detectWorkspaceLayout();
-  console.log(`DbGate.rs Functional Test Runner — detected layout: ${layout.mode}`);
-
   const runUnits = opts.unitOnly || opts.live || !opts.keep;
   const runDocker = opts.live || opts.keep;
 
   if (runUnits) {
-    runStep('Frontend pure-logic unit tests (node:test)', 'npm', ['run', 'test:web']);
-    runStep('Frontend production bundle (build:web)', 'npm', ['run', 'build:web']);
-
-    if (layout.hasCoreCrate) {
-      runStep(
-        layout.hasGpuiCrate
-          ? 'Rust workspace unit tests (dbgate-core + dbgate-gpui + dbgate-tauri)'
-          : 'Rust workspace unit tests (dbgate-core + dbgate-tauri)',
-        'cargo',
-        ['test', '--workspace'],
-      );
-    } else {
-      runStep('Rust unit tests (src-tauri)', 'cargo', [
-        'test',
-        '--manifest-path',
-        'src-tauri/Cargo.toml',
-      ]);
-    }
+    runStep('Test tooling', 'npm', ['run', 'test:tools']);
+    runStep('Core and GPUI tests', 'npm', ['run', 'test:rust']);
   }
 
   if (!runDocker) {
-    console.log('\nAll unit & build checks PASSED.');
+    console.log('\nAll unit checks PASSED.');
     return;
   }
 
@@ -494,41 +442,12 @@ async function main() {
         DBGATE_TEST_MTLS_USER: certs.mtlsUser,
       };
 
-      const targets = layout.hasCoreCrate
-        ? [
-            { label: 'dbgate-core live integration tests', args: ['test', '-p', 'dbgate-core'] },
-            ...(layout.hasGpuiCrate
-              ? [
-                  {
-                    label: 'dbgate-gpui live integration tests',
-                    args: ['test', '-p', 'dbgate-gpui'],
-                  },
-                ]
-              : []),
-            { label: 'dbgate-tauri live integration tests', args: ['test', '-p', 'dbgate-tauri'] },
-          ]
-        : [
-            {
-              label: 'src-tauri live integration tests',
-              args: ['test', '--manifest-path', 'src-tauri/Cargo.toml'],
-            },
-          ];
-
-      for (const target of targets) {
-        const ignored = listIgnoredRustTests(target.args);
-        if (ignored.length === 0) {
-          console.log(`\n==> Skipping ${target.label} (0 #[ignore] tests)`);
-          continue;
-        }
-        console.log(`\nDiscovered ${ignored.length} live integration tests in ${target.label}:`);
-        for (const name of ignored) console.log(`  - ${name}`);
-        runStep(
-          `${target.label} (${ignored.length} tests, --test-threads=1)`,
-          'cargo',
-          [...target.args, '--', '--ignored', '--test-threads=1', '--nocapture'],
-          liveEnv,
-        );
-      }
+      runStep(
+        'PostgreSQL and Redis integration tests',
+        'cargo',
+        ['test', '--locked', '--workspace', '--', '--ignored', '--test-threads=1', '--nocapture'],
+        liveEnv,
+      );
     }
 
     if (opts.keep) {
@@ -556,7 +475,7 @@ async function main() {
   }
 
   if (!opts.keep) {
-    console.log('\nAll unit, build, and Docker live integration tests PASSED.');
+    console.log('\nAll unit and Docker live integration tests PASSED.');
   }
 }
 

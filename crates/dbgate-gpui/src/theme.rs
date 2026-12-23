@@ -68,7 +68,6 @@ impl DbGatePalette {
     }
 
     pub fn dark() -> Self {
-        // Exact color tokens from existing DbGate.rs WorkbenchShell.svelte / ConnectionTree.svelte
         Self {
             is_dark: true,
             canvas: rgb(0x14181d).into(),

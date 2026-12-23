@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use zeroize::{Zeroize, Zeroizing};
 
+// Stable storage identifier. Changing it would orphan existing credentials and vault keys.
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "org.dbgate.tauri";
 pub const VAULT_FILE_NAME: &str = "secrets.enc";
 const MASTER_KEY_ACCOUNT_DEFAULT: &str = "master-key-v1";

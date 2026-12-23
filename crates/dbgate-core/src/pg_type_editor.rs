@@ -1,7 +1,6 @@
 //! Pure-Rust PostgreSQL cell type classification, display formatting, temporal/JSON helpers,
 //! and pre-submit cell validation & normalization before `pg_apply_table_changes`.
 //!
-//! Achieves 100% parity with `src/pgTypeEditor.js` while fixing pre-GPUI finding **F-01**:
 //! [`format_cell_display`] computes truncated size badges using true UTF-8 byte length
 //! (`str::len()`), so a 500-character Korean string (1,500 UTF-8 bytes) displays `1.5 KB`
 //! instead of `500 B`.
@@ -644,7 +643,7 @@ pub fn validate_and_format_json(raw: &str) -> JsonValidationResult {
     }
 }
 
-/// Formats a byte count into `B`, `KB`, or `MB` (matching `formatByteSize` in `src/pgTypeEditor.js`).
+/// Formats a byte count into `B`, `KB`, or `MB`.
 pub fn format_byte_size(bytes: usize) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -666,7 +665,7 @@ pub fn get_utf8_byte_length(val: Option<&str>) -> usize {
 
 /// Formats a cell value for compact grid display, replacing newlines with ` ↵ ` and tabs with ` `,
 /// truncating safely at a Unicode character boundary, and reporting the **true UTF-8 byte length**
-/// (`str::len()`) in `size_label` (fixes pre-GPUI bug **F-01**).
+/// (`str::len()`) in `size_label`.
 pub fn format_cell_display(val: Option<&str>, max_chars: usize) -> CellDisplay {
     let Some(str_val) = val else {
         return CellDisplay {

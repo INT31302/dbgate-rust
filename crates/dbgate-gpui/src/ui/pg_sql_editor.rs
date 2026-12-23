@@ -48,6 +48,9 @@ ORDER BY SUM(o.amount_krw) DESC;"#;
 const LIVE_DEFAULT_SQL: &str = r#"-- SQL 쿼리를 입력하고 ⌘+Enter 또는 [실행] 버튼을 누르세요.
 SELECT current_database() AS database, current_user AS user_name, version();"#;
 
+const LIVE_DEFAULT_SQL_EN: &str = r#"-- Enter SQL and press ⌘Enter or click Run.
+SELECT current_database() AS database, current_user AS user_name, version();"#;
+
 const KOREAN_SQL_PRESET: &str = r#"-- 한글 IME 조합 테스트 쿼리 (가나다라마바사 · 주문 메모 검색)
 SELECT
   id,
@@ -79,7 +82,7 @@ pub struct QueryResultDelegate {
     base_columns: Vec<Column>,
     columns: Vec<Column>,
     column_order: Vec<usize>,
-    rows: Vec<Vec<Option<String>>>,
+    result: Option<Arc<PgQueryResult>>,
 }
 
 impl QueryResultDelegate {
@@ -88,7 +91,7 @@ impl QueryResultDelegate {
             base_columns: Vec::new(),
             columns: Vec::new(),
             column_order: Vec::new(),
-            rows: Vec::new(),
+            result: None,
         }
     }
 
@@ -96,10 +99,10 @@ impl QueryResultDelegate {
         self.base_columns.clear();
         self.columns.clear();
         self.column_order.clear();
-        self.rows.clear();
+        self.result = None;
     }
 
-    fn set_result(&mut self, qr: &PgQueryResult) {
+    fn set_result(&mut self, qr: &Arc<PgQueryResult>) {
         self.base_columns = qr
             .result
             .columns
@@ -114,6 +117,8 @@ impl QueryResultDelegate {
                 };
                 Column::new(format!("qcol-{ix}-{name}"), name.clone())
                     .width(width)
+                    .min_width(px(64.))
+                    .max_width(px(1200.))
                     .resizable(true)
                     .movable(true)
                     .p_0()
@@ -121,7 +126,7 @@ impl QueryResultDelegate {
             .collect();
         self.columns = self.base_columns.clone();
         self.column_order = (0..self.columns.len()).collect();
-        self.rows = qr.result.rows.clone();
+        self.result = Some(Arc::clone(qr));
     }
 
     fn has_custom_column_order(&self) -> bool {
@@ -143,11 +148,36 @@ impl TableDelegate for QueryResultDelegate {
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
-        self.rows.len()
+        self.result.as_ref().map_or(0, |qr| qr.result.rows.len())
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
         self.columns[col_ix].clone()
+    }
+
+    fn fit_column(
+        &mut self,
+        col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        let result = &self.result.as_ref()?.result;
+        let ix = *self.column_order.get(col_ix)?;
+        let size = f32::from(cx.theme().mono_font_size).clamp(10., 22.);
+        let header = super::column_fit::measure(
+            window,
+            result.columns.get(ix)?,
+            size.clamp(12., 16.),
+            FontWeight::SEMIBOLD,
+            None,
+        );
+        let values = result
+            .rows
+            .iter()
+            .map(|row| row.get(ix).and_then(Option::as_deref).unwrap_or("NULL"));
+        Some(super::column_fit::fit(
+            window, cx, header, values, size, 200, false,
+        ))
     }
 
     fn move_column(
@@ -202,11 +232,11 @@ impl TableDelegate for QueryResultDelegate {
         let data_px = f32::from(cx.theme().mono_font_size).clamp(10., 22.);
         let orig_ix = self.column_order.get(col_ix).copied().unwrap_or(col_ix);
         let val = self
-            .rows
-            .get(row_ix)
+            .result
+            .as_ref()
+            .and_then(|qr| qr.result.rows.get(row_ix))
             .and_then(|r| r.get(orig_ix))
-            .cloned()
-            .flatten();
+            .and_then(Option::as_deref);
 
         h_flex()
             .size_full()
@@ -216,7 +246,7 @@ impl TableDelegate for QueryResultDelegate {
             .border_color(palette.line_subtle)
             .child(match val {
                 Some(text) => {
-                    let disp = format_cell_display(Some(text.as_str()), 200);
+                    let disp = format_cell_display(Some(text), 200);
                     div()
                         .w_full()
                         .truncate()
@@ -260,10 +290,14 @@ pub fn run_korean_ime_sequence(
     input.replace_text_in_range(Some(doc_utf16_end..doc_utf16_end), prefix, window, cx);
     input.replace_and_mark_text_in_range(None, "ㅎ", Some(0..1), window, cx);
     let marked_1 = input.marked_text_range(window, cx);
-    let sel_1 = input.selected_text_range(false, window, cx).map(|s| s.range);
+    let sel_1 = input
+        .selected_text_range(false, window, cx)
+        .map(|s| s.range);
     input.replace_and_mark_text_in_range(None, "하", Some(0..1), window, cx);
     let marked_2 = input.marked_text_range(window, cx);
-    let sel_2 = input.selected_text_range(false, window, cx).map(|s| s.range);
+    let sel_2 = input
+        .selected_text_range(false, window, cx)
+        .map(|s| s.range);
     input.replace_and_mark_text_in_range(None, "한", Some(0..1), window, cx);
     input.replace_text_in_range(None, "한", window, cx);
     input.replace_and_mark_text_in_range(None, "글", Some(0..1), window, cx);
@@ -281,7 +315,11 @@ pub fn run_korean_ime_sequence(
             .is_some_and(|(m, s)| s.end > m.end);
     let summary = format!(
         "IME(ㅎ→하→한→글): {} | marked2={marked_2:?} sel2={sel_2:?}{} | +{}B",
-        if inserted_ok { "텍스트 OK" } else { "MISMATCH" },
+        if inserted_ok {
+            "텍스트 OK"
+        } else {
+            "MISMATCH"
+        },
         if sel_overshoot_bug {
             " [!]sel_end초과"
         } else {
@@ -311,7 +349,7 @@ pub struct PgSqlEditorView {
     reconnect_required: bool,
     sql_input: Entity<EditorState>,
     result_table: Entity<TableState<QueryResultDelegate>>,
-    last_result: Option<PgQueryResult>,
+    last_result: Option<Arc<PgQueryResult>>,
     last_summary: Option<String>,
     last_elapsed_ms: Option<u64>,
     has_result: bool,
@@ -323,7 +361,7 @@ pub struct PgSqlEditorView {
     request_seq: u64,
     settled_responses: u64,
     session_generation: u64,
-    status_notice: Option<String>,
+    status_notice: Option<crate::locale::Notice>,
     error_message: Option<String>,
     ime_probe_note: Option<(String, bool)>,
     _subscriptions: Vec<Subscription>,
@@ -369,7 +407,11 @@ impl PgSqlEditorView {
         let initial_sql = if is_mock {
             DEFAULT_SQL_QUERY
         } else {
-            LIVE_DEFAULT_SQL
+            if crate::locale::english() {
+                LIVE_DEFAULT_SQL_EN
+            } else {
+                LIVE_DEFAULT_SQL
+            }
         };
         let sql_input = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -389,7 +431,12 @@ impl PgSqlEditorView {
         });
         let observe_sql = cx.observe(&sql_input, |_, _, cx| cx.notify());
         let observe_table = cx.subscribe(&result_table, |_, _, event: &TableEvent, cx| {
-            if matches!(event, TableEvent::MoveColumn(_, _)) {
+            if matches!(
+                event,
+                TableEvent::MoveColumn(_, _)
+                    | TableEvent::SelectCell(_, _)
+                    | TableEvent::ClearSelection
+            ) {
                 cx.notify();
             }
         });
@@ -533,11 +580,7 @@ impl PgSqlEditorView {
         cx.notify();
     }
 
-    pub fn request_rebind_session(
-        &mut self,
-        target_connection_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn request_rebind_session(&mut self, target_connection_id: String, cx: &mut Context<Self>) {
         if !self.disconnected {
             return;
         }
@@ -559,12 +602,7 @@ impl PgSqlEditorView {
         });
     }
 
-    pub fn set_db_switching(
-        &mut self,
-        switching: bool,
-        generation: u64,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_db_switching(&mut self, switching: bool, generation: u64, cx: &mut Context<Self>) {
         self.db_switching = switching;
         self.session_generation = generation;
         if switching {
@@ -639,8 +677,10 @@ impl PgSqlEditorView {
         self.request_seq = self.request_seq.wrapping_add(1);
         self.error_message = None;
         self.clear_result(cx);
-        self.status_notice =
-            Some("다시 연결되었습니다. 준비되면 ⌘Enter 또는 실행 버튼으로 수동 실행하세요.".into());
+        self.status_notice = Some(crate::locale::Notice::new(
+            "다시 연결되었습니다. 준비되면 ⌘Enter 또는 실행 버튼으로 수동 실행하세요.",
+            "Reconnected. Press ⌘Enter or Run when ready.",
+        ));
         cx.notify();
     }
 
@@ -648,6 +688,18 @@ impl PgSqlEditorView {
         self.sql_input.update(cx, |input, cx| {
             input.focus(window, cx);
         });
+    }
+
+    pub(super) fn localize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (old, new) = if crate::locale::english() {
+            (LIVE_DEFAULT_SQL, LIVE_DEFAULT_SQL_EN)
+        } else {
+            (LIVE_DEFAULT_SQL_EN, LIVE_DEFAULT_SQL)
+        };
+        if self.sql_input.read(cx).value().as_str() == old {
+            self.set_sql_text(new, window, cx);
+        }
+        cx.notify();
     }
 
     pub fn set_sql_text(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -698,8 +750,9 @@ impl PgSqlEditorView {
                 view.running = false;
                 match res {
                     Ok(qr) => {
+                        let qr = Arc::new(qr);
                         let stmt_suffix = if qr.result.statement_count > 1 {
-                            format!(" · {}문", qr.result.statement_count)
+                            tr_fmt!(" · {}문", " · {} statements", qr.result.statement_count)
                         } else {
                             String::new()
                         };
@@ -716,7 +769,8 @@ impl PgSqlEditorView {
                     }
                     Err(err) => {
                         view.clear_result(cx);
-                        view.error_message = Some(format!("SQL 실행 오류: {}", err.message));
+                        view.error_message =
+                            Some(tr_fmt!("SQL 실행 오류: {}", "SQL error. {}", err.message));
                         cx.emit(PgSqlEditorEvent::BackendError {
                             connection_id: view.connection_id.clone(),
                             error: err,
@@ -730,12 +784,48 @@ impl PgSqlEditorView {
         cx.notify();
     }
 
-    fn export_result(
+    fn transfer(
         &mut self,
-        format: ExportFormat,
+        action: super::transfer::Action,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use super::transfer::Action;
+        let Some(qr) = self.last_result.as_ref() else {
+            return;
+        };
+        let text = match action {
+            Action::Save(format) => return self.export_result(format, window, cx),
+            Action::Copy(format) => prepare_pg_query_export(qr, "query_result", format).content,
+            _ => {
+                let table = self.result_table.read(cx);
+                let Some((row, col)) = table.selected_cell() else {
+                    return;
+                };
+                let Some(values) = qr.result.rows.get(row) else {
+                    return;
+                };
+                let order = &table.delegate().column_order;
+                let names = order
+                    .iter()
+                    .map(|&i| qr.result.columns[i].clone())
+                    .collect::<Vec<_>>();
+                let cells = order
+                    .iter()
+                    .map(|&i| values.get(i).cloned().flatten())
+                    .collect::<Vec<_>>();
+                super::transfer::selected(action, &names, &cells, col)
+            }
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_notice = Some(crate::locale::Notice::new(
+            "클립보드에 복사했습니다.",
+            "Copied to clipboard.",
+        ));
+        cx.notify();
+    }
+
+    fn export_result(&mut self, format: ExportFormat, window: &mut Window, cx: &mut Context<Self>) {
         if self.exporting {
             return;
         }
@@ -754,11 +844,18 @@ impl PgSqlEditorView {
                 view.exporting = false;
                 match res {
                     Ok(Some(path)) => {
-                        view.status_notice = Some(format!("{label} 내보내기 완료: {path}"));
+                        view.status_notice = Some(notice_fmt!(
+                            "{label} 내보내기 완료: {path}",
+                            "Saved {label} to {path}"
+                        ));
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        view.error_message = Some(format!("내보내기 실패: {}", err.message));
+                        view.error_message = Some(tr_fmt!(
+                            "내보내기 실패: {}",
+                            "Export failed. {}",
+                            err.message
+                        ));
                     }
                 }
                 cx.notify();
@@ -839,18 +936,18 @@ impl Render for PgSqlEditorView {
                                                         div()
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(palette.text)
-                                                            .child("SQL 편집기"),
+                                                            .child(tr!("SQL 편집기", "SQL editor")),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_xs()
                                                             .text_color(palette.text_muted)
-                                                            .child("선택 영역 또는 전체 실행 · ⌘ + Enter"),
+                                                            .child(tr!("선택 영역 또는 전체 실행 · ⌘ + Enter", "Run selection or all · ⌘ + Enter")),
                                                     )
                                                     .when(is_mock, |row| {
                                                         row.child(
                                                             Button::new("preset-sales")
-                                                                .label("매출 집계")
+                                                                .label(tr!("매출 집계", "Revenue"))
                                                                 .small()
                                                                 .ghost()
                                                                 .on_click(cx.listener(
@@ -865,7 +962,7 @@ impl Render for PgSqlEditorView {
                                                         )
                                                         .child(
                                                             Button::new("preset-korean")
-                                                                .label("한글 쿼리")
+                                                                .label(tr!("한글 쿼리", "Korean SQL"))
                                                                 .small()
                                                                 .ghost()
                                                                 .on_click(cx.listener(
@@ -880,7 +977,7 @@ impl Render for PgSqlEditorView {
                                                         )
                                                         .child(
                                                             Button::new("preset-count")
-                                                                .label("5만건 COUNT")
+                                                                .label(tr!("5만건 COUNT", "50k count"))
                                                                 .small()
                                                                 .ghost()
                                                                 .on_click(cx.listener(
@@ -924,7 +1021,7 @@ impl Render for PgSqlEditorView {
                                                                         .font_weight(
                                                                             FontWeight::BOLD,
                                                                         )
-                                                                        .child("연결 끊김 ·"),
+                                                                        .child(tr!("연결 끊김 ·", "Disconnected ·")),
                                                                 )
                                                             })
                                                             .when(
@@ -939,7 +1036,7 @@ impl Render for PgSqlEditorView {
                                                                             .font_weight(
                                                                                 FontWeight::SEMIBOLD,
                                                                             )
-                                                                            .child("DB 전환 중 ·"),
+                                                                            .child(tr!("DB 전환 중 ·", "Switching database ·")),
                                                                     )
                                                                 },
                                                             )
@@ -950,7 +1047,7 @@ impl Render for PgSqlEditorView {
                                                                         .font_weight(
                                                                             FontWeight::SEMIBOLD,
                                                                         )
-                                                                        .child("▲ 운영"),
+                                                                        .child(tr!("▲ 운영", "▲ Production")),
                                                                 )
                                                             })
                                                             .when(
@@ -965,7 +1062,7 @@ impl Render for PgSqlEditorView {
                                                                             .font_weight(
                                                                                 FontWeight::BOLD,
                                                                             )
-                                                                            .child("재연결 필요 ·"),
+                                                                            .child(tr!("재연결 필요 ·", "Reconnect required ·")),
                                                                     )
                                                                 },
                                                             )
@@ -980,15 +1077,15 @@ impl Render for PgSqlEditorView {
                                                     .child(
                                                         Button::new("run-sql-btn")
                                                             .label(if self.running {
-                                                                "실행 중..."
+                                                                tr!("실행 중...", "Running...")
                                                             } else if self.db_switching {
-                                                                "전환 중..."
+                                                                tr!("전환 중...", "Switching...")
                                                             } else if self.disconnected {
-                                                                "연결 끊김"
+                                                                tr!("연결 끊김", "Disconnected")
                                                             } else if has_selection {
-                                                                "▶ 선택 실행"
+                                                                tr!("▶ 선택 실행", "▶ Run selection")
                                                             } else {
-                                                                "▶ 실행"
+                                                                tr!("▶ 실행", "▶ Run")
                                                             })
                                                             .small()
                                                             .primary()
@@ -1011,7 +1108,7 @@ impl Render for PgSqlEditorView {
                                                 .border_color(palette.dirty_border)
                                                 .text_xs()
                                                 .text_color(palette.dirty_fg)
-                                                .child("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요."),
+                                                .child(tr!("프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요.", "Connection settings changed. Reconnect to use the new server.")),
                                         )
                                     })
                                     .when(self.disconnected, |pane| {
@@ -1028,7 +1125,7 @@ impl Render for PgSqlEditorView {
                                                     div()
                                                         .text_xs()
                                                         .text_color(palette.prod_fg)
-                                                        .child("서버 연결이 끊어졌습니다. 작성한 SQL 내용은 안전하게 보존되며 이전 결과는 초기화되었습니다. 다시 연결한 뒤 수동으로 실행하세요."),
+                                                        .child(tr!("서버 연결이 끊어졌습니다. 작성한 SQL 내용은 안전하게 보존되며 이전 결과는 초기화되었습니다. 다시 연결한 뒤 수동으로 실행하세요.", "Disconnected. Your SQL has been preserved and previous results cleared. Reconnect and run it manually.")),
                                                 )
                                                 .when(!targets.is_empty(), |banner| {
                                                     banner.child(
@@ -1043,7 +1140,7 @@ impl Render for PgSqlEditorView {
                                                                         FontWeight::SEMIBOLD,
                                                                     )
                                                                     .text_color(palette.text)
-                                                                    .child("연결 대상 선택:"),
+                                                                    .child(tr!("연결 대상 선택:", "Connection")),
                                                             )
                                                             .children(targets.into_iter().enumerate().map(
                                                                 |(ix, target)| {
@@ -1054,7 +1151,7 @@ impl Render for PgSqlEditorView {
                                                                         target.label
                                                                     };
                                                                     if target.reconnect_required {
-                                                                        btn_label.push_str(" (재연결 필요)");
+                                                                        btn_label.push_str(tr!(" (재연결 필요)", " (reconnect required)"));
                                                                     }
                                                                     Button::new((
                                                                         "rebind-pg-target",
@@ -1111,8 +1208,7 @@ impl Render for PgSqlEditorView {
                                                             cursor_pos.character + 1
                                                         ))
                                                         .child("tree-sitter-sql")
-                                                        .child(format!(
-                                                            "{char_count}자 · {byte_count}B UTF-8"
+                                                        .child(tr_fmt!("{char_count}자 · {byte_count}B UTF-8", "{char_count} characters · {byte_count}B UTF-8"
                                                         ))
                                                         .child(
                                                             div()
@@ -1130,12 +1226,11 @@ impl Render for PgSqlEditorView {
                                                                     palette.text_secondary
                                                                 })
                                                                 .child(if let Some(r) = marked_range {
-                                                                    format!(
-                                                                        "IME 조합 중 ({}..{})",
+                                                                    tr_fmt!("IME 조합 중 ({}..{})", "IME composing ({}..{})",
                                                                         r.start, r.end
                                                                     )
                                                                 } else {
-                                                                    "IME 대기 (NSTextInputClient)"
+                                                                    tr!("IME 대기 (NSTextInputClient)", "IME ready (NSTextInputClient)")
                                                                         .to_string()
                                                                 }),
                                                         ),
@@ -1161,7 +1256,7 @@ impl Render for PgSqlEditorView {
                                                         )
                                                         .child(
                                                             Button::new("ime-probe-btn")
-                                                                .label("한글 IME 진단")
+                                                                .label(tr!("한글 IME 진단", "Korean IME diagnostic"))
                                                                 .xsmall()
                                                                 .ghost()
                                                                 .on_click(cx.listener(
@@ -1200,9 +1295,9 @@ impl Render for PgSqlEditorView {
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(palette.text)
-                                                        .child("쿼리 결과"),
+                                                        .child(tr!("쿼리 결과", "Query results")),
                                                 )
-                                                .when_some(self.status_notice.clone(), |row, msg| {
+                                                .when_some(self.status_notice.as_ref().map(|n| n.text().to_owned()), |row, msg| {
                                                     row.child(
                                                         div()
                                                             .text_xs()
@@ -1226,7 +1321,7 @@ impl Render for PgSqlEditorView {
                                                             (Some(s), Some(ms)) => {
                                                                 format!("{s} · {ms} ms")
                                                             }
-                                                            _ => "실행 대기".to_string(),
+                                                            _ => tr!("실행 대기", "Ready").to_string(),
                                                         }),
                                                 )
                                                 .when(
@@ -1237,7 +1332,7 @@ impl Render for PgSqlEditorView {
                                                     |row| {
                                                         row.child(
                                                             Button::new("sql-reset-col-order")
-                                                                .label("열 초기화")
+                                                                .label(tr!("열 초기화", "Reset columns"))
                                                                 .small()
                                                                 .ghost()
                                                                 .on_click(cx.listener(
@@ -1250,57 +1345,10 @@ impl Render for PgSqlEditorView {
                                                         )
                                                     },
                                                 )
-                                                .child(
-                                                    Button::new("sql-export-csv")
-                                                        .label("CSV")
-                                                        .small()
-                                                        .ghost()
-                                                        .disabled(!self.has_result || self.exporting)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.export_result(
-                                                                    ExportFormat::Csv,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("sql-export-json")
-                                                        .label("JSON")
-                                                        .small()
-                                                        .ghost()
-                                                        .disabled(!self.has_result || self.exporting)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.export_result(
-                                                                    ExportFormat::Json,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("sql-export-sql")
-                                                        .label("SQL")
-                                                        .small()
-                                                        .ghost()
-                                                        .disabled(!self.has_result || self.exporting)
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.export_result(
-                                                                    ExportFormat::SqlInsert,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                ),
-                                        ),
+                                                .child(super::transfer::menus(cx,!self.has_result || self.exporting,self.result_table.read(cx).selected_cell().is_some(),true,Self::transfer)),
+                ),
                                 )
-                                .when_some(self.error_message.clone(), |this, err| {
+                .when_some(self.error_message.clone(), |this, err| {
                                     this.child(
                                         div()
                                             .px_3()
@@ -1330,7 +1378,7 @@ impl Render for PgSqlEditorView {
                                             .justify_center()
                                             .text_xs()
                                             .text_color(palette.text_muted)
-                                            .child("⌘+Enter로 쿼리를 실행하면 결과가 여기에 표시됩니다.")
+                                            .child(tr!("⌘+Enter로 쿼리를 실행하면 결과가 여기에 표시됩니다.", "Press ⌘Enter to see query results here."))
                                             .into_any_element()
                                     },
                                 )),

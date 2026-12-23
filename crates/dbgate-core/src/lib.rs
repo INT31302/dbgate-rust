@@ -1,4 +1,4 @@
-//! Tauri-independent Rust core for DbGate.rs (PostgreSQL, Redis, SSH tunneling, TLS/SSL,
+//! Rust core for DbGate.rs (PostgreSQL, Redis, SSH tunneling, TLS/SSL,
 //! connection profiles + OS Keychain secrets, and the shared async session/service layer).
 
 pub mod error;

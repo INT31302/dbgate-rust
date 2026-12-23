@@ -1,3 +1,4 @@
+mod workspace;
 use crate::assets::{brand_logo, engine_icon};
 use crate::backend::{
     CommandError, ConnectSession, ConnectionEndpoint, DbGateBackend, EngineKind, PgRelation,
@@ -17,13 +18,12 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable, ThemeMode, TitleBar, h_flex, v_flex,
-};
+use gpui_component::{ActiveTheme, Icon, IconName, Sizable, ThemeMode, TitleBar, h_flex, v_flex};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use workspace::Workspace;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DemoScene {
@@ -59,21 +59,40 @@ impl DemoScene {
     }
 }
 
-const APPLY_IN_FLIGHT_MESSAGE: &str = "변경 사항 적용이 완료된 뒤 다시 시도해 주세요.";
-const DB_SWITCH_IN_FLIGHT_MESSAGE: &str = "데이터베이스 전환이 완료된 뒤 다시 시도해 주세요.";
-const REDIS_CONSOLE_SWITCH_IN_FLIGHT_MESSAGE: &str =
-    "Redis DB 변경 명령 실행이 완료된 뒤 다시 시도해 주세요.";
-const REDIS_OPS_IN_FLIGHT_MESSAGE: &str =
-    "진행 중인 Redis 명령 또는 변경 작업이 완료된 뒤 다시 시도해 주세요.";
-const PROFILE_ENDPOINT_CHANGED_WARNING: &str =
-    "프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요.";
+fn apply_in_flight_message() -> &'static str {
+    tr!(
+        "변경 사항 적용이 완료된 뒤 다시 시도해 주세요.",
+        "Wait for pending changes to finish."
+    )
+}
+fn db_switch_in_flight_message() -> &'static str {
+    tr!(
+        "데이터베이스 전환이 완료된 뒤 다시 시도해 주세요.",
+        "Wait for the database switch to finish."
+    )
+}
+fn redis_console_switch_in_flight_message() -> &'static str {
+    tr!(
+        "Redis DB 변경 명령 실행이 완료된 뒤 다시 시도해 주세요.",
+        "Wait for the Redis database command to finish."
+    )
+}
+fn redis_ops_in_flight_message() -> &'static str {
+    tr!(
+        "진행 중인 Redis 명령 또는 변경 작업이 완료된 뒤 다시 시도해 주세요.",
+        "Wait for the Redis operation to finish."
+    )
+}
+fn profile_endpoint_changed_warning() -> &'static str {
+    tr!(
+        "프로필 접속 대상이 변경되었습니다. 기존 세션은 이전 서버에 연결되어 있으므로 재연결하세요.",
+        "Connection settings changed. Reconnect to use the new server."
+    )
+}
 
 #[derive(Clone, Debug)]
 enum WorkbenchBanner {
-    Error {
-        title: String,
-        detail: String,
-    },
+    Error { title: String, detail: String },
     Warning(String),
     Info(String),
 }
@@ -166,7 +185,17 @@ pub struct WorkbenchApp {
     profile_errors: HashMap<String, String>,
     font_delta: i32,
     lang_en: bool,
+    workspace: Workspace,
+    workspace_path: Option<std::path::PathBuf>,
+    workspace_ready: bool,
+    restoring: HashMap<String, String>,
+    temporary_sessions: HashSet<String>,
+    recent: Vec<String>,
     quitting: bool,
+    quit_armed: Option<std::time::Instant>,
+    q_down: bool,
+    mru: Vec<String>,
+    cycle: Option<(Vec<String>, usize)>,
     banner: Option<WorkbenchBanner>,
     demo_scene: DemoScene,
     _subscriptions: Vec<Subscription>,
@@ -213,11 +242,25 @@ impl WorkbenchApp {
             apply_dbgate_theme(ThemeMode::Dark, Some(window), cx);
         }
 
+        let workspace_path = backend.workspace_path();
+        let workspace = Workspace::read(workspace_path.as_deref());
+        crate::locale::set_english(workspace.english);
+        let font_delta = workspace.font_delta.clamp(-3, 9);
+        if font_delta != 0 {
+            apply_dbgate_theme_with_font_size(
+                cx.theme().mode,
+                (13 + font_delta) as f32,
+                Some(window),
+                cx,
+            );
+        }
         let focus_handle = cx.focus_handle();
         let sidebar = cx.new(|cx| ConnectionSidebar::new(window, cx));
         let finder_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("테이블, 뷰, Redis 키 이름으로 빠르게 이동...")
+            InputState::new(window, cx).placeholder(tr!(
+                "테이블, 뷰, Redis 키 이름으로 빠르게 이동...",
+                "Find a table, view or Redis key..."
+            ))
         });
 
         let mut subscriptions = Vec::new();
@@ -270,14 +313,33 @@ impl WorkbenchApp {
             pending_delete_profile: None,
             connecting_profiles: HashSet::new(),
             profile_errors: HashMap::new(),
-            font_delta: 0,
-            lang_en: false,
+            font_delta,
+            lang_en: workspace.english,
+            workspace,
+            workspace_path,
+            workspace_ready: false,
+            recent: Vec::new(),
+            restoring: HashMap::new(),
+            temporary_sessions: HashSet::new(),
             quitting: false,
+            quit_armed: None,
+            q_down: false,
+            mru: Vec::new(),
+            cycle: None,
             banner: None,
             demo_scene,
             _subscriptions: subscriptions,
         };
         window.focus(&focus_handle, cx);
+        app._subscriptions
+            .push(cx.observe_window_activation(window, |app, window, cx| {
+                if !window.is_window_active() {
+                    app.disarm_quit(cx);
+                    app.cancel_cycle(cx);
+                }
+            }));
+        app._subscriptions
+            .push(cx.observe_self(|app, cx| app.remember(cx)));
         app.bootstrap_workspace(window, cx);
         app
     }
@@ -287,7 +349,14 @@ impl WorkbenchApp {
             WorkTabContent::PgData(grid) => {
                 let count = grid.read(cx).dirty_count(cx);
                 if count > 0 {
-                    Some((count, format!("테이블 `{}` ({count}건 미저장 편집)", tab.title)))
+                    Some((
+                        count,
+                        tr_fmt!(
+                            "테이블 `{}` ({count}건 미저장 편집)",
+                            "Table {} ({count} unsaved edits)",
+                            tab.title
+                        ),
+                    ))
                 } else {
                     None
                 }
@@ -300,7 +369,13 @@ impl WorkbenchApp {
                         .selected_key()
                         .unwrap_or(tab.title.as_str())
                         .to_owned();
-                    Some((count, format!("Redis `{key_label}` (미저장 초안)")))
+                    Some((
+                        count,
+                        tr_fmt!(
+                            "Redis `{key_label}` (미저장 초안)",
+                            "Redis {key_label} (unsaved draft)"
+                        ),
+                    ))
                 } else {
                     None
                 }
@@ -333,10 +408,7 @@ impl WorkbenchApp {
     }
 
     pub fn is_quit_confirm_open(&self) -> bool {
-        matches!(
-            self.pending_guard_action(),
-            Some(PendingGuardAction::Quit)
-        )
+        matches!(self.pending_guard_action(), Some(PendingGuardAction::Quit))
     }
 
     pub fn cancel_pending_guard(&mut self, cx: &mut Context<Self>) {
@@ -373,11 +445,7 @@ impl WorkbenchApp {
         })
     }
 
-    pub fn has_in_flight_redis_ops_for_connection(
-        &self,
-        connection_id: &str,
-        cx: &App,
-    ) -> bool {
+    pub fn has_in_flight_redis_ops_for_connection(&self, connection_id: &str, cx: &App) -> bool {
         self.tabs.iter().any(|t| {
             t.connection_id == connection_id
                 && (self.in_flight_redis_console_tabs.contains(&t.id)
@@ -405,24 +473,28 @@ impl WorkbenchApp {
     }
 
     fn reject_due_to_applying(&mut self, cx: &mut Context<Self>) {
-        self.banner = Some(WorkbenchBanner::Warning(APPLY_IN_FLIGHT_MESSAGE.into()));
+        self.banner = Some(WorkbenchBanner::Warning(apply_in_flight_message().into()));
         cx.notify();
     }
 
     fn reject_due_to_db_switching(&mut self, cx: &mut Context<Self>) {
-        self.banner = Some(WorkbenchBanner::Warning(DB_SWITCH_IN_FLIGHT_MESSAGE.into()));
+        self.banner = Some(WorkbenchBanner::Warning(
+            db_switch_in_flight_message().into(),
+        ));
         cx.notify();
     }
 
     fn reject_due_to_redis_console_switch(&mut self, cx: &mut Context<Self>) {
         self.banner = Some(WorkbenchBanner::Warning(
-            REDIS_CONSOLE_SWITCH_IN_FLIGHT_MESSAGE.into(),
+            redis_console_switch_in_flight_message().into(),
         ));
         cx.notify();
     }
 
     fn reject_due_to_redis_ops(&mut self, cx: &mut Context<Self>) {
-        self.banner = Some(WorkbenchBanner::Warning(REDIS_OPS_IN_FLIGHT_MESSAGE.into()));
+        self.banner = Some(WorkbenchBanner::Warning(
+            redis_ops_in_flight_message().into(),
+        ));
         cx.notify();
     }
 
@@ -943,7 +1015,7 @@ impl WorkbenchApp {
             if tab.connection_id == connection_id && matches!(tab.content, WorkTabContent::Redis(_))
             {
                 if tab.badge == "KEY" {
-                    tab.title = "Redis 키 브라우저".to_string();
+                    tab.title = tr!("Redis 키 브라우저", "Redis key browser").to_string();
                 }
                 tab.sidebar_target = None;
                 if self.active_tab_id.as_deref() == Some(tab.id.as_str()) {
@@ -1426,15 +1498,17 @@ impl WorkbenchApp {
         let backend = self.backend.clone();
         let pid_bg = profile.profile.id.clone();
         let profile_name = profile.profile.name.clone();
-        let task = TokioBridge::spawn(cx, async move {
-            backend.delete_saved_connection(&pid_bg).await
-        });
+        let task = TokioBridge::spawn(
+            cx,
+            async move { backend.delete_saved_connection(&pid_bg).await },
+        );
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |app, window, cx| match res {
                 Ok(()) => {
-                    app.banner = Some(WorkbenchBanner::Info(format!(
-                        "연결 프로필 '{profile_name}'과 저장된 자격 증명을 삭제했습니다."
+                    app.banner = Some(WorkbenchBanner::Info(tr_fmt!(
+                        "연결 프로필 '{profile_name}'과 저장된 자격 증명을 삭제했습니다.",
+                        "Deleted profile '{profile_name}' and its stored credentials."
                     )));
                     app.reload_workspace_layout(window, cx);
                 }
@@ -1533,13 +1607,8 @@ impl WorkbenchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        let id = self.open_redis_browser_tab(
-            connection_id,
-            None,
-            RedisViewMode::Console,
-            window,
-            cx,
-        );
+        let id =
+            self.open_redis_browser_tab(connection_id, None, RedisViewMode::Console, window, cx);
         self.select_tab(&id, cx);
         id
     }
@@ -1567,10 +1636,7 @@ impl WorkbenchApp {
     }
 
     pub fn sidebar_active_target(&self, cx: &App) -> Option<String> {
-        self.sidebar
-            .read(cx)
-            .active_target()
-            .map(str::to_owned)
+        self.sidebar.read(cx).active_target().map(str::to_owned)
     }
 
     pub fn sidebar_sessions(&self, cx: &App) -> Vec<ConnectSession> {
@@ -1773,8 +1839,9 @@ impl WorkbenchApp {
             && self.sessions.iter().any(|s| s.connection_id() == cid)
         {
             self.handle_disconnected_session(cid, cx);
-            detail = format!(
-                "{detail} (연결이 종료되어 세션을 정리했습니다. 열린 SQL 편집기와 미저장 편집 탭은 보존됩니다.)"
+            detail = tr_fmt!(
+                "{detail} (연결이 종료되어 세션을 정리했습니다. 열린 SQL 편집기와 미저장 편집 탭은 보존됩니다.)",
+                "{detail} Disconnected. SQL editors and unsaved changes have been preserved."
             );
         }
         let code_part = error
@@ -2056,7 +2123,7 @@ impl WorkbenchApp {
                     && matches!(self.banner, None | Some(WorkbenchBanner::Info(_))))
             {
                 self.banner = Some(WorkbenchBanner::Warning(
-                    PROFILE_ENDPOINT_CHANGED_WARNING.into(),
+                    profile_endpoint_changed_warning().into(),
                 ));
             }
             self.sync_sidebar_sessions(cx);
@@ -2132,6 +2199,9 @@ impl WorkbenchApp {
                         app.banner = Some(WorkbenchBanner::Warning(warning));
                     }
 
+                    if app.workspace_path.is_some() {
+                        app.restore(window, cx);
+                    }
                     if is_mock {
                         let sql_tab_id = app.open_pg_sql_tab("conn-prof-shop-pg", window, cx);
                         let demo_dirty = app.demo_scene == DemoScene::DataInlineEdit;
@@ -2205,15 +2275,12 @@ impl WorkbenchApp {
                     let profile = *profile;
                     this.connect_modal = None;
                     this.connect_modal_sub = None;
-                    this.banner = Some(WorkbenchBanner::Info(format!(
+                    this.banner = Some(WorkbenchBanner::Info(tr_fmt!(
                         "연결 프로필 '{}'을(를) 저장했습니다.",
+                        "Saved profile '{}'.",
                         profile.name()
                     )));
-                    if let Some(slot) = this
-                        .profiles
-                        .iter_mut()
-                        .find(|p| p.id() == profile.id())
-                    {
+                    if let Some(slot) = this.profiles.iter_mut().find(|p| p.id() == profile.id()) {
                         *slot = profile.clone();
                     } else {
                         this.profiles.push(profile.clone());
@@ -2229,12 +2296,20 @@ impl WorkbenchApp {
                 ConnectModalEvent::Connected {
                     session,
                     reload_layout,
+                    temporary,
                 } => {
+                    if temporary {
+                        this.temporary_sessions
+                            .insert(session.connection_id().to_owned());
+                    }
                     this.connect_modal = None;
                     this.connect_modal_sub = None;
                     let label = format!("{} / {}", session.profile_name(), session.db_label());
                     this.on_session_connected(*session, window, cx);
-                    this.banner = Some(WorkbenchBanner::Info(format!("{label} 에 연결되었습니다.")));
+                    this.banner = Some(WorkbenchBanner::Info(tr_fmt!(
+                        "{label} 에 연결되었습니다.",
+                        "Connected to {label}."
+                    )));
                     if reload_layout {
                         this.reload_workspace_layout(window, cx);
                     }
@@ -2256,6 +2331,13 @@ impl WorkbenchApp {
         let cid = session.connection_id().to_string();
         let engine = session.engine();
         let profile_id = session.profile_id().map(str::to_owned);
+        if let Some(id) = &profile_id
+            && !self.restoring.contains_key(id)
+        {
+            self.recent.retain(|r| r != id);
+            self.recent.insert(0, id.clone());
+            self.recent.truncate(5);
+        }
         let pg_database = match &session {
             ConnectSession::Postgres { info, .. } => Some(info.database.clone()),
             ConnectSession::Redis { .. } => None,
@@ -2461,8 +2543,7 @@ impl WorkbenchApp {
                             cx,
                         );
                         app.upsert_session(session, cx);
-                        app.banner = Some(WorkbenchBanner::Info(format!(
-                            "데이터베이스를 {label} 로 전환했습니다."
+                        app.banner = Some(WorkbenchBanner::Info(tr_fmt!("데이터베이스를 {label} 로 전환했습니다.", "Switched to {label}."
                         )));
                     }
                     Err(err) => {
@@ -2515,8 +2596,7 @@ impl WorkbenchApp {
                                 });
                                 app.reset_redis_key_tab_titles_for_connection(&connection_id, cx);
                                 let normalized_dbs = normalized_redis_databases(&dbs, actual_db);
-                                let tab_err = format!(
-                                    "db{actual_db} 로 전환되었으나 키 목록 조회(SCAN)에 실패했습니다: {}",
+                                let tab_err = tr_fmt!("db{actual_db} 로 전환되었으나 키 목록 조회(SCAN)에 실패했습니다: {}", "Switched to db{actual_db}, but SCAN failed. {}",
                                     err.message
                                 );
                                 for tab in &app.tabs {
@@ -2666,7 +2746,11 @@ impl WorkbenchApp {
                         }
                         app.sync_sidebar_sessions(cx);
                         app.banner = Some(WorkbenchBanner::Info(
-                            "데이터베이스 스키마 목록을 새로고침했습니다.".into(),
+                            tr!(
+                                "데이터베이스 스키마 목록을 새로고침했습니다.",
+                                "Refreshed database schemas."
+                            )
+                            .into(),
                         ));
                         cx.notify();
                     }
@@ -2727,7 +2811,9 @@ impl WorkbenchApp {
         let cid_bg = connection_id.clone();
         let pat_bg = effective_pattern.clone();
         let task = TokioBridge::spawn(cx, async move {
-            backend.redis_scan(&cid_bg, Some(&pat_bg), Some(0), Some(200)).await
+            backend
+                .redis_scan(&cid_bg, Some(&pat_bg), Some(0), Some(200))
+                .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
@@ -2849,7 +2935,11 @@ impl WorkbenchApp {
         })
         else {
             self.banner = Some(WorkbenchBanner::Warning(
-                "선택한 PostgreSQL 연결이 더 이상 활성 상태가 아닙니다.".into(),
+                tr!(
+                    "선택한 PostgreSQL 연결이 더 이상 활성 상태가 아닙니다.",
+                    "The selected PostgreSQL connection is no longer active."
+                )
+                .into(),
             ));
             cx.notify();
             return;
@@ -2880,8 +2970,9 @@ impl WorkbenchApp {
                         ed.set_db_switching(true, session_gen, cx);
                     }
                 });
-                self.banner = Some(WorkbenchBanner::Info(format!(
-                    "SQL 탭을 '{target_label}' 연결에 다시 연결했습니다. 준비되면 ⌘Enter로 실행하세요."
+                self.banner = Some(WorkbenchBanner::Info(tr_fmt!(
+                    "SQL 탭을 '{target_label}' 연결에 다시 연결했습니다. 준비되면 ⌘Enter로 실행하세요.",
+                    "Reconnected SQL tab to '{target_label}'. Press ⌘Enter when ready."
                 )));
                 cx.notify();
                 return;
@@ -2920,8 +3011,9 @@ impl WorkbenchApp {
                     let res = task.await;
                     let _ = this.update_in(cx, |app, window, cx| match res {
                         Ok(folder) => {
-                            app.banner = Some(WorkbenchBanner::Info(format!(
+                            app.banner = Some(WorkbenchBanner::Info(tr_fmt!(
                                 "폴더 '{}'을(를) 생성했습니다.",
+                                "Created folder '{}'.",
                                 folder.name
                             )));
                             app.reload_workspace_layout(window, cx);
@@ -2948,7 +3040,11 @@ impl WorkbenchApp {
                                 sb.set_layout(layout.folders, layout.profiles, cx);
                             });
                             app.banner = Some(WorkbenchBanner::Info(
-                                "폴더를 삭제했습니다 (하위 연결은 루트로 이동됨).".into(),
+                                tr!(
+                                    "폴더를 삭제했습니다 (하위 연결은 루트로 이동됨).",
+                                    "Removed folder and moved its connections to the root."
+                                )
+                                .into(),
                             ));
                             cx.notify();
                         }
@@ -3109,7 +3205,35 @@ impl WorkbenchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        let target = format!("pg:{connection_id}:{schema}.{table}");
+        self.open_pg_target(
+            connection_id,
+            schema,
+            table,
+            kind,
+            demo_dirty_on_load,
+            vec![],
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_pg_target(
+        &mut self,
+        connection_id: &str,
+        schema: &str,
+        table: &str,
+        kind: &str,
+        demo_dirty_on_load: bool,
+        filters: Vec<crate::backend::PgTableFilterInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let mut target = format!("pg:{connection_id}:{schema}.{table}");
+        if !filters.is_empty() {
+            // A relationship jump must never replace a dirty tab or start an unfiltered query.
+            target.push_str(&format!(":relation:{}", self.next_tab_seq));
+        }
         if let Some(existing) = self
             .tabs
             .iter()
@@ -3160,6 +3284,7 @@ impl WorkbenchApp {
                 demo_dirty_on_load,
                 switching,
                 session_gen,
+                filters,
                 window,
                 cx,
             );
@@ -3177,6 +3302,26 @@ impl WorkbenchApp {
                     error,
                 } => {
                     this.handle_backend_error(Some(&connection_id), error, cx);
+                }
+                PgDataGridEvent::Related {
+                    connection_id,
+                    schema,
+                    table,
+                    filters,
+                } => {
+                    let id = this.open_pg_target(
+                        &connection_id,
+                        &schema,
+                        &table,
+                        "table",
+                        false,
+                        filters,
+                        window,
+                        cx,
+                    );
+                    this.select_tab(&id, cx);
+                    // The source grid leaves the dispatch tree when following a foreign key.
+                    this.focus_active_tab(window, cx);
                 }
                 PgDataGridEvent::OpenInSqlTab { connection_id, sql } => {
                     let tab_id = this.open_pg_sql_tab(&connection_id, window, cx);
@@ -3315,7 +3460,7 @@ impl WorkbenchApp {
                     view.update(cx, |v, cx| v.select_key(k.clone(), window, cx));
                 }
                 if switched_immediately {
-                    existing.title = format!("키 {k}");
+                    existing.title = tr_fmt!("키 {k}", "Key {k}");
                     existing.sidebar_target = Some(format!("redis:{connection_id}:{k}"));
                 }
             }
@@ -3373,9 +3518,11 @@ impl WorkbenchApp {
         let id = self.next_id("redis");
         let backend = self.backend.clone();
         let title = match (&mode, &key) {
-            (RedisViewMode::Console, _) => format!("콘솔 {console_num}"),
-            (RedisViewMode::KeyBrowser, Some(k)) => format!("키 {k}"),
-            (RedisViewMode::KeyBrowser, None) => "Redis 키 브라우저".to_string(),
+            (RedisViewMode::Console, _) => tr_fmt!("콘솔 {console_num}", "Console {console_num}"),
+            (RedisViewMode::KeyBrowser, Some(k)) => tr_fmt!("키 {k}", "Key {k}"),
+            (RedisViewMode::KeyBrowser, None) => {
+                tr!("Redis 키 브라우저", "Redis key browser").to_string()
+            }
         };
         let sidebar_target = key.as_ref().map(|k| format!("redis:{connection_id}:{k}"));
         let switching = self.switching_connections.contains(connection_id);
@@ -3460,7 +3607,7 @@ impl WorkbenchApp {
                     }) {
                         let next_target = Some(format!("redis:{}:{key}", tab.connection_id));
                         if tab.badge == "KEY" {
-                            tab.title = format!("키 {key}");
+                            tab.title = tr_fmt!("키 {key}", "Key {key}");
                         }
                         tab.sidebar_target = next_target.clone();
                         if this.active_tab_id.as_deref() == Some(tab.id.as_str()) {
@@ -3606,9 +3753,8 @@ impl WorkbenchApp {
                             .redis_shared_keys_in_flight_seq
                             .contains_key(&connection_id)
                         {
-                            let needs_sync = this
-                                .redis_shared_keys_needs_sync
-                                .contains(&connection_id);
+                            let needs_sync =
+                                this.redis_shared_keys_needs_sync.contains(&connection_id);
                             let needs_recovery = this.sessions.iter().any(|s| match s {
                                 ConnectSession::Redis {
                                     connection_id: cid,
@@ -3716,7 +3862,8 @@ impl WorkbenchApp {
                                                 let removed =
                                                     prev_len.saturating_sub(sess_keys.len()) as u64;
                                                 if removed > 0 {
-                                                    if should_advance_db_size && info.db_size_known {
+                                                    if should_advance_db_size && info.db_size_known
+                                                    {
                                                         info.db_size =
                                                             info.db_size.saturating_sub(removed);
                                                     }
@@ -3779,7 +3926,201 @@ impl WorkbenchApp {
         id
     }
 
+    fn focus_active_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self
+            .tabs
+            .iter()
+            .find(|tab| Some(&tab.id) == self.active_tab_id.as_ref())
+            .map(|tab| &tab.content)
+        {
+            Some(WorkTabContent::PgData(grid)) => {
+                window.focus(&grid.read(cx).table_state().read(cx).focus_handle(cx), cx)
+            }
+            Some(WorkTabContent::PgSql(editor)) => {
+                editor.update(cx, |ed, cx| ed.focus_editor(window, cx))
+            }
+            _ => window.focus(&self.focus_handle, cx),
+        }
+    }
+
+    fn cycle_tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let (ids, index) = self.cycle.get_or_insert_with(|| {
+            let mut ids: Vec<_> = self
+                .mru
+                .iter()
+                .filter(|id| self.tabs.iter().any(|t| &t.id == *id))
+                .cloned()
+                .collect();
+            for t in &self.tabs {
+                if !ids.contains(&t.id) {
+                    ids.push(t.id.clone());
+                }
+            }
+            if let Some(index) = ids
+                .iter()
+                .position(|id| Some(id) == self.active_tab_id.as_ref())
+            {
+                let active = ids.remove(index);
+                ids.insert(0, active);
+            }
+            (ids, 0)
+        });
+        *index = if reverse {
+            (*index + ids.len() - 1) % ids.len()
+        } else {
+            (*index + 1) % ids.len()
+        };
+        let id = ids[*index].clone();
+        // Keep keyboard dispatch on a stable ancestor while the active tab changes.
+        window.focus(&self.focus_handle, cx);
+        self.show_tab(&id, cx);
+        // Some event sources send a modified Tab without separate flagsChanged events.
+        if !window.modifiers().control {
+            self.finish_cycle(window, cx);
+        }
+    }
+
+    fn render_cycle(&self, cx: &App) -> Option<AnyElement> {
+        let (ids, index) = self.cycle.as_ref()?;
+        let palette = DbGatePalette::for_cx(cx);
+        let start = index.saturating_sub(4).min(ids.len().saturating_sub(9));
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .w(px(410.))
+                        .bg(palette.panel)
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.line)
+                        .p_2()
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(tr!(
+                                    "최근 탭 · Ctrl을 놓아 선택 · Esc 취소",
+                                    "Recent tabs · Release Ctrl to select · Esc to cancel"
+                                )),
+                        )
+                        .children(ids.iter().enumerate().skip(start).take(9).filter_map(
+                            |(i, id)| {
+                                let tab = self.tabs.iter().find(|t| &t.id == id)?;
+                                let label = self
+                                    .sessions
+                                    .iter()
+                                    .find(|s| s.connection_id() == tab.connection_id)
+                                    .map(|s| format!("{} / {}", s.profile_name(), s.db_label()))
+                                    .unwrap_or_default();
+                                Some(
+                                    h_flex()
+                                        .gap_2()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .when(i == *index, |row| {
+                                            row.bg(palette.control).text_color(palette.accent_blue)
+                                        })
+                                        .child(div().truncate().flex_1().child(tab.title.clone()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(palette.text_muted)
+                                                .child(label),
+                                        ),
+                                )
+                            },
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn cancel_cycle(&mut self, cx: &mut Context<Self>) {
+        if let Some((ids, _)) = self.cycle.take()
+            && let Some(original) = ids.first()
+            && self.tabs.iter().any(|t| &t.id == original)
+        {
+            self.select_tab(original, cx);
+        }
+    }
+
+    fn finish_cycle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cycle.take().is_none() {
+            return;
+        }
+        if let Some(id) = self.active_tab_id.clone() {
+            self.select_tab(&id, cx);
+            self.focus_active_tab(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn disarm_quit(&mut self, cx: &mut Context<Self>) {
+        self.q_down = false;
+        if self.quit_armed.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn arm_quit(&mut self, held: bool, cx: &mut Context<Self>) {
+        if held {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .quit_armed
+            .is_some_and(|armed| armed.elapsed() < Duration::from_millis(1500))
+        {
+            self.disarm_quit(cx);
+            self.request_quit(cx);
+            return;
+        }
+        self.quit_armed = Some(now);
+        self.q_down = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.quit_armed == Some(now) && app.q_down {
+                    app.disarm_quit(cx);
+                    app.request_quit(cx);
+                }
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.quit_armed == Some(now) {
+                    app.disarm_quit(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn select_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        self.cycle = None;
+        self.mru
+            .retain(|id| id != tab_id && self.tabs.iter().any(|t| &t.id == id));
+        self.mru.insert(0, tab_id.to_owned());
+        self.show_tab(tab_id, cx);
+    }
+
+    fn show_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
         self.active_tab_id = Some(tab_id.to_string());
         let target = self
             .tabs
@@ -3796,6 +4137,7 @@ impl WorkbenchApp {
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
+        self.cycle = None;
         let removed = self.tabs.remove(pos);
         if self.active_tab_id.as_deref() == Some(tab_id) {
             let next_id = self
@@ -3841,8 +4183,11 @@ impl WorkbenchApp {
         cx.notify();
         let backend = self.backend.clone();
         let pid_bg = profile_id.clone();
+        let database = self.restoring.get(&profile_id).cloned();
         let task = TokioBridge::spawn(cx, async move {
-            backend.connect_saved_connection(&pid_bg, None, None).await
+            backend
+                .connect_saved_connection(&pid_bg, None, database.as_deref())
+                .await
         });
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
@@ -3854,13 +4199,43 @@ impl WorkbenchApp {
                         app.sidebar.update(cx, |sb, cx| {
                             sb.set_profile_error(&profile_id, None, cx);
                         });
-                        let label =
-                            format!("{} / {}", session.profile_name(), session.db_label());
+                        let label = format!("{} / {}", session.profile_name(), session.db_label());
+                        let previous = app.active_tab_id.clone();
                         app.on_session_connected(session, window, cx);
-                        app.banner =
-                            Some(WorkbenchBanner::Info(format!("{label} 에 연결되었습니다.")));
+                        if app.restoring.remove(&profile_id).is_some() {
+                            if app.workspace.active.as_ref() != Some(&profile_id)
+                                && let Some(id) = previous
+                            {
+                                app.select_tab(&id, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        app.banner = Some(WorkbenchBanner::Info(tr_fmt!(
+                            "{label} 에 연결되었습니다.",
+                            "Connected to {label}."
+                        )));
                     }
                     Err(err) => {
+                        use dbgate_core::ErrorKind::*;
+                        let prompt = matches!(err.kind, Auth | SshAuth)
+                            || (matches!(err.kind, Validation | TlsCertificate)
+                                && ["비밀번호", "암호", "password", "passphrase"]
+                                    .iter()
+                                    .any(|word| err.message.to_lowercase().contains(word)));
+                        let restoring = app.restoring.remove(&profile_id).is_some();
+                        if !restoring
+                            && prompt
+                            && app.connect_modal.is_none()
+                            && app.pending_guard.is_none()
+                            && let Some(profile) =
+                                app.profiles.iter().find(|p| p.id() == profile_id).cloned()
+                        {
+                            app.banner = None;
+                            let modal = app.open_edit_profile_modal(profile, window, cx);
+                            modal.update(cx, |m, cx| m.prompt_credentials(err, window, cx));
+                            return;
+                        }
                         app.profile_errors
                             .insert(profile_id.clone(), err.message.clone());
                         app.sidebar.update(cx, |sb, cx| {
@@ -3897,8 +4272,44 @@ impl WorkbenchApp {
         }
     }
 
-    fn toggle_locale(&mut self, cx: &mut Context<Self>) {
+    fn toggle_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.lang_en = !self.lang_en;
+        crate::locale::set_english(self.lang_en);
+        if matches!(self.banner, Some(WorkbenchBanner::Info(_))) {
+            self.banner = None;
+        }
+        self.finder_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr!(
+                    "테이블, 뷰, Redis 키 이름으로 빠르게 이동...",
+                    "Find a table, view or Redis key..."
+                ),
+                window,
+                cx,
+            )
+        });
+        self.sidebar.update(cx, |s, cx| s.localize(window, cx));
+        for tab in &mut self.tabs {
+            match &tab.content {
+                WorkTabContent::PgData(v) => v.update(cx, |s, cx| s.localize(window, cx)),
+                WorkTabContent::Redis(v) => {
+                    v.update(cx, |s, cx| s.localize(window, cx));
+                    if tab.badge == "KEY" {
+                        tab.title = v
+                            .read(cx)
+                            .selected_key()
+                            .map(|k| tr_fmt!("키 {k}", "Key {k}"))
+                            .unwrap_or_else(|| {
+                                tr!("Redis 키 브라우저", "Redis key browser").into()
+                            });
+                    } else if let Some((_, n)) = tab.title.rsplit_once(' ') {
+                        tab.title = tr_fmt!("콘솔 {n}", "Console {n}");
+                    }
+                }
+                WorkTabContent::PgSql(v) => v.update(cx, |s, cx| s.localize(window, cx)),
+            }
+        }
+        cx.refresh_windows();
         cx.notify();
     }
 
@@ -4055,9 +4466,7 @@ impl WorkbenchApp {
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(div().text_color(palette.text).child("DbGate"))
-                                        .child(
-                                            div().text_color(palette.brand_suffix).child(".rs"),
-                                        ),
+                                        .child(div().text_color(palette.brand_suffix).child(".rs")),
                                 )
                                 .child(
                                     div()
@@ -4072,6 +4481,13 @@ impl WorkbenchApp {
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .text_size(px(11.))
                                         .text_color(palette.text_muted)
+                                        .id("native-releases")
+                                        .cursor_pointer()
+                                        .on_click(|_, _, cx| {
+                                            cx.open_url(
+                                                "https://github.com/INT31302/dbgate-rust/releases",
+                                            )
+                                        })
                                         .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
                                 )
                                 .when(is_mock, |row| {
@@ -4126,7 +4542,7 @@ impl WorkbenchApp {
                                 .child(if lang_en {
                                     "Find table or key"
                                 } else {
-                                    "테이블·키 찾기"
+                                    tr!("테이블·키 찾기", "Find table or key")
                                 }),
                         )
                         .child(
@@ -4157,7 +4573,11 @@ impl WorkbenchApp {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(0xa8d3ff))
                                 .hover(|s| s.bg(palette.control).text_color(palette.text))
-                                .child(if lang_en { "+ New" } else { "+ 새 연결" })
+                                .child(if lang_en {
+                                    "+ New"
+                                } else {
+                                    tr!("+ 새 연결", "+ New connection")
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
@@ -4186,10 +4606,9 @@ impl WorkbenchApp {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
                                         .when(self.font_delta > -3, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(palette.control).text_color(palette.text)
-                                                })
+                                            d.cursor_pointer().hover(|s| {
+                                                s.bg(palette.control).text_color(palette.text)
+                                            })
                                         })
                                         .when(self.font_delta <= -3, |d| d.opacity(0.38))
                                         .child("A-")
@@ -4241,10 +4660,9 @@ impl WorkbenchApp {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_muted)
                                         .when(self.font_delta < 9, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(palette.control).text_color(palette.text)
-                                                })
+                                            d.cursor_pointer().hover(|s| {
+                                                s.bg(palette.control).text_color(palette.text)
+                                            })
                                         })
                                         .when(self.font_delta >= 9, |d| d.opacity(0.38))
                                         .child("A+")
@@ -4273,8 +4691,8 @@ impl WorkbenchApp {
                                 .child(if lang_en { "한국어" } else { "EN" })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toggle_locale(cx);
+                                    cx.listener(|this, _, window, cx| {
+                                        this.toggle_locale(window, cx);
                                     }),
                                 ),
                         ),
@@ -4297,7 +4715,7 @@ impl WorkbenchApp {
                 palette.dirty_bg,
                 palette.dirty_fg,
                 palette.dirty_border,
-                Some("주의".to_string()),
+                Some(tr!("주의", "Warning").to_string()),
                 text,
             ),
             WorkbenchBanner::Info(text) => (
@@ -4338,13 +4756,7 @@ impl WorkbenchApp {
                                     .child(tag),
                             )
                         })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(fg)
-                                .truncate()
-                                .child(msg),
-                        ),
+                        .child(div().text_xs().text_color(fg).truncate().child(msg)),
                 )
                 .child(
                     Button::new("dismiss-banner")
@@ -4370,11 +4782,7 @@ impl WorkbenchApp {
             .as_deref()
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
             .map(|t| t.connection_id.clone())
-            .or_else(|| {
-                self.sessions
-                    .first()
-                    .map(|s| s.connection_id().to_string())
-            })
+            .or_else(|| self.sessions.first().map(|s| s.connection_id().to_string()))
             .or_else(|| self.tabs.first().map(|t| t.connection_id.clone()));
 
         let multiple = self.sessions.len() > 1;
@@ -4399,9 +4807,10 @@ impl WorkbenchApp {
                 let is_active = active_conn_id.as_deref() == Some(&cid);
                 let accent: Hsla = rgb(sess.accent_hex()).into();
                 let tab_count = self.tabs.iter().filter(|t| t.connection_id == cid).count();
-                let group_dirty = self.tabs.iter().any(|t| {
-                    t.connection_id == cid && Self::tab_dirty_summary(t, cx).is_some()
-                });
+                let group_dirty = self
+                    .tabs
+                    .iter()
+                    .any(|t| t.connection_id == cid && Self::tab_dirty_summary(t, cx).is_some());
                 let cid_click = cid.clone();
                 let engine = sess.engine();
 
@@ -4419,13 +4828,7 @@ impl WorkbenchApp {
                                 Hsla::transparent_black()
                             })
                             .when(is_active, |r| r.border_t_2().border_color(accent))
-                            .hover(|s| {
-                                if is_active {
-                                    s
-                                } else {
-                                    s.bg(rgb(0x1c242d))
-                                }
-                            })
+                            .hover(|s| if is_active { s } else { s.bg(rgb(0x1c242d)) })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
@@ -4456,7 +4859,7 @@ impl WorkbenchApp {
                             div()
                                 .text_size(px(11.))
                                 .text_color(palette.prod_fg)
-                                .child("⚠ 운영"),
+                                .child(tr!("⚠ 운영", "⚠ Production")),
                         )
                     })
                     .when(sess.reconnect_required(), |row| {
@@ -4469,7 +4872,7 @@ impl WorkbenchApp {
                                 .text_color(palette.dirty_fg)
                                 .text_size(px(9.5))
                                 .font_weight(FontWeight::BOLD)
-                                .child("재연결 필요"),
+                                .child(tr!("재연결 필요", "Reconnect required")),
                         )
                     })
                     .when(sess.ssh_tunnel(), |row| {
@@ -4493,7 +4896,12 @@ impl WorkbenchApp {
                             .text_color(accent)
                             .child(sess.profile_name().to_string()),
                     )
-                    .child(div().text_size(px(12.)).text_color(rgb(0x798797)).child("/"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(0x798797))
+                            .child("/"),
+                    )
                     .child(
                         div()
                             .text_size(px(12.))
@@ -4508,11 +4916,15 @@ impl WorkbenchApp {
                             .child(tab_count.to_string()),
                     )
                     .when(!is_active && group_dirty, |row| {
-                        row.child(div().text_size(px(10.)).text_color(palette.dirty_fg).child("●"))
+                        row.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(palette.dirty_fg)
+                                .child("●"),
+                        )
                     })
             }));
 
-        // Show only tabs belonging to the currently active connection group (matching WorkbenchShell.svelte)
         let visible_tabs: Vec<&WorkTab> = if let Some(ref active_cid) = active_conn_id {
             let group_tabs: Vec<&WorkTab> = self
                 .tabs
@@ -4575,7 +4987,7 @@ impl WorkbenchApp {
                 let badge_style: Option<(&'static str, Hsla, Hsla)> = match tab.badge {
                     "T" => Some(("T", rgb(0x21344a).into(), rgb(0x8cc7ff).into())),
                     "V" => Some(("V", rgb(0x36294a).into(), rgb(0xc8a2ff).into())),
-                    "KEY" => Some(("키", rgb(0x20392c).into(), rgb(0x8ae5c1).into())),
+                    "KEY" => Some((tr!("키", "Key"), rgb(0x20392c).into(), rgb(0x8ae5c1).into())),
                     _ => None,
                 };
                 let tid_sel = tab.id.clone();
@@ -4605,13 +5017,7 @@ impl WorkbenchApp {
                     .when(!is_active && is_tab_disconnected, |row| {
                         row.border_b_2().border_color(palette.dirty_border)
                     })
-                    .hover(|s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.bg(palette.panel)
-                        }
-                    })
+                    .hover(|s| if is_active { s } else { s.bg(palette.panel) })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -4649,7 +5055,12 @@ impl WorkbenchApp {
                             .child(tab.title.clone()),
                     )
                     .when(dirty_count > 0, |row| {
-                        row.child(div().text_size(px(10.)).text_color(palette.dirty_fg).child("●"))
+                        row.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(palette.dirty_fg)
+                                .child("●"),
+                        )
                     })
                     .when(is_tab_disconnected, |row| {
                         row.child(
@@ -4709,8 +5120,14 @@ impl WorkbenchApp {
         let lang_en = self.lang_en;
 
         if !has_sessions && !self.profiles.is_empty() {
-            // Exact SavedConnections.svelte center list
             let any_connecting = !self.connecting_profiles.is_empty();
+            let mut ordered = self.profiles.iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|profile| {
+                self.recent
+                    .iter()
+                    .position(|id| id == profile.id())
+                    .unwrap_or(usize::MAX)
+            });
             return v_flex()
                 .size_full()
                 .items_center()
@@ -4727,11 +5144,15 @@ impl WorkbenchApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text)
                                 .child(if any_connecting {
-                                    if lang_en { "Connecting…" } else { "연결 중…" }
+                                    if lang_en {
+                                        "Connecting…"
+                                    } else {
+                                        tr!("연결 중…", "Connecting…")
+                                    }
                                 } else if lang_en {
                                     "Saved Connections"
                                 } else {
-                                    "저장된 연결"
+                                    tr!("저장된 연결", "Saved connections")
                                 }),
                         )
                         .child(
@@ -4741,7 +5162,7 @@ impl WorkbenchApp {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .child(v_flex().children(self.profiles.iter().map(|profile| {
+                                .child(v_flex().children(ordered.into_iter().map(|profile| {
                                     let pid = profile.id().to_string();
                                     let is_connecting = self.connecting_profiles.contains(&pid);
                                     let err = self.profile_errors.get(&pid).cloned();
@@ -4779,8 +5200,7 @@ impl WorkbenchApp {
                                         .border_b_1()
                                         .border_color(rgb(0x303b47))
                                         .when(!is_connecting, |row| {
-                                            row.cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0x202a35)))
+                                            row.cursor_pointer().hover(|s| s.bg(rgb(0x202a35)))
                                         })
                                         .when(is_connecting, |row| row.opacity(0.65))
                                         .on_mouse_down(
@@ -4796,6 +5216,14 @@ impl WorkbenchApp {
                                             }),
                                         )
                                         .child(engine_icon(profile.engine(), 18.))
+                                        .when(self.recent.contains(&pid), |r| {
+                                            r.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child(tr!("최근", "Recent")),
+                                            )
+                                        })
                                         .child(
                                             v_flex()
                                                 .flex_1()
@@ -4836,7 +5264,7 @@ impl WorkbenchApp {
                                                     .child(if lang_en {
                                                         "⚠ Prod"
                                                     } else {
-                                                        "⚠ 운영"
+                                                        tr!("⚠ 운영", "⚠ Production")
                                                     }),
                                             )
                                         })
@@ -4848,12 +5276,12 @@ impl WorkbenchApp {
                                                     if lang_en {
                                                         "Connecting…"
                                                     } else {
-                                                        "연결 중…"
+                                                        tr!("연결 중…", "Connecting…")
                                                     }
                                                 } else if lang_en {
                                                     "Connect"
                                                 } else {
-                                                    "연결"
+                                                    tr!("연결", "Connect")
                                                 }),
                                         )
                                 }))),
@@ -4877,7 +5305,10 @@ impl WorkbenchApp {
                         .child(if lang_en {
                             "Connect to PostgreSQL or Redis"
                         } else {
-                            "PostgreSQL 또는 Redis 서버에 연결"
+                            tr!(
+                                "PostgreSQL 또는 Redis 서버에 연결",
+                                "Connect to PostgreSQL or Redis"
+                            )
                         }),
                 )
                 .child(
@@ -4887,7 +5318,10 @@ impl WorkbenchApp {
                         .child(if lang_en {
                             "Saved connection profiles sync with macOS Keychain."
                         } else {
-                            "저장된 연결 프로필은 macOS 키체인과 연동됩니다."
+                            tr!(
+                                "저장된 연결 프로필은 macOS 키체인과 연동됩니다.",
+                                "Saved profiles use macOS Keychain."
+                            )
                         }),
                 )
                 .child(
@@ -4895,7 +5329,7 @@ impl WorkbenchApp {
                         .label(if lang_en {
                             "+ New Connection (⌘N)"
                         } else {
-                            "+ 새 연결 (⌘N)"
+                            tr!("+ 새 연결 (⌘N)", "+ New connection (⌘N)")
                         })
                         .small()
                         .primary()
@@ -4906,7 +5340,6 @@ impl WorkbenchApp {
                 .into_any_element();
         }
 
-        // Connected sessions exist, no open work tab — exact empty-workspace from WorkbenchShell.svelte
         v_flex()
             .size_full()
             .items_center()
@@ -4921,7 +5354,7 @@ impl WorkbenchApp {
                     .child(if lang_en {
                         "No open work tabs"
                     } else {
-                        "열린 작업 탭이 없습니다"
+                        tr!("열린 작업 탭이 없습니다", "No open tabs")
                     }),
             )
             .child(
@@ -4933,7 +5366,7 @@ impl WorkbenchApp {
                     .child(if lang_en {
                         "Choose an item from Quick Find above or open a new tab below."
                     } else {
-                        "상단의 테이블·키 찾기에서 작업할 항목을 선택하거나 아래에서 새 탭을 열 수 있습니다."
+                        tr!("상단의 테이블·키 찾기에서 작업할 항목을 선택하거나 아래에서 새 탭을 열 수 있습니다.", "Find a table or key above, or open a new tab below.")
                     }),
             )
             .child(
@@ -4957,7 +5390,7 @@ impl WorkbenchApp {
                         let label = if is_pg {
                             format!("+ SQL ({target})")
                         } else {
-                            format!("+ 콘솔 ({target})")
+                            tr_fmt!("+ 콘솔 ({target})", "+ Console ({target})")
                         };
                         div()
                             .id(SharedString::from(format!("empty-open-{cid}")))
@@ -5131,7 +5564,7 @@ impl WorkbenchApp {
                                                     div()
                                                         .text_color(palette.prod_fg)
                                                         .text_size(px(11.))
-                                                        .child("⚠ 운영"),
+                                                        .child(tr!("⚠ 운영", "⚠ Production")),
                                                 )
                                             })
                                             .when_some(accent_hex, |row, hex| {
@@ -5162,44 +5595,49 @@ impl WorkbenchApp {
         let palette = DbGatePalette::for_cx(cx);
         let (title, lead, proceed_label) = match &prompt.action {
             PendingGuardAction::CloseTab { .. } => (
-                "저장하지 않은 변경 사항이 있습니다",
-                format!(
+                tr!("저장하지 않은 변경 사항이 있습니다", "Unsaved changes"),
+                tr_fmt!(
                     "이 탭에 아직 저장되지 않은 {}건의 변경 사항이 있습니다. 저장하지 않고 탭을 닫으시겠습니까?",
+                    "This tab has {} unsaved changes. Close without saving?",
                     prompt.dirty_count
                 ),
-                "저장하지 않고 탭 닫기",
+                tr!("저장하지 않고 탭 닫기", "Close without saving"),
             ),
             PendingGuardAction::Disconnect { .. } => (
-                "저장하지 않은 변경 사항이 있습니다",
-                format!(
+                tr!("저장하지 않은 변경 사항이 있습니다", "Unsaved changes"),
+                tr_fmt!(
                     "이 연결의 열린 탭에 저장되지 않은 {}건의 변경 사항이 있습니다. 저장하지 않고 연결을 해제하시겠습니까?",
+                    "Open tabs on this connection have {} unsaved changes. Disconnect without saving?",
                     prompt.dirty_count
                 ),
-                "저장하지 않고 연결 해제",
+                tr!("저장하지 않고 연결 해제", "Disconnect without saving"),
             ),
             PendingGuardAction::SwitchDatabase { database, .. } => (
-                "저장하지 않은 변경 사항이 있습니다",
-                format!(
+                tr!("저장하지 않은 변경 사항이 있습니다", "Unsaved changes"),
+                tr_fmt!(
                     "데이터베이스를 '{database}'(으)로 전환하면 저장되지 않은 {}건의 변경 사항이 사라집니다. 계속하시겠습니까?",
+                    "Switching to '{database}' will discard {} unsaved changes. Continue?",
                     prompt.dirty_count
                 ),
-                "저장하지 않고 DB 전환",
+                tr!("저장하지 않고 DB 전환", "Switch without saving"),
             ),
             PendingGuardAction::ExecuteRedisConsole { .. } => (
-                "저장하지 않은 변경 사항이 있습니다",
-                format!(
+                tr!("저장하지 않은 변경 사항이 있습니다", "Unsaved changes"),
+                tr_fmt!(
                     "이 Redis 콘솔 명령은 DB를 변경할 수 있으며, 실행 시 저장되지 않은 {}건의 초안이 사라질 수 있습니다. 계속 실행하시겠습니까?",
+                    "This command may change the database and discard {} drafts. Run it anyway?",
                     prompt.dirty_count
                 ),
-                "초안 무시하고 콘솔 실행",
+                tr!("초안 무시하고 콘솔 실행", "Discard drafts and run"),
             ),
             PendingGuardAction::Quit => (
-                "저장하지 않은 변경 사항이 있습니다",
-                format!(
+                tr!("저장하지 않은 변경 사항이 있습니다", "Unsaved changes"),
+                tr_fmt!(
                     "열린 탭에 아직 적용되지 않은 {}건의 편집 내용이 있습니다. 저장하지 않고 DbGate.rs를 종료하시겠습니까?",
+                    "You have {} pending edits in open tabs. Quit DbGate.rs without saving?",
                     prompt.dirty_count
                 ),
-                "저장하지 않고 종료",
+                tr!("저장하지 않고 종료", "Quit without saving"),
             ),
         };
 
@@ -5268,7 +5706,7 @@ impl WorkbenchApp {
                                 .pt_1()
                                 .child(
                                     Button::new("guard-cancel-btn")
-                                        .label("취소")
+                                        .label(tr!("취소", "Cancel"))
                                         .small()
                                         .ghost()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -5335,7 +5773,7 @@ impl WorkbenchApp {
                                         .text_sm()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.text)
-                                        .child("연결 프로필을 삭제하시겠습니까?"),
+                                        .child(tr!("연결 프로필을 삭제하시겠습니까?", "Delete connection profile?")),
                                 )
                                 .when(profile.is_production, |row| {
                                     row.child(
@@ -5347,7 +5785,7 @@ impl WorkbenchApp {
                                             .text_color(palette.prod_fg)
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::BOLD)
-                                            .child("▲ 운영 프로필"),
+                                            .child(tr!("▲ 운영 프로필", "▲ Production profile")),
                                     )
                                 }),
                         )
@@ -5377,7 +5815,7 @@ impl WorkbenchApp {
                             div()
                                 .text_xs()
                                 .text_color(palette.text_secondary)
-                                .child("이 프로필과 macOS 키체인에 저장된 비밀번호·SSH 암호문·클라이언트 키 암호 등 모든 자격 증명도 함께 영구 삭제됩니다."),
+                                .child(tr!("이 프로필과 macOS 키체인에 저장된 비밀번호·SSH 암호문·클라이언트 키 암호 등 모든 자격 증명도 함께 영구 삭제됩니다.", "This permanently deletes the profile and all associated macOS Keychain credentials.")),
                         )
                         .child(
                             h_flex()
@@ -5386,7 +5824,7 @@ impl WorkbenchApp {
                                 .pt_1()
                                 .child(
                                     Button::new("delete-profile-cancel-btn")
-                                        .label("취소")
+                                        .label(tr!("취소", "Cancel"))
                                         .small()
                                         .ghost()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -5395,7 +5833,7 @@ impl WorkbenchApp {
                                 )
                                 .child(
                                     Button::new("delete-profile-confirm-btn")
-                                        .label("프로필 및 키체인 자격 증명 삭제")
+                                        .label(tr!("프로필 및 키체인 자격 증명 삭제", "Delete profile and credentials"))
                                         .small()
                                         .primary()
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -5437,10 +5875,76 @@ impl Render for WorkbenchApp {
             .bg(palette.canvas)
             .text_color(palette.text)
             .text_size(px(13.))
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.finish_cycle(window, cx);
+            }))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                if event.keystroke.key == "tab" && !window.modifiers().control {
+                    this.finish_cycle(window, cx);
+                }
+                if event.keystroke.key == "q" {
+                    this.q_down = false;
+                }
+            }))
+            .on_modifiers_changed(
+                cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
+                    if !event.modifiers.control {
+                        this.finish_cycle(window, cx);
+                    }
+                    if !event.modifiers.platform {
+                        this.q_down = false;
+                    }
+                }),
+            )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                let key = event.keystroke.key.as_str();
+                if key != "q" {
+                    this.disarm_quit(cx);
+                }
+                if key == "escape" && this.cycle.is_some() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.cancel_cycle(cx);
+                    this.focus_active_tab(window, cx);
+                    return;
+                }
+                if key != "tab" || !mods.control {
+                    this.finish_cycle(window, cx);
+                }
+                if mods.control
+                    && !mods.platform
+                    && !mods.alt
+                    && key == "tab"
+                    && this.pending_guard.is_none()
+                    && this.connect_modal.is_none()
+                    && this.pending_delete_profile.is_none()
+                    && !this.finder_open
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.cycle_tab(mods.shift, window, cx);
+                    return;
+                }
                 let cmd = event.keystroke.modifiers.platform
                     && !event.keystroke.modifiers.control
                     && !event.keystroke.modifiers.alt;
+                if this.connect_modal.is_none()
+                    && this.pending_guard.is_none()
+                    && !this.finder_open
+                    && this.pending_delete_profile.is_none()
+                    && !this.sidebar.read(cx).editing_input(window, cx)
+                    && let Some(WorkTabContent::PgData(grid)) = this
+                        .tabs
+                        .iter()
+                        .find(|tab| Some(&tab.id) == this.active_tab_id.as_ref())
+                        .map(|tab| &tab.content)
+                    && grid.update(cx, |grid, cx| grid.handle_shortcut(event, window, cx))
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
                 if event.keystroke.key == "escape" {
                     if this.pending_guard.is_some() {
                         cx.stop_propagation();
@@ -5462,9 +5966,9 @@ impl Render for WorkbenchApp {
                             cx.notify();
                         }
                     } else if this.finder_open {
-                        let ime_composing = this
-                            .finder_input
-                            .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
+                        let ime_composing = this.finder_input.update(cx, |input, cx| {
+                            input.marked_text_range(window, cx).is_some()
+                        });
                         if !ime_composing {
                             cx.stop_propagation();
                             window.prevent_default();
@@ -5500,7 +6004,7 @@ impl Render for WorkbenchApp {
                 } else if cmd && event.keystroke.key == "q" {
                     cx.stop_propagation();
                     window.prevent_default();
-                    this.request_quit(cx);
+                    this.arm_quit(event.is_held, cx);
                 } else if cmd
                     && !event.keystroke.modifiers.shift
                     && event.keystroke.key == "r"
@@ -5522,6 +6026,19 @@ impl Render for WorkbenchApp {
                 }
             }))
             .child(self.render_title_bar(cx))
+            .when(self.quit_armed.is_some(), |root| {
+                root.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(palette.dirty_bg)
+                        .text_color(palette.dirty_fg)
+                        .child(tr!(
+                            "종료하려면 ⌘Q를 한 번 더 누르거나 1초 동안 길게 누르세요.",
+                            "Press ⌘Q again or hold for one second to quit."
+                        )),
+                )
+            })
             .when_some(self.render_banner(cx), |root, banner| root.child(banner))
             .child(
                 div().flex_1().min_h_0().w_full().child(
@@ -5544,6 +6061,7 @@ impl Render for WorkbenchApp {
                         ),
                 ),
             )
+            .when_some(self.render_cycle(cx), |root, cycle| root.child(cycle))
             .when(self.finder_open, |root| {
                 root.child(self.render_finder_overlay(cx))
             })
@@ -5564,11 +6082,10 @@ mod tests {
     use crate::backend::mock::MockBackend;
     use crate::backend::{
         BackendResult, ConnectInput, ConnectSecretsOverride, ConnectSession, DbGateBackend,
-        PgApplyResult, PgDdl, PgQueryResult, PgTableChangesInput, PgTableData,
-        PgTableQueryOptions, ProfileAppearance, RedisCommandOutput, RedisKeyDetail,
-        RedisKeyMutationInput, RedisScanPage, RefreshResponse, ReorderConnectionsInput,
-        SaveConnectionInput, SaveFolderInput, SavedFolder, SavedProfile, TestConnectionResponse,
-        WorkspaceLayout,
+        PgApplyResult, PgDdl, PgQueryResult, PgTableChangesInput, PgTableData, PgTableQueryOptions,
+        ProfileAppearance, RedisCommandOutput, RedisKeyDetail, RedisKeyMutationInput,
+        RedisScanPage, RefreshResponse, ReorderConnectionsInput, SaveConnectionInput,
+        SaveFolderInput, SavedFolder, SavedProfile, TestConnectionResponse, WorkspaceLayout,
     };
     use crate::tokio_bridge::TokioBridge;
     use std::sync::Arc;
@@ -5625,7 +6142,9 @@ mod tests {
             profile_id: &str,
             appearance: ProfileAppearance,
         ) -> BackendResult<()> {
-            self.inner.set_profile_appearance(profile_id, appearance).await
+            self.inner
+                .set_profile_appearance(profile_id, appearance)
+                .await
         }
 
         async fn connect(
@@ -5706,7 +6225,9 @@ mod tests {
             connection_id: &str,
             changes: PgTableChangesInput,
         ) -> BackendResult<PgApplyResult> {
-            self.inner.pg_apply_table_changes(connection_id, changes).await
+            self.inner
+                .pg_apply_table_changes(connection_id, changes)
+                .await
         }
 
         async fn redis_scan(
@@ -5721,11 +6242,7 @@ mod tests {
                 .await
         }
 
-        async fn redis_get(
-            &self,
-            connection_id: &str,
-            key: &str,
-        ) -> BackendResult<RedisKeyDetail> {
+        async fn redis_get(&self, connection_id: &str, key: &str) -> BackendResult<RedisKeyDetail> {
             self.inner.redis_get(connection_id, key).await
         }
 
@@ -5775,7 +6292,8 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline {
+        while vcx.update(|_, cx| wb.read(cx).redis_views().is_empty()) && Instant::now() < deadline
+        {
             vcx.run_until_parked();
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -5806,7 +6324,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(entered.load(Ordering::SeqCst));
-            assert!(vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis")));
+            assert!(
+                vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis"))
+            );
 
             // Remove the executing console tab mid-flight and drop every local strong reference
             // so weak_console genuinely expires before the delayed SELECT 1 completes.

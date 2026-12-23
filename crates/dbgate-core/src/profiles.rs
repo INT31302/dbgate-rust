@@ -2257,9 +2257,7 @@ pub fn resolve_profiles_file_path_from_dir(app_data_dir: Option<PathBuf>) -> Res
     Ok(dir.join("connections.json"))
 }
 
-/// Returns the default platform application data directory matching Tauri's `app_data_dir()`
-/// for `DEFAULT_APP_IDENTIFIER` (`org.dbgate.postgres`), so non-Tauri frontends share the
-/// exact same `connections.json` file.
+/// Keep the original bundle identifier so existing profiles and the vault stay accessible.
 pub fn default_app_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -3263,7 +3261,7 @@ mod tests {
             let client_key = std::env::var("DBGATE_TEST_CLIENT_KEY").ok();
             let client_key_pass = std::env::var("DBGATE_TEST_CLIENT_KEY_PASS").ok();
 
-            let service = format!("org.dbgate.tauri.live-test.{}", std::process::id());
+            let service = format!("org.dbgate.gpui.live-test.{}", std::process::id());
             let (dir, file) = temp_profiles_path("live-kc");
             let vault = VaultManager::new_system_with_service(service);
             let store = ProfileStore::with_vault_manager(vault.clone());

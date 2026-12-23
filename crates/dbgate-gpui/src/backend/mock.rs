@@ -2572,7 +2572,20 @@ impl DbGateBackend for MockBackend {
             primary_key_columns: store.primary_key_columns.clone(),
             read_only_reason: store.read_only_reason.clone(),
             columns: store.columns.clone(),
-            foreign_keys: vec![],
+            foreign_keys: match (schema,table) {
+                ("public","orders") | ("public","customers")=>{
+                    let incoming=table=="customers";
+                    vec![PgForeignKeyLink {
+                        constraint_name:"orders_customer_id_fkey".into(),
+                        direction:if incoming {PgForeignKeyDirection::Incoming} else {PgForeignKeyDirection::Outgoing},
+                        local_columns:vec![if incoming {"id"} else {"customer_id"}.into()],
+                        target_schema:"public".into(),
+                        target_table:if incoming {"orders"} else {"customers"}.into(),
+                        target_columns:vec![if incoming {"customer_id"} else {"id"}.into()],
+                    }]
+                }
+                _=>Vec::new()
+            },
             rows: paged_rows,
             limit: effective_limit,
             offset,

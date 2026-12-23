@@ -27,7 +27,7 @@ pub(crate) struct SessionMeta {
 /// Production live backend wrapping [`dbgate_core::DbGateService`].
 ///
 /// Uses real PostgreSQL (`tokio-postgres` + TLS/mTLS + SSH tunneling), real Redis (`redis::aio`
-/// + TLS + SSH tunneling), real `connections.json`, and macOS Keychain (`"org.dbgate.tauri"`).
+/// + TLS + SSH tunneling), real `connections.json`, and the macOS Keychain.
 pub struct CoreBackend {
     service: DbGateService,
     session_meta: RwLock<HashMap<String, SessionMeta>>,
@@ -551,6 +551,15 @@ pub(crate) fn convert_redis_command_result(
 
 #[async_trait]
 impl DbGateBackend for CoreBackend {
+    fn workspace_path(&self) -> Option<PathBuf> {
+        Some(
+            self.service
+                .resolve_profiles_path()
+                .ok()?
+                .with_file_name("gpui-workspace.json"),
+        )
+    }
+
     fn appearance_load_warning(&self) -> Option<String> {
         self.appearance_load_error.clone()
     }

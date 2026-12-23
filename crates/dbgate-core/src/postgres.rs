@@ -306,7 +306,7 @@ fn parse_uri(
     uri: &str,
     tunnel_local_port: Option<u16>,
 ) -> Result<ConnectionSpec, CommandError> {
-    // Never forward parser diagnostics that may contain credentials to the webview.
+    // Never forward parser diagnostics that may contain credentials to the UI.
     let invalid = "호스트와 사용자가 포함된 PostgreSQL 연결 문자열을 입력하세요.";
     let url = Url::parse(uri).map_err(|_| CommandError::validation(invalid, true))?;
     let host = match url.host_str() {
@@ -3288,19 +3288,19 @@ mod tests {
             // 6. Table with spaces, Korean, NULL, large ints, view, truncation, SQL recovery
             tls_db
                 .execute(
-                    r#"DROP SCHEMA IF EXISTS dbgate_tauri_test CASCADE;
-                       CREATE SCHEMA dbgate_tauri_test;
-                       CREATE TABLE dbgate_tauri_test."order items" (
+                    r#"DROP SCHEMA IF EXISTS dbgate_core_relations_test CASCADE;
+                       CREATE SCHEMA dbgate_core_relations_test;
+                       CREATE TABLE dbgate_core_relations_test."order items" (
                          id int PRIMARY KEY,
                          label text,
                          big_id bigint,
                          huge_num numeric
                        );
-                       INSERT INTO dbgate_tauri_test."order items" VALUES
+                       INSERT INTO dbgate_core_relations_test."order items" VALUES
                          (1, '한글 테스트', 9007199254740993, 12345678901234567890),
                          (2, NULL, -9007199254740993, NULL);
-                       CREATE VIEW dbgate_tauri_test.order_items_view AS
-                         SELECT id, label, big_id, huge_num FROM dbgate_tauri_test."order items";"#,
+                       CREATE VIEW dbgate_core_relations_test.order_items_view AS
+                         SELECT id, label, big_id, huge_num FROM dbgate_core_relations_test."order items";"#,
                 )
                 .await
                 .unwrap();
@@ -3308,14 +3308,14 @@ mod tests {
             let relations = tls_db.relations().await.unwrap();
             assert!(relations
                 .iter()
-                .any(|r| r.schema == "dbgate_tauri_test" && r.name == "order items" && r.kind == "table"));
+                .any(|r| r.schema == "dbgate_core_relations_test" && r.name == "order items" && r.kind == "table"));
             assert!(relations
                 .iter()
-                .any(|r| r.schema == "dbgate_tauri_test" && r.name == "order_items_view" && r.kind == "view"));
+                .any(|r| r.schema == "dbgate_core_relations_test" && r.name == "order_items_view" && r.kind == "view"));
 
             let preview = tls_db
                 .execute(
-                    r#"SELECT id, label, big_id, huge_num FROM dbgate_tauri_test.order_items_view ORDER BY id"#,
+                    r#"SELECT id, label, big_id, huge_num FROM dbgate_core_relations_test.order_items_view ORDER BY id"#,
                 )
                 .await
                 .unwrap();
@@ -3359,7 +3359,7 @@ mod tests {
             );
 
             tls_db
-                .execute("DROP SCHEMA IF EXISTS dbgate_tauri_test CASCADE")
+                .execute("DROP SCHEMA IF EXISTS dbgate_core_relations_test CASCADE")
                 .await
                 .unwrap();
 

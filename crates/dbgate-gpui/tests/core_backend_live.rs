@@ -1443,3 +1443,135 @@ fn live_core_backend_through_tokio_bridge_headlessly(cx: &mut gpui::TestAppConte
     assert_eq!(pair.0, "42");
     assert_eq!(pair.1, "PONG");
 }
+
+#[gpui::test]
+#[ignore = "requires DBGATE_TEST_URL pointing to an isolated PostgreSQL server"]
+fn live_workspace_restore_and_grid_save_shortcut(cx: &mut gpui::TestAppContext) {
+    use dbgate_gpui::ui::{DemoScene, WorkbenchApp};
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        TokioBridge::init(cx);
+    });
+    let env = IsolatedBackendEnv::new("restore");
+    let backend = &env.backend;
+    let uri = std::env::var("DBGATE_TEST_URL").unwrap();
+    let pg = parse_pg_url(&uri);
+    let saved = cx
+        .update(|cx| {
+            TokioBridge::global(cx)
+                .handle()
+                .block_on(backend.save_connection(SaveConnectionInput {
+                    id: None,
+                    name: Some("Restore".into()),
+                    connect_input: ConnectInput::Postgres(PostgresConnectInput::Uri {
+                        uri,
+                        ssh_tunnel: None,
+                        ssl_certs: None,
+                    }),
+                    folder_id: None,
+                    save_secrets: true,
+                    keep_existing_secrets: false,
+                }))
+        })
+        .unwrap();
+    let file = backend.workspace_path().unwrap();
+    assert!(file.starts_with(env.temp_dir.path()));
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({
+            "connections":{(saved.id()):pg.database}, "active":saved.id(), "english":true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (wb, vcx) = cx.add_window_view(|window, cx| {
+        WorkbenchApp::new(backend.clone(), DemoScene::DefaultData, window, cx)
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| wb.read(cx).session_count() == 0) && Instant::now() < deadline {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cid = vcx.update(|_, cx| wb.read(cx).sessions()[0].connection_id().to_string());
+    let schema = vcx.update(|_, cx| {
+        TokioBridge::global(cx).handle().block_on(async {
+            backend
+                .execute(
+                    &cid,
+                    "CREATE TEMP TABLE gpui_shortcut(id integer PRIMARY KEY, memo text)",
+                )
+                .await
+                .unwrap();
+            backend
+                .execute(&cid, "INSERT INTO gpui_shortcut VALUES (1, 'before')")
+                .await
+                .unwrap();
+            backend
+                .execute(
+                    &cid,
+                    "SELECT nspname FROM pg_namespace WHERE oid=pg_my_temp_schema()",
+                )
+                .await
+                .unwrap()
+                .result
+                .rows[0][0]
+                .clone()
+                .unwrap()
+        })
+    });
+    vcx.update(|window, cx| {
+        wb.update(cx, |app, cx| {
+            app.open_pg_table_tab_for_connection(
+                &cid,
+                &schema,
+                "gpui_shortcut",
+                "table",
+                window,
+                cx,
+            );
+        })
+    });
+    let grid = vcx.update(|_, cx| wb.read(cx).first_pg_grid().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    vcx.update(|window, cx| {
+        grid.update(cx, |view, cx| {
+            assert_eq!(view.error_message(), None);
+            view.begin_edit_cell(0, 1, window, cx);
+            view.set_inline_edit_text("저장 확인", window, cx);
+            assert_eq!(view.dirty_count(cx), 1);
+        })
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| !grid.read(cx).has_uncommitted_inline_edit(cx)
+            && grid.read(cx).dirty_count(cx) == 1)
+    );
+    vcx.simulate_keystrokes("cmd-enter");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while vcx.update(|_, cx| grid.read(cx).is_applying() || grid.read(cx).is_loading())
+        && Instant::now() < deadline
+    {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+    vcx.update(|_, cx| {
+        TokioBridge::global(cx).handle().block_on(async {
+            let result = backend
+                .execute(&cid, "SELECT memo FROM pg_temp.gpui_shortcut WHERE id=1")
+                .await
+                .unwrap();
+            assert_eq!(result.result.rows[0][0].as_deref(), Some("저장 확인"));
+            backend.disconnect_all().await.unwrap();
+        })
+    });
+    let persisted = std::fs::read_to_string(file).unwrap();
+    assert!(!persisted.contains("저장 확인") && !persisted.contains("postgresql://"));
+}

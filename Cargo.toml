@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
+default-members = ["crates/dbgate-gpui"]
 members = [
     "crates/dbgate-core",
     "crates/dbgate-gpui",
-    "src-tauri",
 ]
 
 [profile.dev]

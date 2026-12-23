@@ -38,12 +38,53 @@ impl LaunchConfig {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod instance;
+
+fn show_window(cx: &mut App) {
+    cx.activate(true);
+    if let Some(window) = cx.windows().first() {
+        let _ = window.update(cx, |_, window, _| window.activate_window());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn close_to_hide(window:&Window,cx:&App,hide:impl Fn(&mut App)+'static){
+    window.on_window_should_close(cx, move |_, cx| {
+        hide(cx);
+        false
+    });
+}
+
 fn main() {
     dbgate_core::init_crypto_provider();
     let launch = LaunchConfig::detect();
+    #[cfg(target_os = "macos")]
+    let instance = if launch.use_mock {
+        None
+    } else {
+        let dir = dbgate_core::default_app_data_dir().expect("missing app data directory");
+        let Some(owner) =
+            instance::Instance::acquire(&dir).expect("cannot initialize app instance")
+        else {
+            return;
+        };
+        Some(owner)
+    };
     let app = gpui_platform::application().with_assets(Assets);
 
+    app.on_reopen(show_window);
     app.run(move |cx| {
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = instance {
+            cx.spawn(async move |cx| owner.listen(cx).await).detach();
+        }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         gpui_component::init(cx);
         TokioBridge::init(cx);
         cx.activate(true);
@@ -68,6 +109,10 @@ fn main() {
         cx.spawn(async move |cx| {
             cx.open_window(options, move |window, cx| {
                 let workbench = cx.new(|cx| WorkbenchApp::new(backend, demo_scene, window, cx));
+                // Match macOS close-to-hide. Reopening the Dock icon reuses this window,
+                // including editor buffers, session state and any pending transaction.
+                #[cfg(target_os = "macos")]
+                close_to_hide(window,cx,|cx|cx.hide());
                 cx.new(|cx| Root::new(workbench, window, cx))
             })
             .await?;
@@ -605,6 +650,7 @@ mod tests {
     #[test]
     fn connect_modal_form_builds_pg_and_redis_inputs_with_validation() {
         let mut pg_form = ConnectFormData {
+            uri: None,
             editing_profile_id: None,
             name: "Prod PG".into(),
             engine: EngineKind::Postgres,
@@ -657,6 +703,21 @@ mod tests {
         empty_secrets_form.ssh_passphrase.clear();
         empty_secrets_form.client_key_password.clear();
         assert!(build_connect_secrets_override(&empty_secrets_form).is_none());
+
+        // Saving a profile without Keychain must still use the URI credential
+        // for this connection, decoded by the same parser as the actual backend.
+        let mut uri_form = empty_secrets_form.clone();
+        uri_form.ssh_enabled = false;
+        uri_form.ca_cert_path.clear();
+        uri_form.uri = Some("postgresql://tester:abc%40xyz@localhost/postgres".into());
+        let pg = build_connect_input(&uri_form).unwrap();
+        assert_eq!(pg.uri_password().unwrap().as_deref(), Some("abc@xyz"));
+        uri_form.engine = EngineKind::Redis;
+        uri_form.uri = Some("redis://:abc%40xyz@localhost/3".into());
+        let redis = build_connect_input(&uri_form).unwrap();
+        assert_eq!(redis.uri_password().unwrap().as_deref(), Some("abc@xyz"));
+        uri_form.uri = Some(" ".into());
+        assert!(build_connect_input(&uri_form).is_err());
 
         // Missing host fails validation
         pg_form.host = "   ".into();
@@ -928,6 +989,150 @@ mod tests {
         assert!(!row_header);
         assert_eq!(shown_rows, ORDERS_ROW_COUNT);
         assert_eq!(selected_cell, Some((0, 1)));
+    }
+
+    #[gpui::test]
+    fn native_shortcuts_follow_the_active_tab_and_protect_edits(cx: &mut gpui::TestAppContext) {
+        use dbgate_gpui::tokio_bridge::TokioBridge;
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+        let (wb, vcx) = cx.add_window_view(|window, cx| {
+            #[cfg(target_os = "macos")]
+            super::close_to_hide(window, cx, |_| {});
+            WorkbenchApp::new(
+                Arc::new(MockBackend::new()),
+                DemoScene::DefaultData,
+                window,
+                cx,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while vcx.update(|_, cx| {
+            wb.read(cx)
+                .first_pg_grid()
+                .is_none_or(|v| v.read(cx).is_loading())
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (grid, id) = vcx.update(|_, cx| {
+            let ids = wb.read(cx).open_tab_ids();
+            let sql = ids.iter().find(|id| id.starts_with("pg-sql-")).unwrap();
+            let data = ids.iter().find(|id| id.starts_with("pg-data-")).unwrap();
+            wb.update(cx, |app, cx| {
+                app.select_tab(sql, cx);
+                app.select_tab(data, cx);
+            });
+            (wb.read(cx).first_pg_grid().unwrap(), data.clone())
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-backspace");
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
+        #[cfg(target_os = "macos")]
+        assert!(!vcx.simulate_close());
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
+        vcx.simulate_keystrokes("cmd-q");
+        assert!(!vcx.update(|_, cx| wb.read(cx).is_quit_confirm_open()));
+        vcx.simulate_keystrokes("cmd-q");
+        assert!(vcx.update(|_, cx| wb.read(cx).is_quit_confirm_open()));
+        vcx.simulate_keystrokes("escape");
+        vcx.simulate_keystrokes("cmd-w");
+        assert!(
+            vcx.update(|_, cx| wb.read(cx).pending_guard_action().is_some()
+                && wb.read(cx).open_tab_ids().contains(&id))
+        );
+        vcx.simulate_keystrokes("escape");
+        vcx.simulate_keystrokes("cmd-backspace");
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+        vcx.simulate_keystrokes("ctrl-tab");
+        assert!(vcx.update(|_, cx| {
+            wb.read(cx)
+                .active_tab_id()
+                .is_some_and(|t| t.starts_with("pg-sql-"))
+        }));
+        vcx.update(|window, cx| {
+            wb.update(cx, |app, cx| app.select_tab(&id, cx));
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 6, window, cx);
+                g.set_inline_edit_text("{", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-enter");
+        assert!(vcx.update(|_, cx| grid.read(cx).has_uncommitted_inline_edit(cx)));
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 8, window, cx);
+            })
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 7, window, cx);
+                g.set_inline_edit_text("shortcut save", window, cx);
+            })
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("cmd-enter");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| {
+            grid.read(cx).has_dirty_changes(cx)
+                || grid.read(cx).is_loading()
+                || grid.read(cx).is_applying()
+        }) && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+        assert_eq!(
+            vcx.update(|_, cx| grid
+                .read(cx)
+                .build_effective_export_table_data(cx)
+                .unwrap()
+                .rows[0]
+                .cells[7]
+                .clone()),
+            Some("shortcut save".into())
+        );
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 2, window, cx);
+                g.commit_inline_edit(window, cx);
+            })
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).2),
+            Some((0, 3))
+        );
+        vcx.simulate_keystrokes("cmd-down");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| wb.read(cx).pg_grids().len()), 2);
+        let related = vcx.update(|_, cx| wb.read(cx).active_tab_id().unwrap().to_owned());
+        assert_ne!(related, id);
+        // No click on the destination grid should be necessary before switching back.
+        vcx.simulate_keystrokes("ctrl-tab");
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| wb.read(cx).active_tab_id() == Some(id.as_str())));
+        vcx.simulate_keystrokes("ctrl-tab");
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| wb.read(cx).active_tab_id() == Some(related.as_str())));
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        vcx.simulate_modifiers_change(ctrl);
+        vcx.simulate_keystrokes("ctrl-tab ctrl-tab escape");
+        assert!(vcx.update(|_, cx| wb.read(cx).active_tab_id() == Some(related.as_str())));
+        vcx.simulate_keystrokes("ctrl-tab");
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        vcx.simulate_keystrokes("escape");
+        assert!(vcx.update(|_, cx| wb.read(cx).active_tab_id() == Some(id.as_str())));
     }
 
     #[gpui::test]
@@ -2915,6 +3120,7 @@ mod tests {
 
         // Whitespace-padded secrets preserved verbatim across all secret fields
         let secret_form = ConnectFormData {
+            uri: None,
             editing_profile_id: None,
             name: "Whitespace Secret PG".into(),
             engine: EngineKind::Postgres,
@@ -14842,8 +15048,12 @@ mod tests {
         vcx.update(|window, cx| {
             let ts = grid.read(cx).table_state();
             ts.update(cx, |tbl, cx| {
+                let expected = tbl.delegate_mut().fit_column(4, window, cx).unwrap();
                 tbl.delegate_mut().move_column(4, 1, window, cx);
                 tbl.refresh(cx);
+                assert_eq!(tbl.delegate_mut().fit_column(1, window, cx), Some(expected));
+                assert!(tbl.fit_col(1, window, cx));
+                assert!(tbl.col_width(1).unwrap() >= expected);
             });
         });
         let reordered = vcx.update(|_, cx| grid.read(cx).column_order_names(cx));
@@ -14964,8 +15174,12 @@ mod tests {
         vcx.update(|window, cx| {
             let ts = editor.read(cx).result_table_state();
             ts.update(cx, |tbl, cx| {
+                let expected = tbl.delegate_mut().fit_column(2, window, cx).unwrap();
                 tbl.delegate_mut().move_column(2, 0, window, cx);
                 tbl.refresh(cx);
+                assert_eq!(tbl.delegate_mut().fit_column(0, window, cx), Some(expected));
+                assert!(tbl.fit_col(0, window, cx));
+                assert!(tbl.col_width(0).unwrap() >= expected);
             });
         });
         let moved_cols = vcx.update(|_, cx| editor.read(cx).result_column_names(cx));

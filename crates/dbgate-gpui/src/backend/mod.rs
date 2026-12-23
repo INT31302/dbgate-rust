@@ -598,6 +598,11 @@ pub struct RedisCommandOutput {
 /// Implemented by `CoreBackend` (production live backend) and `MockBackend` (`--mock` demo & tests).
 #[async_trait]
 pub trait DbGateBackend: Send + Sync + 'static {
+    /// A mock or embedded backend never inherits the desktop user's workspace.
+    fn workspace_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     fn is_mock(&self) -> bool {
         false
     }
@@ -784,20 +789,20 @@ pub fn format_ttl_short(ttl: Option<i64>) -> String {
     match ttl {
         None => "∞".to_string(),
         Some(s) if s < 0 => "∞".to_string(),
-        Some(s) if s < 60 => format!("{s}초"),
-        Some(s) if s < 3600 => format!("{}분", s / 60),
-        Some(s) if s < 86_400 => format!("{}시간", s / 3600),
-        Some(s) => format!("{}일", s / 86_400),
+        Some(s) if s < 60 => tr_fmt!("{s}초", "{s}s"),
+        Some(s) if s < 3600 => tr_fmt!("{}분", "{}m", s / 60),
+        Some(s) if s < 86_400 => tr_fmt!("{}시간", "{}h", s / 3600),
+        Some(s) => tr_fmt!("{}일", "{}d", s / 86_400),
     }
 }
 
 pub fn format_ttl_full(ttl: Option<i64>) -> String {
     match ttl {
-        None => "TTL 영구 (∞)".to_string(),
-        Some(s) if s < 0 => "TTL 영구 (∞)".to_string(),
-        Some(s) if s < 60 => format!("TTL {s}초"),
-        Some(s) if s < 3600 => format!("TTL {}분 {}초", s / 60, s % 60),
-        Some(s) => format!("TTL {}시간 {}분", s / 3600, (s % 3600) / 60),
+        None => tr!("TTL 영구 (∞)", "TTL persistent (∞)").to_string(),
+        Some(s) if s < 0 => tr!("TTL 영구 (∞)", "TTL persistent (∞)").to_string(),
+        Some(s) if s < 60 => tr_fmt!("TTL {s}초", "TTL {s}s"),
+        Some(s) if s < 3600 => tr_fmt!("TTL {}분 {}초", "TTL {}m {}s", s / 60, s % 60),
+        Some(s) => tr_fmt!("TTL {}시간 {}분", "TTL {}h {}m", s / 3600, (s % 3600) / 60),
     }
 }
 

@@ -1,4 +1,4 @@
--- DbGate.rs Pre-GPUI & GPUI Parity Functional Verification Fixtures (mvp_primary)
+-- DbGate.rs GPUI functional test fixtures (mvp_primary)
 -- Covers: quoted identifiers, single PK, composite PK, no PK (ctid), outgoing/incoming/composite/self FKs,
 -- views, materialized views, generated columns, diverse PG types, Korean UTF-8, NULL vs empty string,
 -- and a 3,000-row dataset for pagination, truncation, multi-sort, and quick-filter checks.

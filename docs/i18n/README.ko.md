@@ -10,54 +10,32 @@
 
 <p align="center">
   macOS용 경량 네이티브 <strong>PostgreSQL &amp; Redis</strong> 데스크톱 클라이언트<br />
-  <sub>Electron이나 Node.js 백엔드 없이 Rust + Tauri 2 단일 네이티브 바이너리로 동작합니다.</sub>
+  <sub>Rust와 GPUI로 구현한 데스크톱 앱으로, macOS에서 단일 프로세스로 실행됩니다.</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/INT31302/dbgate-rust/releases/latest"><strong>최신 버전 다운로드 (macOS DMG)</strong></a>
+  <a href="https://github.com/INT31302/dbgate-rust/releases"><strong>macOS 릴리스 보기</strong></a>
 </p>
 
 ![DbGate.rs PostgreSQL 데이터 뷰어 및 통합 탐색기](../../assets/screenshot-postgres-data.png)
 
 ---
 
-## 다운로드 및 설치 (macOS)
+## macOS 설치 및 업데이트
 
-1. [GitHub Releases](https://github.com/INT31302/dbgate-rust/releases/latest)에서 최신 설치 파일(`.dmg`)을 내려받습니다.
-   - Apple Silicon Mac (M1 / M2 / M3 / M4): `Dbgate-rs_<버전>_aarch64.dmg`
-2. `.dmg` 파일을 열고 **Dbgate-rs** 앱을 **응용 프로그램(Applications)** 폴더로 드래그해 설치합니다.
-3. 앱을 실행합니다.
+1. [GitHub Releases](https://github.com/INT31302/dbgate-rust/releases)에서 GPUI 설치 파일을 선택하거나 아래 빌드 명령으로 직접 만듭니다. Apple Silicon용 파일명은 `Dbgate-rs_GPUI_<버전>_aarch64.dmg`입니다.
+2. 디스크 이미지를 열고 **Dbgate-rs**를 **응용 프로그램** 폴더에 복사합니다.
+3. 응용 프로그램 폴더에서 앱을 엽니다. 상단 버전 표시를 클릭하면 릴리스 목록이 열립니다. 업데이트할 때는 작업을 저장하고 앱을 종료한 다음 새 버전을 설치합니다.
 
-### 처음 실행 시 macOS 보안 경고가 표시되는 경우
-
-현재 배포 패키지는 Apple 공증(Notarization) 없이 임시 서명되어 있어, 브라우저로 내려받은 직후 실행하면 **"손상되었기 때문에 열 수 없습니다"** 또는 **"확인되지 않은 개발자"** 경고가 표시될 수 있습니다.
-
-터미널에서 아래 명령어를 한 번 실행해 다운로드 격리 속성(`com.apple.quarantine`)을 해제한 뒤 실행해 주세요.
-
-```bash
-xattr -cr /Applications/Dbgate-rs.app
-```
-
-> 자동 업데이트(OTA)가 정상적으로 동작하려면 DMG 내부에서 바로 실행하지 말고 반드시 `/Applications` 폴더로 복사한 뒤 실행해 주세요.
-
----
-
-## 자동 업데이트 (OTA)
-
-DbGate.rs는 **GitHub Releases 기반 자동 업데이트(OTA)** 를 지원합니다.
-
-- **자동 확인**: 앱 실행 시 백그라운드에서 새 버전을 자동으로 확인하며, 업데이트가 있으면 상단 바에 `↑ 업데이트 vX.Y.Z` 배지가 표시됩니다.
-- **수동 확인**: 상단 바의 버전 배지(`v0.1.0`)를 클릭하거나 macOS 메뉴 막대에서 **Dbgate-rs → Check for Updates…** 를 선택해 언제든 확인할 수 있습니다.
-- **안전한 설치**: 모든 업데이트 패키지는 다운로드 후 **Ed25519 전자 서명**을 검증한 뒤 적용되며, 저장하지 않은 테이블/키 편집 내용이 있으면 재시작 전에 저장 여부를 먼저 확인합니다.
-
----
+로컬 빌드는 임시 서명을 사용하며 Apple 공증을 받지 않습니다. 앱을 교체한 뒤 macOS에서 키체인 접근 권한을 다시 요청할 수 있습니다.
 
 ## 화면 미리보기
 
-### SQL 편집기 & 쿼리 결과
-구문 강조 SQL 편집기, 선택 영역 실행(`⌘ Enter`), 결과 복사/내보내기 및 운영 환경 경고 배지를 한 화면에서 제공합니다.
+### PostgreSQL JSON 편집
 
-![DbGate.rs PostgreSQL SQL 편집기 및 쿼리 결과](../../assets/screenshot-postgres-sql.png)
+JSON 셀을 더블클릭하면 값을 검증하고 정렬하거나 압축할 수 있습니다.
+
+![GPUI JSON 편집기](../../assets/screenshot-json.png)
 
 ### Redis 키 탐색 & 인라인 편집
 PostgreSQL과 Redis 연결을 같은 탐색기 트리에서 동시에 관리하며, 5종 자료구조(`string`, `hash`, `list`, `set`, `zset`) 값과 TTL을 바로 편집할 수 있습니다.
@@ -89,7 +67,7 @@ PostgreSQL과 Redis 연결을 같은 탐색기 트리에서 동시에 관리하�
 
 | 단축키 | 동작 |
 | --- | --- |
-| `⌘ Enter` | SQL 쿼리 또는 Redis 명령 실행 (선택 영역 우선) |
+| `⌘ Enter` | 표에서 변경 사항 저장, 편집기에서 SQL 또는 Redis 명령 실행 |
 | `⌘ P` | 테이블·뷰·Redis 키 빠른 찾기 |
 | `⌘ ↓` | 선택한 PK/FK 셀의 관련 테이블로 이동 |
 | `Ctrl + Tab` | 최근 사용한 작업 탭 전환 (MRU) |
@@ -109,55 +87,21 @@ PostgreSQL과 Redis 연결을 같은 탐색기 트리에서 동시에 관리하�
 
 ---
 
-## 소스에서 직접 빌드하기 (개발자용)
+## 소스에서 빌드하기
 
-<details>
-<summary>개발 환경 요구 사항 및 빌드 명령어 펼치기</summary>
+macOS에 Xcode와 Rust 도구 모음(`rust-toolchain.toml`), OpenSSL 3를 설치합니다. 빌드 및 테스트 스크립트는 Node.js 24 이상과 npm을 사용하며 별도 npm 패키지는 필요하지 않습니다.
 
-### 요구 사항
-
-- **OS**: macOS (Apple Silicon / Intel)
-- **Node.js**: `>= 24` (`npm` 포함)
-- **Rust / Cargo**: 최신 안정판 (`rustc`, `cargo`) 및 Xcode Command Line Tools
-- **OpenSSL** (DMG / 릴리스 빌드 시 정적 링크용): `brew install openssl`
-
-### 실행 및 빌드
-
-```bash
-git clone https://github.com/INT31302/dbgate-rust.git
-cd dbgate-rust
-npm install
-```
-
-| 명령어 | 설명 |
+| 명령어 | 동작 |
 | --- | --- |
-| `npm run start` | 프런트엔드(`dist/`) 빌드 후 Tauri 데스크톱 앱 실행 |
-| `npm run build:web` | `rolldown` + Svelte 4로 프런트엔드 번들(`dist/`) 빌드 |
-| `npm run build` | 프런트엔드 + Rust 릴리스 바이너리 빌드 (`--release`) |
-| `npm run build:dmg` | 로컬 테스트용 미서명(OTA 제외) macOS DMG 생성 |
-| `npm run build:release` | OTA 서명된 `.dmg`, `.app.tar.gz`, `.sig`, `latest.json` 릴리스 패키지 생성 |
-| `npm run release:macos` | macOS 테스트, 릴리스 빌드·서명, `v<version>` 태그 푸시, 드래프트 GitHub Release 업로드 일괄 실행 |
-| `npm run test:rust` | Rust 단위 테스트 실행 |
+| `cargo run --locked` 또는 `npm start` | GPUI 앱 실행 |
+| `npm start -- --mock` | 모의 데이터로 실행 |
+| `npm run build` | `target/release/bundle/gpui/Dbgate-rs.app` 생성 |
+| `npm run build:dmg` 또는 `npm run build:release` | 같은 폴더에 설치용 DMG 생성 및 검증 |
+| `npm test` | 도구 테스트와 코어 및 GPUI 테스트 실행 |
+| `npm run test:live` | Docker에서 임시 PostgreSQL 및 Redis를 사용해 통합 테스트까지 실행 |
+| `npm run release:macos -- --dry-run` | Apple Silicon에서 태그 생성이나 업로드 없이 릴리스 검증 |
 
-### OTA 릴리스 빌드 및 업로드 (macOS)
-
-OTA 업데이트 패키지를 서명하려면 `TAURI_SIGNING_PRIVATE_KEY` 환경 변수(또는 `~/.tauri/dbgate-rs.key`)가 필요합니다.
-
-```bash
-# 태그/업로드 없이 사전 점검, macOS 테스트, 릴리스 빌드만 검증
-npm run release:macos -- --dry-run
-
-# 점검·테스트·빌드·v<version> 태그 푸시 후 드래프트 GitHub Release 생성
-npm run release:macos -- --notes "릴리스 변경 사항"
-```
-
-생성된 GitHub Release 초안의 파일(`target/release/bundle/release-assets/`에 생성)을 확인하고 공개하면 기존 사용자 앱에서 OTA 업데이트가 감지됩니다.
-
-### GitHub Actions
-
-`main` / `develop` 대상 PR과 버전 태그 푸시 시 Linux(`ubuntu-latest`)에서 버전 검사, 웹 테스트/빌드, 핵심 Rust 테스트를 빠르게 실행합니다. Apple Silicon `.dmg` 및 OTA 서명 릴리스는 서명 키가 외부에 노출되지 않고 macOS 러너 대기열 영향도 받지 않도록 로컬 Mac에서 `npm run release:macos`로 빌드·업로드합니다.
-
-</details>
+CI는 macOS에서 버전을 확인하고 테스트와 DMG 빌드를 실행합니다. `npm run release:macos`는 버전 태그를 푸시하고 DMG가 첨부된 GitHub 릴리스 초안을 만듭니다. 실제 배포 전 버전을 올리고 변경 사항을 커밋합니다.
 
 ---
 

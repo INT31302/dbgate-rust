@@ -26,6 +26,20 @@ pub enum ConnectInput {
     Redis(RedisConnectInput),
 }
 
+impl ConnectInput {
+    /// Reuse the profile parser when a URI is saved without retaining its password.
+    /// The override is held only for the immediate connection attempt.
+    pub fn uri_password(&self) -> Result<Option<String>, CommandError> {
+        match self {
+            Self::Postgres(input @ PostgresConnectInput::Uri { .. }) =>
+                Ok(postgres::extract_profile_parts(input)?.password),
+            Self::Redis(input @ RedisConnectInput::Uri { .. }) =>
+                Ok(redis_db::extract_profile_parts(input)?.password),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "engine", rename_all = "camelCase")]
 pub enum ConnectResponse {
@@ -286,10 +300,10 @@ pub async fn run_test_connection(
     }
 }
 
-/// Shared, Tauri-independent async backend service owning active DB sessions and profile storage.
+/// Shared async backend service owning active DB sessions and profile storage.
 ///
 /// Cheap to clone (`Arc`-backed session registry & profile store) so it can be shared across
-/// Tauri commands, GPUI async tasks, or background workers.
+/// GPUI async tasks and background workers.
 #[derive(Clone)]
 pub struct DbGateService {
     sessions: Arc<SessionRegistry>,
@@ -326,7 +340,7 @@ impl DbGateService {
     }
 
     /// Returns a cheap clone sharing the same session registry and profile store, bound to a
-    /// specific `app_data_dir` (e.g. supplied by Tauri's `AppHandle::path().app_data_dir()`).
+    /// specific `app_data_dir`.
     pub fn with_app_data_dir(&self, app_data_dir: Option<PathBuf>) -> Self {
         Self {
             sessions: Arc::clone(&self.sessions),
@@ -1886,7 +1900,7 @@ mod tests {
             );
             assert!(Arc::ptr_eq(&service.sessions, &rebound.sessions));
 
-            // default_app_data_dir matches Tauri identifier org.dbgate.postgres
+            // default_app_data_dir matches the app bundle identifier org.dbgate.postgres
             if let Some(default_dir) = profiles::default_app_data_dir() {
                 assert!(default_dir.ends_with(profiles::DEFAULT_APP_IDENTIFIER));
             }

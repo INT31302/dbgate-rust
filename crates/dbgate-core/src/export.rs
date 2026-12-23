@@ -1,7 +1,6 @@
 //! Pure-Rust tabular export formatting (CSV, TSV, JSON, SQL INSERT, Markdown) and filename helpers.
 //!
-//! Designed for 100% parity with `src/exportFormat.js`, while fixing pre-GPUI finding **F-06**
-//! by disambiguating duplicate or empty column names in `INSERT INTO` column lists (e.g. from
+//! Disambiguates duplicate or empty column names in `INSERT INTO` column lists (e.g. from
 //! ad-hoc `JOIN` queries returning multiple `"id"` columns).
 
 use crate::error::CommandError;
