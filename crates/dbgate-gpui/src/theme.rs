@@ -220,13 +220,32 @@ pub fn apply_dbgate_theme(mode: ThemeMode, mut window: Option<&mut Window>, cx: 
         c.secondary_hover = palette.control_hover;
         c.secondary_active = palette.line;
         c.secondary_foreground = palette.text;
+        c.button = palette.control;
+        c.button_hover = palette.control_hover;
+        c.button_active = palette.line;
+        c.button_foreground = palette.text;
+        c.button_primary = c.primary;
+        c.button_primary_hover = c.primary_hover;
+        c.button_primary_active = c.primary_active;
+        c.button_primary_foreground = c.primary_foreground;
+        c.button_secondary = c.secondary;
+        c.button_secondary_hover = c.secondary_hover;
+        c.button_secondary_active = c.secondary_active;
+        c.button_secondary_foreground = c.secondary_foreground;
         c.sidebar = palette.panel;
         c.sidebar_foreground = palette.text;
         c.sidebar_border = palette.line;
         c.sidebar_accent = palette.control;
         c.sidebar_accent_foreground = palette.text;
+        c.sidebar_primary = c.primary;
+        c.sidebar_primary_foreground = c.primary_foreground;
         c.title_bar = palette.panel;
         c.title_bar_border = palette.line;
+        c.status_bar = palette.panel;
+        c.status_bar_border = palette.line;
+        c.link = palette.accent_blue;
+        c.link_hover = c.primary_hover;
+        c.link_active = c.primary_active;
         c.tab_bar = palette.canvas;
         c.tab = palette.canvas;
         c.tab_active = palette.control;
@@ -281,5 +300,44 @@ pub fn apply_dbgate_theme(mode: ThemeMode, mut window: Option<&mut Window>, cx: 
 
     if let Some(window) = window {
         window.refresh();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn apply_dbgate_theme_syncs_component_button_and_semantic_tokens(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+
+            apply_dbgate_theme(ThemeMode::Dark, None, cx);
+            let dark = DbGatePalette::dark();
+            let theme = cx.theme();
+            assert_eq!(theme.colors.button_primary, dark.accent_blue);
+            assert_eq!(theme.tokens.button_primary.color, dark.accent_blue);
+            assert_eq!(theme.colors.button_primary_foreground, rgb(0x0b1420).into());
+            assert_eq!(theme.colors.button_primary_hover, rgb(0x6eb8ff).into());
+            assert_eq!(theme.colors.button_primary_active, rgb(0x3a93eb).into());
+            assert_eq!(theme.colors.button, dark.control);
+            assert_eq!(theme.colors.button_foreground, dark.text);
+            assert_eq!(theme.colors.button_secondary, dark.control);
+            assert_eq!(theme.colors.sidebar_primary, dark.accent_blue);
+            assert_eq!(theme.colors.status_bar, dark.panel);
+            assert_eq!(theme.colors.link, dark.accent_blue);
+
+            apply_dbgate_theme(ThemeMode::Light, None, cx);
+            let light = DbGatePalette::light();
+            let theme = cx.theme();
+            assert_eq!(theme.colors.button_primary, light.accent_blue);
+            assert_eq!(theme.tokens.button_primary.color, light.accent_blue);
+            assert_eq!(theme.colors.button_primary_foreground, rgb(0xffffff).into());
+            assert_eq!(theme.colors.button_primary_hover, rgb(0x1f7fe8).into());
+            assert_eq!(theme.colors.button_primary_active, rgb(0x125fb5).into());
+            assert_eq!(theme.colors.button, light.control);
+            assert_eq!(theme.colors.button_foreground, light.text);
+            assert_eq!(theme.colors.sidebar_primary, light.accent_blue);
+        });
     }
 }
