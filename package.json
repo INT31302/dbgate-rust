@@ -12,6 +12,7 @@
     "build:gpui": "npm run build",
     "build:dmg": "node scripts/build-gpui-macos.mjs --dmg",
     "build:release": "npm run build:dmg",
+    "bump": "node scripts/bump-version.mjs",
     "release:macos": "node scripts/release-macos.mjs",
     "test": "npm run test:functional",
     "test:rust": "cargo test --locked --workspace",

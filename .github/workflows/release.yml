@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check whether current main version needs a release
+        id: meta
+        run: |
+          version=$(node -p "require('./package.json').version")
+          meta=$(cargo metadata --locked --no-deps --format-version 1)
+          for pkg in dbgate-core dbgate-gpui; do
+            cargo_version=$(echo "$meta" | jq -r --arg name "$pkg" '.packages[] | select(.name == $name) | .version')
+            test "$version" = "$cargo_version"
+          done
+          tag="v${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "Tag ${tag} already exists; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Tag ${tag} does not exist yet; will build and create draft release."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run build:dmg
+
+      - name: Tag and create draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          dmg=$(ls target/release/bundle/gpui/Dbgate-rs_GPUI_${VERSION}_*.dmg | head -n 1)
+          if [[ -z "$dmg" || ! -f "$dmg" ]]; then
+            echo "Expected DMG for version ${VERSION} was not found."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Dbgate-rs ${TAG}"
+          git push origin "refs/tags/${TAG}"
+          gh release create "$TAG" \
+            --draft \
+            --verify-tag \
+            --generate-notes \
+            --title "Dbgate-rs ${TAG}" \
+            "$dmg"
+
+      - name: Sync release commit back to develop (best effort)
+        continue-on-error: true
+        run: |
+          git fetch origin develop
+          git checkout -B develop origin/develop
+          git merge --no-edit "$GITHUB_SHA"
+          git push origin develop
