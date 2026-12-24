@@ -299,7 +299,6 @@ pub struct RedisBrowserView {
     console_seq: u64,
     key_list_scroll: UniformListScrollHandle,
 
-    // Inputs for key browser & editors
     pattern_input: Entity<InputState>,
     ttl_input: Entity<InputState>,
     string_editor: Entity<EditorState>,
@@ -312,7 +311,6 @@ pub struct RedisBrowserView {
     collection_draft_origin_type: Option<RedisKeyType>,
     detached_collection_edits: Vec<DetachedRedisCollectionEdit>,
 
-    // Inputs & state for Redis console mode
     console_input: Entity<TextareaState>,
     console_history: Vec<RedisCommandOutput>,
 
@@ -678,8 +676,6 @@ impl RedisBrowserView {
             return true;
         }
         if self.key_detail.is_none() {
-            // When detail reload fails after a string/TTL write, keep the editor locally
-            // editable for recovery while server writes stay blocked via `mutations_disabled()`.
             return self.loaded_string_value.is_none() || self.disconnected;
         }
         if self.mutations_disabled() {
@@ -1377,7 +1373,6 @@ impl RedisBrowserView {
         cx.notify();
     }
 
-    /// Marks the browser disconnected while keeping any unsaved draft visible for review or discard.
     pub fn mark_disconnected(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
         self.db_switching = false;
@@ -2430,13 +2425,6 @@ impl RedisBrowserView {
                                 view.scan_keys_now(true, window, cx);
                             }
                             (_, Some(reload_err)) => {
-                                // Write committed on Redis but detail reload failed: clear stale
-                                // key_detail and detach active positional/field targets to prevent
-                                // shifted LSET/double writes until the user refreshes, while
-                                // preserving unsubmitted inline edits (including empty strings),
-                                // keeping string draft tracking intact for TTL-only writes,
-                                // keeping unsubmitted TTL drafts intact for non-TTL writes, and
-                                // updating baselines for committed StringSet / SetTtl writes.
                                 let mutation_seq = view
                                     .shared_keys_issued_seq
                                     .fetch_add(1, Ordering::SeqCst)
@@ -2713,8 +2701,6 @@ impl RedisBrowserView {
 
     fn render_key_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
-        // The unfiltered list can index directly into the source. For filters,
-        // keep only indices and clone labels when a row enters the viewport.
         let indices = (self.type_filter != RedisTypeFilter::All).then(|| {
             self.keys
                 .iter()
@@ -2813,7 +2799,6 @@ impl RedisBrowserView {
                             .child(self.key_list_subtitle(key_count)),
                     ),
             )
-            // Virtualized key list
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     uniform_list(
@@ -2902,7 +2887,6 @@ impl RedisBrowserView {
                     .track_scroll(&self.key_list_scroll),
                 ),
             )
-            // Real SCAN cursor pagination Load More footer
             .when(self.scan_has_more, |list| {
                 list.child(
                     h_flex()
@@ -4710,7 +4694,6 @@ impl Render for RedisBrowserView {
         v_flex()
             .size_full()
             .bg(palette.canvas)
-            // Mode strip shown only when browsing keys without a selected key (sidebar owns DB/key navigation in existing UI)
             .when(show_mode_strip, |root| {
                 root.child(
                     h_flex()

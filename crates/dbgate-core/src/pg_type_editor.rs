@@ -1,10 +1,3 @@
-//! Pure-Rust PostgreSQL cell type classification, display formatting, temporal/JSON helpers,
-//! and pre-submit cell validation & normalization before `pg_apply_table_changes`.
-//!
-//! [`format_cell_display`] computes truncated size badges using true UTF-8 byte length
-//! (`str::len()`), so a 500-character Korean string (1,500 UTF-8 bytes) displays `1.5 KB`
-//! instead of `500 B`.
-
 use crate::error::CommandError;
 use crate::postgres::{
     PgCellValue, PgColumnMeta, PgInsertRowInput, PgTableChangesInput, PgUpdateRowInput,
@@ -13,12 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 
-/// Default maximum visible characters before truncating cell preview text.
 pub const DEFAULT_CELL_DISPLAY_MAX_CHARS: usize = 320;
-/// Default character threshold for classifying text as long / multiline.
 pub const DEFAULT_LONG_TEXT_THRESHOLD: usize = 200;
 
-/// UI editor widget kind for inline PostgreSQL cell editing (matches `detectPgEditorKind` in JS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PgEditorKind {
@@ -40,8 +30,6 @@ impl PgEditorKind {
     }
 }
 
-/// Fine-grained PostgreSQL data type classification for cell validation, normalization,
-/// and type-aware rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PgTypeClass {
@@ -65,9 +53,6 @@ pub enum PgTypeClass {
 }
 
 impl PgTypeClass {
-    /// Maps this PG type class to the inline UI editor widget kind.
-    /// Array types deliberately fall back to `PgEditorKind::Text` so scalar pickers never
-    /// open for array columns like `boolean[]` or `jsonb[]`.
     pub const fn editor_kind(self) -> PgEditorKind {
         match self {
             Self::Boolean => PgEditorKind::Boolean,
@@ -103,7 +88,6 @@ impl PgTypeClass {
     }
 }
 
-/// Result of validating & formatting a JSON / JSONB cell payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsonValidationResult {
@@ -113,7 +97,6 @@ pub struct JsonValidationResult {
     pub minify: Option<String>,
 }
 
-/// Compact cell display representation for table grids.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CellDisplay {
@@ -122,8 +105,6 @@ pub struct CellDisplay {
     pub size_label: String,
 }
 
-/// Structured validation failure returned when a candidate cell value cannot be cast cleanly
-/// to its target PostgreSQL column type or violates editability/nullability constraints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CellValidationError {
@@ -185,7 +166,6 @@ fn has_word_array(lower: &str) -> bool {
     false
 }
 
-/// Returns `true` if `type_name` denotes a PostgreSQL array type (`int4[]`, `_bool`, `date array`, etc.).
 pub fn is_pg_array_type(type_name: &str) -> bool {
     let raw = type_name.trim().to_ascii_lowercase();
     if raw.is_empty() {
@@ -197,8 +177,6 @@ pub fn is_pg_array_type(type_name: &str) -> bool {
         || has_word_array(without_catalog)
 }
 
-/// Normalizes a scalar PostgreSQL type name (`pg_catalog.timestamp(6) with time zone` ->
-/// `timestamp with time zone`). Returns an empty string for empty or array type names.
 pub fn normalize_pg_type_name(type_name: &str) -> String {
     let raw = type_name.trim().to_ascii_lowercase();
     if raw.is_empty() || is_pg_array_type(&raw) {
@@ -218,7 +196,6 @@ pub fn normalize_pg_type_name(type_name: &str) -> String {
     no_parens.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Classifies a PostgreSQL type name (`format_type` or catalog alias) into [`PgTypeClass`].
 pub fn classify_pg_type(type_name: &str) -> PgTypeClass {
     if is_pg_array_type(type_name) {
         return PgTypeClass::Array;
@@ -244,28 +221,22 @@ pub fn classify_pg_type(type_name: &str) -> PgTypeClass {
     }
 }
 
-/// Detects the UI editor widget kind for a PostgreSQL column type (parity with `detectPgEditorKind`).
 pub fn detect_pg_editor_kind(type_name: &str) -> PgEditorKind {
     classify_pg_type(type_name).editor_kind()
 }
 
-/// Returns `true` only for exact `text` (or `pg_catalog.text`) columns, not `varchar` or `text[]`.
 pub fn is_pg_text_column_type(type_name: &str) -> bool {
     normalize_pg_type_name(type_name) == "text"
 }
 
-/// Returns `true` for `timetz` / `time with time zone` columns (excluding array variants).
 pub fn is_pg_time_with_tz(type_name: &str) -> bool {
     matches!(classify_pg_type(type_name), PgTypeClass::TimeTz)
 }
 
-/// Returns `true` for temporal editor kinds (`date`, `time`, `timestamp`, `timestamptz`).
 pub const fn is_pg_temporal_kind(kind: PgEditorKind) -> bool {
     kind.is_temporal()
 }
 
-/// Normalizes accepted PostgreSQL boolean spellings (`true/t/1/yes/y/on`, `false/f/0/no/n/off`)
-/// into canonical `"true"` or `"false"`, returning `None` for unrecognized inputs.
 pub fn normalize_pg_boolean(val: &str) -> Option<&'static str> {
     match val.trim().to_ascii_lowercase().as_str() {
         "true" | "t" | "1" | "yes" | "y" | "on" => Some("true"),
@@ -274,7 +245,6 @@ pub fn normalize_pg_boolean(val: &str) -> Option<&'static str> {
     }
 }
 
-/// Formats an east-of-UTC timezone offset in minutes as `±HH:MM` (e.g. `540` -> `"+09:00"`).
 pub fn format_tz_offset_minutes(offset_minutes_east: i32) -> String {
     let sign = if offset_minutes_east >= 0 { '+' } else { '-' };
     let abs = offset_minutes_east.unsigned_abs();
@@ -309,7 +279,6 @@ fn parse_u32_exact(s: &str) -> Option<u32> {
     s.parse::<u32>().ok()
 }
 
-/// Parses strict `YYYY-MM-DD` (4-digit year, valid calendar month & day).
 fn parse_calendar_date(s: &str) -> Option<(i32, u8, u8)> {
     if !s.is_ascii() {
         return None;
@@ -350,7 +319,6 @@ fn validate_tz_suffix(tz: &str) -> bool {
         return false;
     };
     let bytes = rest.as_bytes();
-    // Accepted PG numeric offsets: HH, HHMM, HH:MM, HHMMSS, HH:MM:SS
     let (hh_str, mm_str, ss_str) = match bytes.len() {
         2 => (rest, None, None),
         4 => (&rest[0..2], Some(&rest[2..4]), None),
@@ -387,7 +355,6 @@ fn validate_tz_suffix(tz: &str) -> bool {
     true
 }
 
-/// Parses `HH:MM[:SS][.frac][TZ]` with bounds validation (`00:00:00..=23:59:59.999...` or `24:00:00`).
 fn parse_pg_time_parts(s: &str, allow_tz: bool) -> Option<ParsedTimeParts<'_>> {
     if !s.is_ascii() {
         return None;
@@ -442,7 +409,6 @@ fn parse_pg_time_parts(s: &str, allow_tz: bool) -> Option<ParsedTimeParts<'_>> {
         None
     };
 
-    // Validate clock bounds: 00..=23h, 00..=59m, 00..=59s, or exact 24:00[:00][.0...]
     let valid_clock = if hh == 24 {
         mm == 0
             && sec_num == 0
@@ -482,8 +448,6 @@ fn parse_pg_timestamp_parts(s: &str, allow_tz: bool) -> Option<ParsedTimestampPa
     })
 }
 
-/// Converts a PostgreSQL temporal string into an HTML/UI picker-compatible string
-/// (`YYYY-MM-DD`, `HH:MM:SS`, or `YYYY-MM-DDTHH:MM:SS`).
 pub fn parse_pg_datetime_for_picker(raw: Option<&str>, kind: PgEditorKind) -> String {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return String::new();
@@ -519,8 +483,6 @@ pub fn parse_pg_datetime_for_picker(raw: Option<&str>, kind: PgEditorKind) -> St
     }
 }
 
-/// Merges a UI picker temporal value back into a PostgreSQL string while preserving the
-/// original separator (`' '` vs `'T'`), fractional seconds, and timezone offset.
 pub fn apply_picker_value_to_pg_string(
     picker_val: &str,
     original_raw: Option<&str>,
@@ -586,7 +548,6 @@ pub fn apply_picker_value_to_pg_string(
     }
 }
 
-/// Formats explicit calendar/clock components for the requested PostgreSQL temporal editor kind.
 #[allow(clippy::too_many_arguments)]
 pub fn format_pg_datetime_parts(
     kind: PgEditorKind,
@@ -618,14 +579,12 @@ pub fn format_pg_datetime_parts(
     }
 }
 
-/// Lightweight JSON syntax check without allocating pretty/minified copies.
 pub fn validate_json(raw: &str) -> Result<(), String> {
     serde_json::from_str::<serde_json::Value>(raw)
         .map(|_| ())
         .map_err(|err| err.to_string())
 }
 
-/// Validates JSON text and returns both 2-space pretty-printed and minified serializations.
 pub fn validate_and_format_json(raw: &str) -> JsonValidationResult {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(parsed) => JsonValidationResult {
@@ -643,7 +602,6 @@ pub fn validate_and_format_json(raw: &str) -> JsonValidationResult {
     }
 }
 
-/// Formats a byte count into `B`, `KB`, or `MB`.
 pub fn format_byte_size(bytes: usize) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -658,14 +616,10 @@ pub fn format_byte_size(bytes: usize) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-/// Returns true UTF-8 byte length (`str::len()`).
 pub fn get_utf8_byte_length(val: Option<&str>) -> usize {
     val.map_or(0, str::len)
 }
 
-/// Formats a cell value for compact grid display, replacing newlines with ` ↵ ` and tabs with ` `,
-/// truncating safely at a Unicode character boundary, and reporting the **true UTF-8 byte length**
-/// (`str::len()`) in `size_label`.
 pub fn format_cell_display(val: Option<&str>, max_chars: usize) -> CellDisplay {
     let Some(str_val) = val else {
         return CellDisplay {
@@ -688,7 +642,6 @@ pub fn format_cell_display(val: Option<&str>, max_chars: usize) -> CellDisplay {
         DEFAULT_CELL_DISPLAY_MAX_CHARS
     };
 
-    // Single-pass UTF-8-safe truncation in O(limit) time even for multi-megabyte values.
     let (slice, truncated) = match str_val.char_indices().nth(limit) {
         Some((byte_idx, _)) => (&str_val[..byte_idx], true),
         None => (str_val, false),
@@ -722,7 +675,6 @@ pub fn format_cell_display(val: Option<&str>, max_chars: usize) -> CellDisplay {
     CellDisplay {
         text: compact,
         truncated,
-        // F-01 FIX: true UTF-8 byte length (`str_val.len()`), NOT UTF-16 code-unit / char count!
         size_label: if truncated {
             format_byte_size(str_val.len())
         } else {
@@ -731,7 +683,6 @@ pub fn format_cell_display(val: Option<&str>, max_chars: usize) -> CellDisplay {
     }
 }
 
-/// Returns `true` if `val` contains line breaks (`\n` / `\r`) or exceeds `threshold` characters.
 pub fn is_long_or_multiline_text(val: Option<&str>, threshold: usize) -> bool {
     let Some(s) = val else {
         return false;
@@ -796,9 +747,7 @@ fn is_valid_pg_numeric_literal(s: &str) -> bool {
     i == bytes.len()
 }
 
-/// Validates PostgreSQL array text syntax (`{a,b,"c,d"}`, `{}`, optional `[lo:hi]={...}`).
 fn validate_pg_array_literal(s: &str) -> Result<(), &'static str> {
-    // Strip optional PostgreSQL dimension specification prefix like `[1:2][1:3]=`
     let mut body = s;
     let mut saw_dim = false;
     let mut saw_eq = false;
@@ -899,7 +848,6 @@ fn validate_pg_array_literal(s: &str) -> Result<(), &'static str> {
                 has_token_in_elem = true;
             }
             '\\' => {
-                // Unquoted backslash escape in PG arrays must escape a following char
                 escaped = true;
                 expect_element = false;
                 just_opened_brace = false;
@@ -920,7 +868,6 @@ fn validate_pg_array_literal(s: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validates and normalizes a PostgreSQL UUID literal into canonical lowercase `8-4-4-4-12` form.
 fn normalize_pg_uuid(raw: &str) -> Result<String, &'static str> {
     let mut s = raw.trim();
     if let Some(stripped) = s
@@ -964,7 +911,6 @@ fn normalize_pg_uuid(raw: &str) -> Result<String, &'static str> {
     ))
 }
 
-/// Validates PostgreSQL `bytea` text input (hex `\x...` format or escape format).
 fn validate_pg_bytea(raw: &str) -> Result<(), &'static str> {
     if let Some(hex) = raw.strip_prefix("\\x").or_else(|| raw.strip_prefix("\\X")) {
         if !hex.len().is_multiple_of(2) {
@@ -976,7 +922,6 @@ fn validate_pg_bytea(raw: &str) -> Result<(), &'static str> {
         return Ok(());
     }
 
-    // PostgreSQL escape format: `\` must be followed by `\` or 3 octal digits `[0-3][0-7][0-7]`.
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1003,7 +948,6 @@ fn validate_pg_bytea(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validates and normalizes a non-NULL cell string for `type_name` before submitting to PostgreSQL.
 pub fn validate_and_normalize_cell_str(
     type_name: &str,
     raw: &str,
@@ -1170,7 +1114,6 @@ pub fn validate_and_normalize_cell_str(
     }
 }
 
-/// Validates and normalizes a [`PgCellValue`] against a type name and nullability flag.
 pub fn validate_pg_cell_value(
     type_name: &str,
     nullable: bool,
@@ -1195,8 +1138,6 @@ pub fn validate_pg_cell_value(
     }
 }
 
-/// Validates and normalizes a [`PgCellValue`] against full [`PgColumnMeta`] (including editability
-/// and `DEFAULT` availability) before `pg_apply_table_changes`.
 pub fn validate_and_normalize_pg_cell(
     column: &PgColumnMeta,
     cell: &PgCellValue,
@@ -1226,8 +1167,6 @@ pub fn validate_and_normalize_pg_cell(
         .map_err(|err| err.with_column(&column.name))
 }
 
-/// Validates and normalizes all inserted and updated cells in a [`PgTableChangesInput`]
-/// against the table's [`PgColumnMeta`] slice before submitting to `pg_apply_table_changes`.
 pub fn validate_and_normalize_table_changes(
     columns: &[PgColumnMeta],
     input: &PgTableChangesInput,
@@ -1396,7 +1335,6 @@ mod tests {
             );
         }
 
-        // Array forms must classify as Array and map to Text editor (never scalar pickers)
         for arr in [
             "boolean[]",
             "_bool",
@@ -1412,7 +1350,6 @@ mod tests {
             assert_eq!(detect_pg_editor_kind(arr), PgEditorKind::Text, "for {arr}");
         }
 
-        // Column helper parity
         assert!(is_pg_text_column_type("text"));
         assert!(is_pg_text_column_type("pg_catalog.text"));
         assert!(!is_pg_text_column_type("varchar(100)"));
@@ -1501,7 +1438,6 @@ mod tests {
             ""
         );
 
-        // Apply picker value preserving separator, fractional seconds, and timezone
         assert_eq!(
             apply_picker_value_to_pg_string(
                 "2026-12-23",
@@ -1614,7 +1550,6 @@ mod tests {
         assert!(bad.pretty.is_none());
         assert!(bad.minify.is_none());
 
-        // format_byte_size thresholds
         assert_eq!(format_byte_size(0), "0 B");
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(1024), "1.0 KB");
@@ -1623,7 +1558,6 @@ mod tests {
         assert_eq!(format_byte_size(10 * 1024), "10 KB");
         assert_eq!(format_byte_size((2.5 * 1024.0 * 1024.0) as usize), "2.5 MB");
 
-        // True UTF-8 byte lengths
         assert_eq!(get_utf8_byte_length(None), 0);
         assert_eq!(get_utf8_byte_length(Some("")), 0);
         assert_eq!(get_utf8_byte_length(Some("hello")), 5);
@@ -1632,7 +1566,6 @@ mod tests {
         let big_korean = "가".repeat(20_000);
         assert_eq!(get_utf8_byte_length(Some(&big_korean)), 60_000);
 
-        // format_cell_display: NULL, empty, whitespace compaction, ASCII truncation
         assert_eq!(
             format_cell_display(None, 320),
             CellDisplay {
@@ -1665,21 +1598,18 @@ mod tests {
         assert!(disp_ascii.text.ends_with('…'));
         assert_eq!(disp_ascii.size_label, "400 B");
 
-        // F-01 FIX VERIFICATION: 500 Korean characters = 1,500 UTF-8 bytes -> "1.5 KB" (NOT "500 B"!)
         let long_korean = "한".repeat(500);
         let disp_korean = format_cell_display(Some(&long_korean), 10);
         assert!(disp_korean.truncated);
         assert_eq!(disp_korean.text, format!("{}…", "한".repeat(10)));
         assert_eq!(disp_korean.size_label, "1.5 KB");
 
-        // Multi-byte emoji truncation never panics on char boundary and measures 4 bytes/char
-        let emojis = "🚀".repeat(300); // 1,200 UTF-8 bytes
+        let emojis = "🚀".repeat(300);
         let disp_emoji = format_cell_display(Some(&emojis), 5);
         assert!(disp_emoji.truncated);
         assert_eq!(disp_emoji.text, "🚀🚀🚀🚀🚀…");
         assert_eq!(disp_emoji.size_label, "1.2 KB");
 
-        // is_long_or_multiline_text
         assert!(!is_long_or_multiline_text(None, 200));
         assert!(!is_long_or_multiline_text(Some(""), 200));
         assert!(!is_long_or_multiline_text(Some("short text"), 200));
@@ -1691,7 +1621,6 @@ mod tests {
 
     #[test]
     fn cell_validation_and_normalization_covers_all_pg_types_and_rejects_invalid_inputs() {
-        // Integers & BigInt & OID
         assert_eq!(
             validate_and_normalize_cell_str("int2", " -32768 ").unwrap(),
             "-32768"
@@ -1717,7 +1646,6 @@ mod tests {
         );
         assert!(validate_and_normalize_cell_str("bigint", "12.5").is_err());
 
-        // Numeric & Float
         assert_eq!(
             validate_and_normalize_cell_str("numeric(24,4)", " 12345678901234.5678 ").unwrap(),
             "12345678901234.5678"
@@ -1742,7 +1670,6 @@ mod tests {
         );
         assert!(validate_and_normalize_cell_str("float4", "abc").is_err());
 
-        // Boolean
         assert_eq!(
             validate_and_normalize_cell_str("boolean", " Y ").unwrap(),
             "true"
@@ -1753,14 +1680,12 @@ mod tests {
         );
         assert!(validate_and_normalize_cell_str("bool", "참").is_err());
 
-        // JSON / JSONB
         assert_eq!(
             validate_and_normalize_cell_str("jsonb", r#" {"이름":"홍길동","ok":true} "#).unwrap(),
             r#"{"이름":"홍길동","ok":true}"#
         );
         assert!(validate_and_normalize_cell_str("json", "{invalid}").is_err());
 
-        // Arrays
         assert_eq!(
             validate_and_normalize_cell_str("text[]", r#" {"인기","roast,dark"} "#).unwrap(),
             r#"{"인기","roast,dark"}"#
@@ -1790,8 +1715,6 @@ mod tests {
         assert!(validate_and_normalize_cell_str("text[]", "{1,,2}").is_err());
         assert!(validate_and_normalize_cell_str("text[]", r#"{"unterminated}"#).is_err());
 
-        // Korean / multi-byte UTF-8 inputs must never panic on byte-index slicing across all
-        // temporal validators and picker helpers
         let multibyte_inputs = [
             "한글날짜입력테스트",
             "2026-12-한",
@@ -1824,7 +1747,6 @@ mod tests {
             }
         }
 
-        // Temporal: date, time, timetz, timestamp, timestamptz
         assert_eq!(
             validate_and_normalize_cell_str("date", "2024-02-29").unwrap(),
             "2024-02-29"
@@ -1857,7 +1779,6 @@ mod tests {
         );
         assert!(validate_and_normalize_cell_str("timestamptz", "not-a-ts").is_err());
 
-        // Bytea (hex and escape formats)
         assert_eq!(
             validate_and_normalize_cell_str("bytea", "\\xdeadbeef00ff").unwrap(),
             "\\xdeadbeef00ff"
@@ -1874,7 +1795,6 @@ mod tests {
         assert!(validate_and_normalize_cell_str("bytea", "\\xzzzz").is_err());
         assert!(validate_and_normalize_cell_str("bytea", "\\q").is_err());
 
-        // UUID normalization
         assert_eq!(
             validate_and_normalize_cell_str("uuid", "550E8400E29B41D4A716446655440000").unwrap(),
             "550e8400-e29b-41d4-a716-446655440000"
@@ -1886,7 +1806,6 @@ mod tests {
         );
         assert!(validate_and_normalize_cell_str("uuid", "not-a-uuid").is_err());
 
-        // Text preserves Korean, spaces, empty string; rejects NUL
         assert_eq!(
             validate_and_normalize_cell_str("text", "  프리미엄 원두 \n ").unwrap(),
             "  프리미엄 원두 \n "
@@ -1915,21 +1834,18 @@ mod tests {
             },
         ];
 
-        // NULL rejected on NOT NULL column, accepted on nullable column
         assert!(validate_and_normalize_pg_cell(&cols[0], &PgCellValue::Null).is_err());
         assert_eq!(
             validate_and_normalize_pg_cell(&cols[2], &PgCellValue::Null).unwrap(),
             PgCellValue::Null
         );
 
-        // DEFAULT rejected on NOT NULL without default, accepted on column with default
         assert!(validate_and_normalize_pg_cell(&cols[0], &PgCellValue::Default).is_err());
         assert_eq!(
             validate_and_normalize_pg_cell(&cols[1], &PgCellValue::Default).unwrap(),
             PgCellValue::Default
         );
 
-        // Generated / non-editable column rejected
         let gen_err = validate_and_normalize_pg_cell(
             &cols[3],
             &PgCellValue::Value { value: "X".into() },
@@ -1939,7 +1855,6 @@ mod tests {
         let cmd_err: CommandError = gen_err.into();
         assert!(!cmd_err.disconnected);
 
-        // Full PgTableChangesInput validation & normalization
         let mut ins_vals = HashMap::new();
         ins_vals.insert("id".into(), PgCellValue::Value { value: " 42 ".into() });
         ins_vals.insert(
@@ -1986,7 +1901,6 @@ mod tests {
             })
         );
 
-        // Invalid batch collects all errors
         let mut bad_vals = HashMap::new();
         bad_vals.insert("id".into(), PgCellValue::Value { value: "abc".into() });
         bad_vals.insert("unknown_col".into(), PgCellValue::Value { value: "1".into() });
@@ -2000,5 +1914,39 @@ mod tests {
         };
         let errs = validate_and_normalize_table_changes(&cols, &bad_changes).unwrap_err();
         assert_eq!(errs.len(), 2);
+    }
+
+    #[test]
+    fn validate_json_and_clock_24h_and_tz_offsets_and_bytea_octal_bounds() {
+        assert!(validate_json(r#"{"a":1,"b":[true,null,"한글"]}"#).is_ok());
+        assert!(validate_json("{unclosed").is_err());
+
+        assert_eq!(
+            validate_and_normalize_cell_str("time", "24:00:00").unwrap(),
+            "24:00:00"
+        );
+        assert_eq!(
+            validate_and_normalize_cell_str("time", "24:00:00.000000").unwrap(),
+            "24:00:00.000000"
+        );
+        assert!(validate_and_normalize_cell_str("time", "24:00:01").is_err());
+        assert!(validate_and_normalize_cell_str("time", "24:01:00").is_err());
+        assert!(validate_and_normalize_cell_str("time", "24:00:00.1").is_err());
+
+        for offset in ["+09", "+0900", "+09:00", "+090000", "+09:00:00", "-05:30"] {
+            let sample = format!("12:34:56{offset}");
+            assert_eq!(
+                validate_and_normalize_cell_str("timetz", &sample).unwrap(),
+                sample
+            );
+        }
+
+        assert_eq!(
+            validate_and_normalize_cell_str("bytea", r"\000\377\\").unwrap(),
+            r"\000\377\\"
+        );
+        assert!(validate_and_normalize_cell_str("bytea", r"\400").is_err());
+        assert!(validate_and_normalize_cell_str("bytea", r"\77").is_err());
+        assert!(validate_and_normalize_cell_str("bytea", r"abc\").is_err());
     }
 }

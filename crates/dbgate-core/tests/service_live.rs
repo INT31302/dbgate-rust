@@ -1,11 +1,3 @@
-//! End-to-end live integration tests exercising [`DbGateService`] directly against real
-//! PostgreSQL (`DBGATE_TEST_URL`) and Redis (`DBGATE_REDIS_TEST_URL`) instances.
-//!
-//! All tests use an isolated temporary config directory and an in-memory [`SecretStore`]
-//! so real user `~/.config` / `Application Support` files and OS Keychain entries are never touched.
-//! Run against the disposable Docker stack via:
-//! `node tests/run-functional-tests.mjs --live`
-
 use dbgate_core::{
     export_pg_table_cells, export_pg_table_data, format_cell_display,
     validate_and_normalize_table_changes, CommandError, ConnectInput, ConnectResponse,
@@ -76,8 +68,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Ensures `DBGATE_TAURI_CONFIG_DIR` cannot redirect `DbGateService` away from our isolated
-/// temp directory if the caller happens to have it set in the environment.
 struct IsolatedServiceEnv {
     _temp_dir: TempDirGuard,
     service: DbGateService,
@@ -89,8 +79,6 @@ impl IsolatedServiceEnv {
         let temp_dir = TempDirGuard::new(label);
         let dir_path = temp_dir.path().to_path_buf();
         let store = ProfileStore::with_secret_store(Arc::new(InMemorySecretStore::default()));
-        // If DBGATE_TAURI_CONFIG_DIR is unset (normal test run), DbGateService uses `dir_path`.
-        // Note: live tests run with `--test-threads=1`, so checking env avoids unsafe mutation.
         let service = DbGateService::with_profile_store(Some(dir_path.clone()), store);
         let profiles_file = service
             .resolve_profiles_path()
@@ -166,9 +154,6 @@ async fn live_service_postgres_end_to_end() {
     let env = IsolatedServiceEnv::new("pg");
     let svc = &env.service;
 
-    // ------------------------------------------------------------------
-    // 1. Profile + Folder CRUD + Reorder + list_workspace_layout
-    // ------------------------------------------------------------------
     let empty_layout = svc.list_workspace_layout().await.unwrap();
     assert!(empty_layout.folders.is_empty());
     assert!(empty_layout.profiles.is_empty());
@@ -190,7 +175,6 @@ async fn live_service_postgres_end_to_end() {
         .await
         .unwrap();
 
-    // Update folder name + collapsed flag
     let folder_prod_renamed = svc
         .save_connection_folder(SaveFolderInput {
             id: Some(folder_prod.id.clone()),
@@ -247,7 +231,6 @@ async fn live_service_postgres_end_to_end() {
         .await
         .unwrap();
 
-    // Verify connections.json on disk contains ZERO database passwords
     if let Some(ref pw) = pg.password {
         let on_disk = std::fs::read_to_string(&env.profiles_file).unwrap();
         assert!(
@@ -256,7 +239,6 @@ async fn live_service_postgres_end_to_end() {
         );
     }
 
-    // Reorder folders and move profiles across folder/root
     let reordered = svc
         .reorder_connections(ReorderConnectionsInput {
             folder_order: Some(vec![folder_dev.id.clone(), folder_prod.id.clone()]),
@@ -287,7 +269,6 @@ async fn live_service_postgres_end_to_end() {
         None
     );
 
-    // Deleting folder_dev moves secondary_profile safely to root
     let after_del_folder = svc.delete_connection_folder(&folder_dev.id).await.unwrap();
     assert_eq!(after_del_folder.folders.len(), 1);
     assert_eq!(
@@ -304,9 +285,6 @@ async fn live_service_postgres_end_to_end() {
     assert_eq!(layout.folders.len(), 1);
     assert_eq!(layout.profiles.len(), 2);
 
-    // ------------------------------------------------------------------
-    // 2. test_connection (direct & saved-profile secret merge)
-    // ------------------------------------------------------------------
     let test_direct = svc
         .test_connection(
             ConnectInput::Postgres(PostgresConnectInput::Uri {
@@ -325,7 +303,6 @@ async fn live_service_postgres_end_to_end() {
         "test_connection must not register a persistent session"
     );
 
-    // Merge saved password via profile_id without sending password in payload
     let test_saved = svc
         .test_connection(
             ConnectInput::Postgres(PostgresConnectInput::Params {
@@ -345,9 +322,6 @@ async fn live_service_postgres_end_to_end() {
     assert_eq!(test_saved.host, pg.host);
     assert!(svc.active_connection_ids().await.is_empty());
 
-    // ------------------------------------------------------------------
-    // 3. connect & connect_saved_connection + disconnect isolation
-    // ------------------------------------------------------------------
     let saved_conn = svc
         .connect_saved_connection(&pg_profile.id, None, None)
         .await
@@ -365,7 +339,6 @@ async fn live_service_postgres_end_to_end() {
         ConnectResponse::Redis { .. } => panic!("expected Postgres ConnectResponse"),
     };
 
-    // Direct connect creates a second independent session that disconnects cleanly
     let direct_conn = svc
         .connect(&ConnectInput::Postgres(PostgresConnectInput::Uri {
             uri: pg_url.clone(),
@@ -382,7 +355,6 @@ async fn live_service_postgres_end_to_end() {
     svc.disconnect(&direct_conn_id).await.unwrap();
     assert_eq!(svc.active_connection_ids().await, vec![conn_id.clone()]);
 
-    // Cross-engine guard: Redis call on PG connection fails with Validation without dropping session
     let wrong_engine = svc
         .redis_scan(&conn_id, None, None, None)
         .await
@@ -390,9 +362,6 @@ async fn live_service_postgres_end_to_end() {
     assert_eq!(wrong_engine.kind, ErrorKind::Validation);
     assert!(!wrong_engine.disconnected);
 
-    // ------------------------------------------------------------------
-    // 4. switch_database (when mvp_secondary exists) & refresh
-    // ------------------------------------------------------------------
     if initial_dbs.iter().any(|d| d == "mvp_secondary") {
         let switched = svc
             .switch_database(&conn_id, "mvp_secondary")
@@ -414,7 +383,6 @@ async fn live_service_postgres_end_to_end() {
         }
     }
 
-    // Create an isolated schema for all DDL, query, table load & mutation checks
     let schema = format!("dbgate_svc_live_{}", std::process::id());
     let setup_sql = format!(
         r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
@@ -445,7 +413,6 @@ async fn live_service_postgres_end_to_end() {
     );
     svc.execute(&conn_id, &setup_sql).await.unwrap();
 
-    // refresh() picks up our newly created schema tables
     let refreshed = svc.refresh(&conn_id).await.unwrap();
     assert!(!refreshed.databases.is_empty());
     assert!(refreshed
@@ -457,9 +424,6 @@ async fn live_service_postgres_end_to_end() {
         .iter()
         .any(|r| r.schema == schema && r.name == "live_no_pk"));
 
-    // ------------------------------------------------------------------
-    // 5. execute (SQL query + non-fatal error recovery) & pg_get_ddl
-    // ------------------------------------------------------------------
     let qr = svc
         .execute(
             &conn_id,
@@ -475,7 +439,6 @@ async fn live_service_postgres_end_to_end() {
     assert_eq!(qr.rows[0][2].as_deref(), Some("9007199254740993"));
     assert_eq!(qr.rows[1][1], None);
 
-    // SQL division-by-zero error leaves session healthy
     let div_err = svc.execute(&conn_id, "SELECT 1 / 0").await.unwrap_err();
     assert_eq!(div_err.kind, ErrorKind::Sql);
     assert_eq!(div_err.code.as_deref(), Some("22012"));
@@ -483,7 +446,6 @@ async fn live_service_postgres_end_to_end() {
     let ok_after_err = svc.execute(&conn_id, "SELECT 42 AS answer").await.unwrap();
     assert_eq!(ok_after_err.rows[0][0].as_deref(), Some("42"));
 
-    // pg_get_ddl
     let ddl = svc.pg_get_ddl(&conn_id, &schema, "live items").await.unwrap();
     assert_eq!(ddl.schema, schema);
     assert_eq!(ddl.name, "live items");
@@ -492,9 +454,6 @@ async fn live_service_postgres_end_to_end() {
     assert!(ddl.ddl.contains("\"live items\""));
     assert!(ddl.ddl.contains("GENERATED ALWAYS AS"));
 
-    // ------------------------------------------------------------------
-    // 6. pg_load_table_data (sort, filter, pagination, PgRowIdentity)
-    // ------------------------------------------------------------------
     let paged = svc
         .pg_load_table_data(
             &conn_id,
@@ -543,8 +502,7 @@ async fn live_service_postgres_end_to_end() {
         }
     );
 
-    // Smoke-check our new export + cell display primitives directly on real PgTableDataResponse!
-    let long_cell = paged.rows[0].cells[2].as_deref(); // repeat('한', 500) = 1,500 UTF-8 bytes
+    let long_cell = paged.rows[0].cells[2].as_deref();
     let disp = format_cell_display(long_cell, 10);
     assert!(disp.truncated);
     assert_eq!(disp.size_label, "1.5 KB");
@@ -552,9 +510,6 @@ async fn live_service_postgres_end_to_end() {
     let exported_sql = export_pg_table_data(&paged, ExportFormat::SqlInsert);
     assert!(exported_sql.contains(&format!("INSERT INTO \"{schema}\".\"live items\"")));
 
-    // ------------------------------------------------------------------
-    // 7. pg_apply_table_changes (PK insert/update/delete + validator)
-    // ------------------------------------------------------------------
     let mut ins_vals = HashMap::new();
     ins_vals.insert("id".into(), PgCellValue::Value { value: " 5 ".into() });
     ins_vals.insert("sku".into(), PgCellValue::Value { value: "sku-5".into() });
@@ -605,7 +560,6 @@ async fn live_service_postgres_end_to_end() {
         }],
     };
 
-    // Validate & normalize via pg_type_editor before calling DbGateService!
     let normalized_pk_changes =
         validate_and_normalize_table_changes(&paged.columns, &raw_pk_changes).unwrap();
     let pk_res = svc
@@ -638,7 +592,7 @@ async fn live_service_postgres_end_to_end() {
         )
         .await
         .unwrap();
-    assert_eq!(after_pk.rows.len(), 4); // 4 - 1 deleted + 1 inserted = 4
+    assert_eq!(after_pk.rows.len(), 4);
     assert_eq!(after_pk.rows[0].cells[0].as_deref(), Some("1"));
     assert_eq!(after_pk.rows[0].cells[2].as_deref(), Some("수정된 한글 라벨"));
     assert_eq!(after_pk.rows[0].cells[5].as_deref(), Some("false"));
@@ -647,9 +601,6 @@ async fn live_service_postgres_end_to_end() {
     assert_eq!(after_pk.rows[3].cells[4], None);
     assert_eq!(after_pk.rows[3].cells[5].as_deref(), Some("true"));
 
-    // ------------------------------------------------------------------
-    // 8. Optimistic concurrency (`expected_cells`) conflict rejection on ctid table
-    // ------------------------------------------------------------------
     let no_pk = svc
         .pg_load_table_data(
             &conn_id,
@@ -664,7 +615,6 @@ async fn live_service_postgres_end_to_end() {
     assert_eq!(no_pk.rows.len(), 2);
     assert!(matches!(no_pk.rows[0].identity, PgRowIdentity::Ctid { .. }));
 
-    // Stale expected_cells alongside a sentinel insert -> conflict rejects & rolls back atomically!
     let mut stale_expected = HashMap::new();
     stale_expected.insert("seq".into(), Some("1".into()));
     stale_expected.insert("note".into(), Some("STALE_MISMATCH".into()));
@@ -707,7 +657,6 @@ async fn live_service_postgres_end_to_end() {
     assert_eq!(conflict_err.kind, ErrorKind::Sql);
     assert!(!conflict_err.disconnected);
 
-    // Confirm atomic rollback: still 2 rows and original row 0 untouched
     let after_conflict = svc
         .pg_load_table_data(
             &conn_id,
@@ -720,7 +669,6 @@ async fn live_service_postgres_end_to_end() {
     assert_eq!(after_conflict.rows.len(), 2);
     assert_eq!(after_conflict.rows[0].cells[1].as_deref(), Some("초기 메모"));
 
-    // Matching expected_cells updates row 0 and deletes row 1 cleanly
     let mut row0_expected = HashMap::new();
     for (col, val) in after_conflict
         .columns
@@ -776,9 +724,6 @@ async fn live_service_postgres_end_to_end() {
         }
     );
 
-    // ------------------------------------------------------------------
-    // 9. Cleanup isolated schema, saved profiles, and disconnect
-    // ------------------------------------------------------------------
     svc.execute(&conn_id, &format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .await
         .unwrap();
@@ -808,9 +753,6 @@ async fn live_service_redis_end_to_end() {
     let env = IsolatedServiceEnv::new("redis");
     let svc = &env.service;
 
-    // ------------------------------------------------------------------
-    // 1. Save Redis profile, test_connection, connect_saved_connection
-    // ------------------------------------------------------------------
     let profile = svc
         .save_connection(SaveConnectionInput {
             id: None,
@@ -872,7 +814,6 @@ async fn live_service_redis_end_to_end() {
         ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
     };
 
-    // Cross-engine guard: SQL execute on Redis connection fails with Validation without disconnect
     let wrong_engine = svc.execute(&conn_id, "SELECT 1").await.unwrap_err();
     assert_eq!(wrong_engine.kind, ErrorKind::Validation);
     assert!(!wrong_engine.disconnected);
@@ -885,13 +826,9 @@ async fn live_service_redis_end_to_end() {
     let k_zset = format!("{prefix}:zset");
     let page_prefix = format!("{prefix}:page");
 
-    // ------------------------------------------------------------------
-    // 2. redis_execute (PING, Korean UTF-8, WRONGTYPE recovery)
-    // ------------------------------------------------------------------
     let ping = svc.redis_execute(&conn_id, "PING").await.unwrap();
     assert_eq!(ping.formatted, "PONG");
 
-    // Seed 220 keys under `page_prefix` to guarantee multi-page cursor pagination in redis_scan
     let total_page_keys: usize = 220;
     for chunk_start in (0..total_page_keys).step_by(55) {
         let mut cmd = String::from("MSET");
@@ -901,9 +838,6 @@ async fn live_service_redis_end_to_end() {
         svc.redis_execute(&conn_id, &cmd).await.unwrap();
     }
 
-    // ------------------------------------------------------------------
-    // 3. redis_scan (pattern filter + cursor pagination across multiple pages)
-    // ------------------------------------------------------------------
     let pattern = format!("{page_prefix}:*");
     let mut cursor = Some(0u64);
     let mut pages = 0usize;
@@ -935,10 +869,6 @@ async fn live_service_redis_end_to_end() {
     );
     assert_eq!(seen_keys.len(), total_page_keys);
 
-    // ------------------------------------------------------------------
-    // 4. redis_mutate_key (String, Hash, List, Set, ZSet, TTL) + redis_get
-    // ------------------------------------------------------------------
-    // String + TTL set + KEEPTTL + Persist (-1)
     let s1 = svc
         .redis_mutate_key(
             &conn_id,
@@ -982,7 +912,6 @@ async fn live_service_redis_end_to_end() {
     assert_eq!(got_str.key_type, "string");
     assert_eq!(got_str.string_value.as_deref(), Some("안녕하세요 Redis"));
 
-    // WRONGTYPE console error leaves session intact
     let wt = svc
         .redis_execute(&conn_id, &format!("HGETALL {k_str}"))
         .await
@@ -991,7 +920,6 @@ async fn live_service_redis_end_to_end() {
     assert_eq!(wt.code.as_deref(), Some("WRONGTYPE"));
     assert!(!wt.disconnected);
 
-    // Hash: add, rename, delete
     let _ = svc
         .redis_mutate_key(
             &conn_id,
@@ -1046,7 +974,6 @@ async fn live_service_redis_end_to_end() {
         .unwrap();
     assert!(!h_deleted.rows.iter().any(|r| r[0] == "f2"));
 
-    // List: tail push, head push, set element
     let _ = svc
         .redis_mutate_key(
             &conn_id,
@@ -1083,7 +1010,6 @@ async fn live_service_redis_end_to_end() {
         .unwrap();
     assert_eq!(l_set.rows, vec![vec!["0", "first"], vec!["1", "두번째"]]);
 
-    // Set: add & remove
     let set_added = svc
         .redis_mutate_key(
             &conn_id,
@@ -1107,7 +1033,6 @@ async fn live_service_redis_end_to_end() {
         .unwrap();
     assert!(!set_removed.exists);
 
-    // ZSet: add, score update, remove
     let z1 = svc
         .redis_mutate_key(
             &conn_id,
@@ -1144,14 +1069,12 @@ async fn live_service_redis_end_to_end() {
         .unwrap();
     assert!(!z3.exists);
 
-    // Delete key via redis_execute and verify redis_get reports exists=false
     svc.redis_execute(&conn_id, &format!("DEL {k_str}"))
         .await
         .unwrap();
     let after_del = svc.redis_get(&conn_id, &k_str).await.unwrap();
     assert!(!after_del.exists);
 
-    // switch_database DB 0 -> DB 1 -> DB 0
     let db1 = svc.switch_database(&conn_id, "1").await.unwrap();
     match db1 {
         ConnectResponse::Redis { info, .. } => assert_eq!(info.db, 1),
@@ -1163,9 +1086,6 @@ async fn live_service_redis_end_to_end() {
         ConnectResponse::Postgres { .. } => panic!("expected Redis response"),
     }
 
-    // ------------------------------------------------------------------
-    // 5. Cleanup all temporary keys, delete profile, disconnect
-    // ------------------------------------------------------------------
     let mut del_all = format!("DEL {k_str} {k_hash} {k_list} {k_set} {k_zset}");
     for i in 0..total_page_keys {
         del_all.push_str(&format!(" {page_prefix}:{i:03}"));
@@ -1231,7 +1151,6 @@ async fn live_service_pg_stable_row_id_and_database_guard() {
     .await
     .unwrap();
 
-    // Stable, collision-free row_id across reversed sort orders on composite PK with delimiters
     let asc = svc
         .pg_load_table_data_in_database(
             &conn_id,
@@ -1273,14 +1192,12 @@ async fn live_service_pg_stable_row_id_and_database_guard() {
     assert_eq!(asc.rows[1].row_id, desc.rows[1].row_id);
     assert_eq!(asc.rows[2].row_id, desc.rows[0].row_id);
 
-    // Matching expected_database succeeds for DDL & table changes
     let ddl = svc
         .pg_get_ddl_in_database(&conn_id, Some(&pg.database), &schema, "comp_keys")
         .await
         .unwrap();
     assert!(ddl.ddl.contains("comp_keys"));
 
-    // Stale expected_database rejects execute, load, DDL, and apply WITHOUT mutating or disconnecting
     let stale_exec = svc
         .execute_in_database(
             &conn_id,
@@ -1338,7 +1255,6 @@ async fn live_service_pg_stable_row_id_and_database_guard() {
     assert_eq!(stale_apply.kind, ErrorKind::Validation);
     assert!(!stale_apply.disconnected);
 
-    // Confirm zero side effects from rejected stale requests
     let still_intact = svc
         .execute_in_database(
             &conn_id,
@@ -1349,7 +1265,6 @@ async fn live_service_pg_stable_row_id_and_database_guard() {
         .unwrap();
     assert_eq!(still_intact.rows[0][0].as_deref(), Some("3"));
 
-    // Verify generation bumps and stale-DB guard across real switch_database when mvp_secondary exists
     if databases.iter().any(|d| d == "mvp_secondary") {
         svc.switch_database(&conn_id, "mvp_secondary").await.unwrap();
         assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 1);
@@ -1411,9 +1326,6 @@ async fn live_service_pg_sql_insert_export_restores_generated_and_identity_table
     .await
     .unwrap();
 
-    // 1. Export seeded `public."order items"` (which includes GENERATED ALWAYS `upper_sku`,
-    //    bigint, numeric, boolean, arrays, jsonb, bytea, timestamps, Korean UTF-8, NULL, "")
-    //    and restore it into an identical empty clone table.
     assert!(
         relations
             .iter()
@@ -1440,12 +1352,10 @@ async fn live_service_pg_sql_insert_export_restores_generated_and_identity_table
     assert!(!seeded.rows.is_empty());
     assert!(seeded.columns.iter().any(|c| c.name == "upper_sku" && c.is_generated));
 
-    // Display formats still contain the generated column
     let csv = export_pg_table_data(&seeded, ExportFormat::Csv);
     assert!(csv.contains("upper_sku"));
     assert!(csv.contains("SKU-KR-001"));
 
-    // SQL INSERT omits `upper_sku` and restores cleanly into an identical empty clone table
     let exported_order_items_sql = export_pg_table_data(&seeded, ExportFormat::SqlInsert);
     assert!(exported_order_items_sql.contains("INSERT INTO \"public\".\"order items\""));
     assert!(!exported_order_items_sql.contains("\"upper_sku\""));
@@ -1487,8 +1397,6 @@ async fn live_service_pg_sql_insert_export_restores_generated_and_identity_table
         assert_eq!(copy.cells, orig.cells);
     }
 
-    // 2. Restore tables with GENERATED ALWAYS AS IDENTITY (+ GENERATED STORED) and
-    //    GENERATED BY DEFAULT AS IDENTITY directly via exported SQL INSERT.
     svc.execute(
         &conn_id,
         &format!(
@@ -1608,8 +1516,6 @@ async fn live_service_pg_sql_insert_export_restores_generated_and_identity_table
         assert_eq!(copy.cells, orig.cells);
     }
 
-    // 3. Table where EVERY column is GENERATED ALWAYS AS (...) STORED emits
-    //    `INSERT INTO ... DEFAULT VALUES;` per row and restores exact row count into an empty clone.
     svc.execute(
         &conn_id,
         &format!(
@@ -1724,7 +1630,6 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
     .await
     .unwrap();
 
-    // Confirm both parent and child rows share the exact same physical ctid `(0,1)`.
     let ctids = svc
         .execute(
             &conn_id,
@@ -1739,7 +1644,6 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
     assert_eq!(ctids.rows[1][1].as_deref(), Some("(0,1)"));
     assert_ne!(ctids.rows[0][0], ctids.rows[1][0]);
 
-    // Parent table without PK is strictly read-only with distinct row_ids.
     let parent_data = svc
         .pg_load_table_data(
             &conn_id,
@@ -1764,7 +1668,6 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
         "inherited parent rows sharing ctid (0,1) must still have unique row_ids"
     );
 
-    // Attempting to apply changes against the PK-less inherited parent is rejected.
     let mut expected_cells = HashMap::new();
     expected_cells.insert("note".into(), Some("parent_row".into()));
     let reject_ctid = svc
@@ -1793,7 +1696,6 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
         "상속 부모 테이블은 인라인 편집을 지원하지 않습니다. 자식 테이블에서 편집하거나 SQL 탭을 사용하세요."
     );
 
-    // Neither row was touched.
     let intact = svc
         .execute(
             &conn_id,
@@ -1803,7 +1705,6 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
         .unwrap();
     assert_eq!(intact.rows[0][0].as_deref(), Some("2"));
 
-    // Leaf child table without children of its own remains safely editable via ctid.
     let child_data = svc
         .pg_load_table_data(
             &conn_id,
@@ -1873,7 +1774,6 @@ async fn live_service_pg_pk_inherits_parent_is_read_only_and_partitioned_pk_stay
     .await
     .unwrap();
 
-    // Confirm regular INHERITS parent returns two colliding rows with id = 1.
     let colliding = svc
         .execute(
             &conn_id,
@@ -1887,7 +1787,6 @@ async fn live_service_pg_pk_inherits_parent_is_read_only_and_partitioned_pk_stay
     assert_eq!(colliding.rows[0][0].as_deref(), Some("1"));
     assert_eq!(colliding.rows[1][0].as_deref(), Some("1"));
 
-    // PK-having INHERITS parent must be strictly read-only with PgIdentityMode::None and unique row_ids.
     let expected_reason =
         "상속 부모 테이블은 인라인 편집을 지원하지 않습니다. 자식 테이블에서 편집하거나 SQL 탭을 사용하세요.";
     let parent_data = svc
@@ -1914,7 +1813,6 @@ async fn live_service_pg_pk_inherits_parent_is_read_only_and_partitioned_pk_stay
         "inherited parent rows sharing id = 1 must still have unique row_ids"
     );
 
-    // Attempting PK-based delete against the PK-having inherited parent must be rejected.
     let reject_pk = svc
         .pg_apply_table_changes(
             &conn_id,
@@ -1938,7 +1836,6 @@ async fn live_service_pg_pk_inherits_parent_is_read_only_and_partitioned_pk_stay
     assert!(!reject_pk.disconnected);
     assert_eq!(reject_pk.message, expected_reason);
 
-    // Both parent and child rows with id = 1 remain completely intact.
     let intact = svc
         .execute(
             &conn_id,
@@ -1948,7 +1845,6 @@ async fn live_service_pg_pk_inherits_parent_is_read_only_and_partitioned_pk_stay
         .unwrap();
     assert_eq!(intact.rows[0][0].as_deref(), Some("2"));
 
-    // Declarative partitioned table ("p") with PK stays editable via PrimaryKey.
     let part_data = svc
         .pg_load_table_data(
             &conn_id,
@@ -2006,7 +1902,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     let stale_key = format!("{prefix}:stale_must_not_exist");
     let db1_key = format!("{prefix}:db1_ok");
 
-    // Matching DB 0 command succeeds and reports current_db == 0
     let ping0 = svc
         .redis_execute_in_db(&conn_id, Some(0), "PING".into())
         .await
@@ -2015,7 +1910,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     assert_eq!(ping0.current_db, 0);
     assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 0);
 
-    // Console SELECT 1 updates authoritative DB, propagates current_db == 1, and bumps generation
     let sel1 = svc
         .redis_execute_in_db(&conn_id, Some(0), "SELECT 1\nPING".into())
         .await
@@ -2024,7 +1918,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     assert_eq!(sel1.current_db, 1);
     assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 1);
 
-    // Stale requests targeting DB 0 are rejected across all guarded Redis methods without side effects
     let stale_scan = svc
         .redis_scan_in_db(&conn_id, Some(0), Some(format!("{prefix}:*")), Some(0), Some(20))
         .await
@@ -2064,7 +1957,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     assert_eq!(stale_exec.kind, ErrorKind::Validation);
     assert!(!stale_exec.disconnected);
 
-    // Matching DB 1 requests succeed and confirm stale writes never landed
     let stale_check = svc
         .redis_get_in_db(&conn_id, Some(1), stale_key.clone())
         .await
@@ -2091,7 +1983,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
         .unwrap();
     assert!(scanned.keys.iter().any(|k| k.key == db1_key));
 
-    // switch_database back to DB 0 bumps generation and invalidates DB 1 expected_db
     svc.switch_database(&conn_id, "0").await.unwrap();
     assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 2);
 
@@ -2102,8 +1993,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     assert_eq!(stale_db1.kind, ErrorKind::Validation);
     assert!(!stale_db1.disconnected);
 
-    // Script where SELECT 1 succeeds before a later command errors still updates authoritative DB
-    // and bumps generation so subsequent DB 0 requests are rejected.
     let partial_err = svc
         .redis_execute_in_db(&conn_id, Some(0), format!("SELECT 1\nHGETALL {db1_key}"))
         .await
@@ -2120,7 +2009,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
         .unwrap_err();
     assert_eq!(rejected_after_partial.kind, ErrorKind::Validation);
 
-    // Unbalanced MULTI / EXEC / DISCARD scripts are rejected before executing on the wire
     for unbalanced in [
         "MULTI\nSELECT 2",
         "EXEC",
@@ -2137,7 +2025,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
         assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 3);
     }
 
-    // Discarded transaction inside one script leaves DB and generation unchanged
     let discarded = svc
         .redis_execute_in_db(&conn_id, Some(1), "MULTI\nSELECT 2\nDISCARD".into())
         .await
@@ -2146,7 +2033,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 1);
     assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 3);
 
-    // Queue-time error inside MULTI automatically cleans up via DISCARD without poisoning session
     let queue_err = svc
         .redis_execute_in_db(
             &conn_id,
@@ -2165,7 +2051,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
         .unwrap();
     assert_eq!(ping_after_queue_err.formatted, "PONG");
 
-    // Balanced MULTI; SELECT 0; EXEC within one script updates authoritative DB & bumps generation
     let multi_exec = svc
         .redis_execute_in_db(&conn_id, Some(1), "MULTI\nSELECT 0\nPING\nEXEC".into())
         .await
@@ -2174,7 +2059,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 0);
     assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 4);
 
-    // Partial runtime command error inside MULTI/EXEC still tracks committed SELECT 1 accurately
     let multi_partial = svc
         .redis_execute_in_db(
             &conn_id,
@@ -2194,7 +2078,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
         .unwrap();
     assert_eq!(ping_after_multi_partial.formatted, "PONG");
 
-    // RESET resets authoritative DB back to 0 and bumps generation (re-authenticating if needed)
     let reset_script = match (&parsed_redis.username, &parsed_redis.password) {
         (Some(u), Some(p)) => format!("RESET\nAUTH \"{u}\" \"{p}\"\nPING"),
         (None, Some(p)) => format!("RESET\nAUTH \"{p}\"\nPING"),
@@ -2209,7 +2092,6 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
     assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 0);
     assert_eq!(svc.session_generation(&conn_id).await.unwrap(), 6);
 
-    // Clean up temporary key on DB 1 and disconnect
     let cleanup = svc
         .redis_execute_in_db(&conn_id, Some(0), format!("SELECT 1\nDEL {db1_key}"))
         .await
@@ -2257,7 +2139,6 @@ async fn live_service_redis_switch_db_bumps_generation_when_scan_fails_after_sel
         r#"EVAL "return redis.call('DEL', string.char(255, 254) .. '{suffix}')" 0"#
     );
 
-    // Seed a non-UTF-8 key in DB 1, then return cleanly to DB 0.
     svc.redis_execute_in_db(&conn_id, Some(0), format!("SELECT 1\n{set_nonutf8_script}"))
         .await
         .unwrap();
@@ -2266,7 +2147,6 @@ async fn live_service_redis_switch_db_bumps_generation_when_scan_fails_after_sel
     let gen_before = svc.session_generation(&conn_id).await.unwrap();
     assert_eq!(svc.redis_current_db(&conn_id).await.unwrap(), 0);
 
-    // Switching to DB 1 runs SELECT 1 (succeeds) followed by SCAN (fails on non-UTF-8 key).
     let switch_res = svc.switch_database(&conn_id, "1").await;
     let observed_db = svc.redis_current_db(&conn_id).await;
     let gen_after = svc.session_generation(&conn_id).await;
@@ -2277,7 +2157,6 @@ async fn live_service_redis_switch_db_bumps_generation_when_scan_fails_after_sel
         .redis_execute_in_db(&conn_id, Some(1), "PING".into())
         .await;
 
-    // Always clean up the non-UTF-8 key in DB 1 before checking assertions.
     let _ = svc
         .redis_execute(&conn_id, &format!("SELECT 1\n{del_nonutf8_script}"))
         .await;
@@ -2293,7 +2172,6 @@ async fn live_service_redis_switch_db_bumps_generation_when_scan_fails_after_sel
     assert!(!stale_err.disconnected);
     assert_eq!(ok_db1.unwrap().formatted, "PONG");
 
-    // After cleanup, switching back and forth between DB 0 and DB 1 succeeds cleanly.
     svc.switch_database(&conn_id, "0").await.unwrap();
     svc.switch_database(&conn_id, "1").await.unwrap();
     svc.disconnect(&conn_id).await.unwrap();
@@ -2365,8 +2243,6 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
     assert!(src_data.columns[0].is_identity);
     assert!(src_data.columns[2].is_generated);
 
-    // Combine an existing row (explicit identity id=1, explicit NULL note) and a staged
-    // insert row (DEFAULT identity id, DEFAULT NOT NULL columns, literal 'DEFAULT' text note).
     let export_rows = vec![
         vec![
             SqlExportCell::Value("1".into()),
@@ -2393,7 +2269,6 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
     assert!(sql.contains("VALUES (1, 'existing-sku', 'confirmed', 5, NULL);"));
     assert!(sql.contains("VALUES (DEFAULT, 'new-sku', DEFAULT, DEFAULT, 'DEFAULT');"));
 
-    // Restore exported SQL into an identical empty PostgreSQL table.
     let dst_sql = sql.replace(
         &format!("\"{schema}\".\"tri_state_src\""),
         &format!("\"{schema}\".\"tri_state_dst\""),
@@ -2417,7 +2292,6 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
         .unwrap();
     assert_eq!(restored.rows.len(), 2);
 
-    // Existing row preserved explicit id=1, explicit values, recomputed generated col, explicit NULL
     assert_eq!(restored.rows[0].cells[0].as_deref(), Some("1"));
     assert_eq!(restored.rows[0].cells[1].as_deref(), Some("existing-sku"));
     assert_eq!(restored.rows[0].cells[2].as_deref(), Some("EXISTING-SKU"));
@@ -2425,7 +2299,6 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
     assert_eq!(restored.rows[0].cells[4].as_deref(), Some("5"));
     assert_eq!(restored.rows[0].cells[5], None);
 
-    // Staged row used synced GENERATED ALWAYS AS IDENTITY DEFAULT (-> 2), NOT NULL DEFAULTs, literal 'DEFAULT'
     assert_eq!(restored.rows[1].cells[0].as_deref(), Some("2"));
     assert_eq!(restored.rows[1].cells[1].as_deref(), Some("new-sku"));
     assert_eq!(restored.rows[1].cells[2].as_deref(), Some("NEW-SKU"));
@@ -2433,7 +2306,6 @@ async fn live_service_export_pg_table_cells_restores_identity_default_and_null_c
     assert_eq!(restored.rows[1].cells[4].as_deref(), Some("10"));
     assert_eq!(restored.rows[1].cells[5].as_deref(), Some("DEFAULT"));
 
-    // Subsequent plain auto-generated INSERT advances cleanly to id=3 without PK collision
     svc.execute(
         &conn_id,
         &format!(r#"INSERT INTO "{schema}".tri_state_dst (sku) VALUES ('post-restore');"#),
@@ -2533,9 +2405,6 @@ async fn live_service_export_pg_identity_zero_descending_and_multi_identity_rest
     .await
     .unwrap();
 
-    // ------------------------------------------------------------------
-    // 1. Explicit id = 0 on default ascending identity (MINVALUE 1) + DEFAULT + plain INSERT -> 0, 1, 2
-    // ------------------------------------------------------------------
     let asc_zero_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -2580,9 +2449,6 @@ async fn live_service_export_pg_identity_zero_descending_and_multi_identity_rest
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 2. Descending identity (-1, -2) + DEFAULT + plain INSERT -> -1, -2, -3, -4
-    // ------------------------------------------------------------------
     let desc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -2629,9 +2495,6 @@ async fn live_service_export_pg_identity_zero_descending_and_multi_identity_rest
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 3a. Multi-identity (a, b): (1, 1) + (DEFAULT, 2) + subsequent plain INSERT -> (1, 1), (2, 2), (3, 3)
-    // ------------------------------------------------------------------
     let multi_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -2684,9 +2547,6 @@ async fn live_service_export_pg_identity_zero_descending_and_multi_identity_rest
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 3b. Cross-mixed multi-identity (a, b): (DEFAULT, 1) + (1, DEFAULT) + subsequent plain INSERT -> (1, 2), (2, 1), (3, 3)
-    // ------------------------------------------------------------------
     let multi_sql_2 = export_pg_table_cells(
         &multi_meta,
         &[
@@ -2838,9 +2698,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
     .await
     .unwrap();
 
-    // ------------------------------------------------------------------
-    // 1a. Bounded ascending (1..10): explicit 11 (out of range) + DEFAULT + plain INSERT -> 11, 1, 2
-    // ------------------------------------------------------------------
     let asc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -2885,9 +2742,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 1b. Bounded ascending (1..10): explicit 3 and 11 + DEFAULT + plain INSERT -> 3, 11, 4, 5
-    // ------------------------------------------------------------------
     let asc_mixed_sql = export_pg_table_cells(
         &asc_meta,
         &[
@@ -2925,9 +2779,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 2a. Bounded descending (-10..-1): explicit -11 + DEFAULT + plain INSERT -> -11, -1, -2
-    // ------------------------------------------------------------------
     let desc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -2972,9 +2823,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 2b. Bounded descending (-10..-1): explicit -2 and -11 + DEFAULT + plain INSERT -> -2, -11, -3, -4
-    // ------------------------------------------------------------------
     let desc_mixed_sql = export_pg_table_cells(
         &desc_meta,
         &[
@@ -3012,10 +2860,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 3a..3e. Cross-mixed multi-identity with exact integral numeric literals
-    // ("1.0", "1e0", "1.", ".5e1", "+1.0") + post-restore plain INSERT
-    // ------------------------------------------------------------------
     let multi_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -3112,10 +2956,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         );
     }
 
-    // ------------------------------------------------------------------
-    // 3f. Table literally named "s" avoids alias collision in setval SQL
-    //     (explicit ID + DEFAULT + post-restore plain INSERT -> 1, 2, 3)
-    // ------------------------------------------------------------------
     let table_s_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -3156,9 +2996,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 4. Cross-mixed bounded ascending (1..10) with both in-range (3) and out-of-range (11) later explicit values
-    // ------------------------------------------------------------------
     let bounded_multi_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -3217,11 +3054,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 5. Cross-mixed multi-identity with PostgreSQL 16 radix (0x/0o/0b) and
-    //    underscore-separated integer literals: zero 23505 collisions and exact
-    //    restored integer values, plus post-restore plain INSERT
-    // ------------------------------------------------------------------
     let multi_radix_sql = export_pg_table_cells(
         &multi_meta,
         &[
@@ -3313,10 +3145,6 @@ async fn live_service_export_pg_bounded_sequences_and_numeric_literal_identity_r
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 6. Malformed PG 16 radix/underscore and fractional literals are emitted
-    //    quoted and rejected by PostgreSQL 16 with SQLSTATE 22P02
-    // ------------------------------------------------------------------
     for bad_literal in ["0x1_", "1__0", "1.2"] {
         svc.execute(
             &conn_id,
@@ -3450,9 +3278,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
     .await
     .unwrap();
 
-    // ------------------------------------------------------------------
-    // 1. Ascending START 1 INCREMENT 2 MAXVALUE 10 NO CYCLE (lattice {1, 3, 5, 7, 9})
-    // ------------------------------------------------------------------
     let step_asc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -3463,7 +3288,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         .await
         .unwrap();
 
-    // 1a. Explicit 10 (unreachable even value) + DEFAULT + plain INSERT -> 10, 1, 3
     let asc_10_sql = export_pg_table_cells(
         &step_asc_meta,
         &[
@@ -3499,7 +3323,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         ]
     );
 
-    // 1b. Explicit 3, 10 + DEFAULT + plain INSERT -> 3, 10, 5, 7
     let asc_3_10_sql = export_pg_table_cells(
         &step_asc_meta,
         &[
@@ -3537,7 +3360,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         ]
     );
 
-    // 1c. Explicit 1, 9 (9 is terminal on lattice: 9 + 2 = 11 > 10) + DEFAULT -> 1, 9, 3
     let asc_1_9_sql = export_pg_table_cells(
         &step_asc_meta,
         &[
@@ -3568,9 +3390,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 2. Descending START -1 INCREMENT -2 MINVALUE -10 MAXVALUE -1 NO CYCLE (lattice {-1, -3, -5, -7, -9})
-    // ------------------------------------------------------------------
     let step_desc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -3581,7 +3400,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         .await
         .unwrap();
 
-    // 2a. Explicit -10 (unreachable) + DEFAULT + plain INSERT -> -10, -1, -3
     let desc_neg10_sql = export_pg_table_cells(
         &step_desc_meta,
         &[
@@ -3617,7 +3435,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         ]
     );
 
-    // 2b. Explicit -3, -10 + DEFAULT + plain INSERT -> -3, -10, -5, -7
     let desc_neg3_neg10_sql = export_pg_table_cells(
         &step_desc_meta,
         &[
@@ -3655,7 +3472,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         ]
     );
 
-    // 2c. Explicit -1, -9 (-9 is terminal on lattice: -9 + -2 = -11 < -10) + DEFAULT -> -1, -9, -3
     let desc_neg1_neg9_sql = export_pg_table_cells(
         &step_desc_meta,
         &[
@@ -3686,9 +3502,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 3. Cross-mixed multi-identity with stepped batch VALUES (a: 3 reachable, 10 unreachable)
-    // ------------------------------------------------------------------
     let step_multi_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -3747,10 +3560,6 @@ async fn live_service_export_pg_stepped_sequence_lattice_and_non_integer_rejecti
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 4. Non-integer literal "1.2" on identity column is quoted and rejected by PostgreSQL
-    //    with SQLSTATE 22P02 instead of silently rounding to 1 and causing a PK collision (23505)
-    // ------------------------------------------------------------------
     let non_int_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -3901,9 +3710,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
     .await
     .unwrap();
 
-    // ------------------------------------------------------------------
-    // 1. Ascending START 1 INCREMENT 2 MAXVALUE 10 NO CYCLE
-    // ------------------------------------------------------------------
     let win_asc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -3914,7 +3720,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         .await
         .unwrap();
 
-    // 1a. Explicit 7, 9 + DEFAULT + plain INSERT -> 7, 9, 1, 3
     let asc_7_9_sql = export_pg_table_cells(
         &win_asc_meta,
         &[
@@ -3952,7 +3757,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 1b. Explicit 7 + DEFAULT + DEFAULT + plain INSERT -> d1 takes monotonic 9, d2 takes gap 1, post takes 3
     let asc_7_two_defs_sql = export_pg_table_cells(
         &win_asc_meta,
         &[
@@ -3990,7 +3794,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 1c. Exhausted NO CYCLE sequence (1, 3, 5, 7, 9) + DEFAULT -> rightly raises SQLSTATE 2200H
     let asc_full_sql = export_pg_table_cells(
         &win_asc_meta,
         &[
@@ -4014,8 +3817,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
     assert_eq!(asc_full_err.kind, ErrorKind::Sql);
     assert_eq!(asc_full_err.code.as_deref(), Some("2200H"));
 
-    // 1d. Fragmented gaps: 3, 7, 9 + DEFAULT + DEFAULT -> restores [1, 3, 5, 7, 9],
-    //     and subsequent plain INSERT raises 2200H (exhausted)
     let asc_frag_sql = export_pg_table_cells(
         &win_asc_meta,
         &[
@@ -4059,8 +3860,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
     assert_eq!(asc_frag_post_err.kind, ErrorKind::Sql);
     assert_eq!(asc_frag_post_err.code.as_deref(), Some("2200H"));
 
-    // 1e. Trailing sync after DEFAULT: 3, 9 + DEFAULT restores [1, 3, 9],
-    //     and subsequent plain INSERT succeeds with 5 (no 23505 collision with 3)
     let asc_trail_sql = export_pg_table_cells(
         &win_asc_meta,
         &[
@@ -4113,8 +3912,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 1f. Exhausted sequence after TRUNCATE without RESTART IDENTITY, then restore unreachable explicit 2
-    //     + DEFAULT + subsequent plain INSERT -> resets cleanly to seqstart and yields [1, 2, 3]
     svc.execute(
         &conn_id,
         &format!(
@@ -4173,9 +3970,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 2. Descending START -1 INCREMENT -2 MINVALUE -10 MAXVALUE -1 NO CYCLE
-    // ------------------------------------------------------------------
     let win_desc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -4186,7 +3980,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         .await
         .unwrap();
 
-    // 2a. Explicit -7, -9 + DEFAULT + plain INSERT -> -7, -9, -1, -3
     let desc_neg7_neg9_sql = export_pg_table_cells(
         &win_desc_meta,
         &[
@@ -4224,7 +4017,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 2b. Explicit -7 + DEFAULT + DEFAULT + plain INSERT -> d1 takes monotonic -9, d2 takes gap -1, post takes -3
     let desc_neg7_two_defs_sql = export_pg_table_cells(
         &win_desc_meta,
         &[
@@ -4262,8 +4054,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 2c. Descending fragmented gaps: -3, -7, -9 + DEFAULT + DEFAULT -> restores [-9, -7, -5, -3, -1],
-    //     and subsequent plain INSERT raises 2200H
     let desc_frag_sql = export_pg_table_cells(
         &win_desc_meta,
         &[
@@ -4307,8 +4097,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
     assert_eq!(desc_frag_post_err.kind, ErrorKind::Sql);
     assert_eq!(desc_frag_post_err.code.as_deref(), Some("2200H"));
 
-    // 2d. Descending trailing sync after DEFAULT: -3, -9 + DEFAULT restores [-9, -3, -1],
-    //     and subsequent plain INSERT succeeds with -5
     let desc_trail_sql = export_pg_table_cells(
         &win_desc_meta,
         &[
@@ -4361,8 +4149,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 2e. Exhausted descending sequence after TRUNCATE without RESTART IDENTITY, then restore unreachable
-    //     explicit -2 + DEFAULT + subsequent plain INSERT -> resets cleanly to seqstart and yields [-3, -2, -1]
     svc.execute(
         &conn_id,
         &format!(
@@ -4423,10 +4209,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 3. Ascending CYCLE START 6 MINVALUE 1 MAXVALUE 10 INCREMENT 2
-    //    Sequence order: 6, 8, 10, 1, 3, 5, 7, 9 (2 and 4 are unreachable)
-    // ------------------------------------------------------------------
     let cycle_asc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -4437,7 +4219,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         .await
         .unwrap();
 
-    // 3a. Explicit 2, 4 (unreachable pre-start even values) + DEFAULT + plain INSERT -> 2, 4, 6, 8
     let cycle_2_4_sql = export_pg_table_cells(
         &cycle_asc_meta,
         &[
@@ -4475,7 +4256,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 3b. Explicit 6, 8, 10 + DEFAULT + plain INSERT -> 6, 8, 10, 1, 3
     let cycle_6_8_10_sql = export_pg_table_cells(
         &cycle_asc_meta,
         &[
@@ -4515,8 +4295,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 3c. Explicit 1, 3, 5, 7, 9 (all post-wrap odd slots) + DEFAULT + DEFAULT -> 1, 3, 5, 7, 9, 6, 8
-    //     Verifies parity-aware collision check: odd 7 does NOT block even window [6, 8].
     let cycle_odds_sql = export_pg_table_cells(
         &cycle_asc_meta,
         &[
@@ -4555,7 +4333,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 3d. Explicit 6, 8, 3, 5, 7, 9 + DEFAULT + DEFAULT -> fills both remaining slots {1, 10} cleanly
     let cycle_wrap_sql = export_pg_table_cells(
         &cycle_asc_meta,
         &[
@@ -4596,8 +4373,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 3e. Explicit SINGLE unreachable value 2 ONLY + DEFAULT + plain INSERT -> [2, 6, 8]
-    //     (sequence stays untouched at START 6 instead of stepping to unreachable 4)
     let cycle_single_2_sql = export_pg_table_cells(
         &cycle_asc_meta,
         &[
@@ -4633,10 +4408,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 4. Descending CYCLE START -6 MINVALUE -10 MAXVALUE -1 INCREMENT -2
-    //    Sequence order: -6, -8, -10, -1, -3, -5, -7, -9 (-2 and -4 are unreachable)
-    // ------------------------------------------------------------------
     let cycle_desc_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -4647,7 +4418,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         .await
         .unwrap();
 
-    // 4a. Explicit -2, -4 + DEFAULT + plain INSERT -> -2, -4, -6, -8
     let cycle_desc_unreach_sql = export_pg_table_cells(
         &cycle_desc_meta,
         &[
@@ -4685,7 +4455,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 4b. Explicit -6, -8, -10 + DEFAULT + plain INSERT -> -6, -8, -10, -1, -3
     let cycle_desc_pre_sql = export_pg_table_cells(
         &cycle_desc_meta,
         &[
@@ -4725,7 +4494,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 4c. Explicit -1, -3, -5, -7, -9 + DEFAULT + DEFAULT -> -1, -3, -5, -7, -9, -6, -8
     let cycle_desc_odds_sql = export_pg_table_cells(
         &cycle_desc_meta,
         &[
@@ -4764,7 +4532,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // 4d. Explicit SINGLE unreachable value -2 ONLY + DEFAULT + plain INSERT -> [-8, -6, -2]
     let cycle_desc_single_neg2_sql = export_pg_table_cells(
         &cycle_desc_meta,
         &[
@@ -4800,9 +4567,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 5. Extreme 64-bit BIGINT sequence boundaries (i64::MAX and i64::MIN) without overflow
-    // ------------------------------------------------------------------
     let big_max_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -4893,10 +4657,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 6. NO CYCLE with START > MINVALUE (START 6 MINVALUE 1 MAXVALUE 10 INCREMENT 2)
-    //    Values < seqstart (2, 4) are unreachable and never picked; {8, 10} falls back to 6.
-    // ------------------------------------------------------------------
     let nocycle_meta = svc
         .pg_load_table_data(
             &conn_id,
@@ -4966,10 +4726,6 @@ async fn live_service_export_pg_collision_free_windows_and_cycle_lattice_split()
         ]
     );
 
-    // ------------------------------------------------------------------
-    // 7. Cross-mixed multi-identity with 2 consecutive DEFAULTs before later explicit {7, 9}
-    //    -> pre-sync reserves [1, 3] for the 2 DEFAULTs, inserts {7, 9}, trailing sync picks gap 5!
-    // ------------------------------------------------------------------
     let multi_win_meta = svc
         .pg_load_table_data(
             &conn_id,

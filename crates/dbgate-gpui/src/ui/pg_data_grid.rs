@@ -138,9 +138,6 @@ struct ActiveEditCell {
     initial_text: String,
 }
 
-/// Derives a canonical, collision-free edit key from a row's identity so staged updates,
-/// deletes, and snapshots never collide across re-sorts, filters, or pagination even if
-/// positional `row_id` values are reused.
 pub fn stable_row_edit_key(row: &PgDataRow) -> String {
     match &row.identity {
         PgRowIdentity::PrimaryKey { values } => {
@@ -158,8 +155,6 @@ pub fn stable_row_edit_key(row: &PgDataRow) -> String {
     }
 }
 
-/// Formats the pagination and truncation status copy, explicitly distinguishing byte-cap
-/// truncation (including 0-row oversized responses) from row-cap truncation.
 pub fn format_page_range_label(
     shown_rows: usize,
     offset: usize,
@@ -226,9 +221,6 @@ pub fn format_page_range_label(
     }
 }
 
-/// Resolves an inline text submission against the cell's initial value so leaving an
-/// unmodified `NULL` or `DEFAULT` cell on Blur/Enter preserves `NULL`/`DEFAULT` instead of
-/// coercing it into `""` (which would fail non-text validation or dirty a text column).
 pub fn resolve_inline_text_commit(
     initial_cell: &PgCellValue,
     initial_text: &str,
@@ -250,8 +242,6 @@ pub struct StagedInsertRow {
     pub values: BTreeMap<String, PgCellValue>,
 }
 
-/// Preserves any user-reordered column arrangement across table reloads (sort/filter/pagination)
-/// by matching column names from the previous order and appending newly discovered columns at the end.
 pub fn preserve_column_order(
     prev_meta: &[PgColumnMeta],
     prev_order: &[usize],
@@ -287,7 +277,6 @@ pub struct PgGridDelegate {
     owner: WeakEntity<PgDataGridView>,
     columns: Vec<Column>,
     col_meta: Vec<PgColumnMeta>,
-    /// Visual data-column index (`col_ix - 1`) -> canonical index in `col_meta` / `row.cells`.
     column_order: Vec<usize>,
     data: Option<Arc<PgTableData>>,
     editable: bool,
@@ -297,12 +286,9 @@ pub struct PgGridDelegate {
     selected_cell: Option<(usize, usize)>,
     editing_cell: Option<ActiveEditCell>,
     inline_input: Entity<InputState>,
-    /// Map of `stable_row_edit_key -> (column_name -> PgCellValue)`
     staged_updates: BTreeMap<String, BTreeMap<String, PgCellValue>>,
     staged_deletes: HashSet<String>,
     staged_inserts: Vec<StagedInsertRow>,
-    /// Original row snapshots keyed by `stable_row_edit_key` so `PgRowIdentity` and
-    /// `expected_cells` survive server-side pagination/sorting before Apply.
     staged_row_snapshots: HashMap<String, PgDataRow>,
     next_insert_seq: usize,
 }
@@ -337,7 +323,6 @@ pub fn next_staged_insert_id(next_seq: &mut usize) -> String {
     format!("new-{seq}")
 }
 
-/// Builds an optimistic-concurrency `expected_cells` snapshot from the originally loaded row.
 pub fn build_expected_cells(
     col_meta: &[PgColumnMeta],
     row: &PgDataRow,
@@ -352,11 +337,6 @@ pub fn build_expected_cells(
         .collect()
 }
 
-/// Constructs a real [`PgTableChangesInput`] carrying `PgRowIdentity`, `expected_cells`,
-/// and column-name-keyed cell changes, ready for `validate_and_normalize_table_changes`.
-///
-/// Looks up original rows in `row_snapshots` first (preserving staged edits across pagination)
-/// and falls back to the currently loaded `rows` slice.
 #[allow(clippy::too_many_arguments)]
 pub fn build_pg_table_changes_input(
     schema: &str,
@@ -500,7 +480,6 @@ impl PgGridDelegate {
         }
     }
 
-    // Borrow full values for rendering and sizing. Only an active editor needs an owned copy.
     fn cell(&self, row_ix: usize, ix: usize) -> (GridCell<'_>, bool) {
         let name = &self.col_meta[ix].name;
         let staged = if let Some(insert) = self.staged_inserts.get(row_ix) {
@@ -720,8 +699,6 @@ impl TableDelegate for PgGridDelegate {
             ColumnSort::Descending => Some(PgSortDirection::Desc),
             ColumnSort::Default => None,
         };
-        // Defer on the window (not via TableState's Context) so TableState is not leased when
-        // apply_column_sort reads/updates it.
         let owner = self.owner.clone();
         window.defer(cx, move |window, cx| {
             if let Some(owner) = owner.upgrade() {
@@ -1548,8 +1525,6 @@ impl PgDataGridView {
         cx.notify();
     }
 
-    /// Marks the grid disconnected while keeping staged unsaved edits and loaded rows visible
-    /// for review, export, discard, or tab close.
     pub fn mark_disconnected(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
         self.db_switching = false;
@@ -1779,7 +1754,6 @@ impl PgDataGridView {
         }
     }
 
-    /// Demo / test helper to stage realistic dirty cell edits and open an inline editor.
     pub fn trigger_demo_dirty_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
@@ -2043,7 +2017,6 @@ impl PgDataGridView {
                     direction: dir,
                 },
             );
-            // Keep up to 3 stacked sort columns cleanly.
             self.active_sort.truncate(3);
         }
         self.offset = 0;
@@ -2138,9 +2111,6 @@ impl PgDataGridView {
         }
     }
 
-    /// Builds an effective tri-state export snapshot (`Value` / `Null` / `Default`) reflecting
-    /// the currently loaded rows merged with staged updates, staged deletes, staged inserts,
-    /// and any active uncommitted inline cell edit.
     pub fn build_effective_export_cells(
         &self,
         cx: &App,
@@ -2171,7 +2141,6 @@ impl PgDataGridView {
         let deletes = &delegate.staged_deletes;
         let mut inserts = delegate.staged_inserts.clone();
 
-        // Apply active uncommitted inline cell edit when modified.
         if let Some(active) = delegate.editing_cell.as_ref() {
             let current_text = self.editor_value(cx).to_string();
             if current_text.as_str() != active.initial_text.as_str() {
@@ -2210,7 +2179,6 @@ impl PgDataGridView {
         let mut seen_keys = HashSet::new();
         let mut merged_rows = Vec::with_capacity(resp.rows.len() + inserts.len());
 
-        // Apply staged updates and drop staged deletes on loaded rows.
         for row in &resp.rows {
             let row_key = stable_row_edit_key(row);
             seen_keys.insert(row_key.clone());
@@ -2228,7 +2196,6 @@ impl PgDataGridView {
             merged_rows.push(cells);
         }
 
-        // Preserve any off-page staged updates captured in row snapshots before pagination.
         for (row_key, col_edits) in &updates {
             if seen_keys.contains(row_key) || deletes.contains(row_key) {
                 continue;
@@ -2244,8 +2211,6 @@ impl PgDataGridView {
             }
         }
 
-        // Append staged insert rows, mapping omitted identity/default/read-only columns to Default
-        // and omitted nullable columns without defaults to Null.
         for ins in &inserts {
             let cells = resp
                 .columns
@@ -2267,10 +2232,6 @@ impl PgDataGridView {
         Some((resp, merged_rows))
     }
 
-    /// Builds an export snapshot reflecting the currently loaded rows merged with any staged
-    /// updates, staged deletes, staged inserts, and active uncommitted inline cell edit.
-    ///
-    /// When there are no unsaved edits (`dirty_count == 0`), returns `last_loaded_data` verbatim.
     pub fn build_effective_export_table_data(&self, cx: &App) -> Option<PgTableDataResponse> {
         let (mut resp, cell_rows) = self.build_effective_export_cells(cx)?;
         if self.dirty_count(cx) == 0 {
@@ -2294,10 +2255,6 @@ impl PgDataGridView {
         Some(resp)
     }
 
-    /// Formats the effective table data (including any unsaved staged edits) into an export payload.
-    ///
-    /// Returns `None` while Apply, data load, or post-Apply reload is pending/failed so stale
-    /// pre-Apply rows cannot be exported.
     pub fn prepare_export_payload(&self, format: ExportFormat, cx: &App) -> Option<ExportPayload> {
         if self.applying || self.loading || self.pending_post_apply_reload {
             return None;
@@ -2729,6 +2686,25 @@ impl PgDataGridView {
         ok
     }
 
+    fn handle_inline_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.expanded(cx)
+            || !self.relations.is_empty()
+            || self.table_state.read(cx).delegate().editing_cell.is_none()
+        {
+            return false;
+        }
+        let ime_composing = self
+            .inline_input
+            .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
+        if ime_composing {
+            self.inline_input
+                .update(cx, |input, cx| input.unmark_text(window, cx));
+        } else {
+            self.cancel_inline_edit(window, cx);
+        }
+        true
+    }
+
     fn cancel_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
         window.focus(&self.table_state.read(cx).focus_handle(cx), cx);
@@ -2972,7 +2948,6 @@ impl PgDataGridView {
                         view.table_state.update(cx, |table, cx| {
                             let d = table.delegate_mut();
                             d.editing_cell = None;
-                            // Remove only the submitted change set so any subsequent edits are preserved.
                             for (row_key, cols) in &submitted_updates {
                                 if let Some(staged_cols) = d.staged_updates.get_mut(row_key) {
                                     for (col_name, submitted_val) in cols {
@@ -3087,19 +3062,21 @@ impl Render for PgDataGridView {
         v_flex()
             .size_full().relative()
             .bg(palette.canvas)
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+                if this.handle_inline_escape(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &gpui_component::dialog::Cancel, window, cx| {
+                if this.handle_inline_escape(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if this.expanded(cx) || !this.relations.is_empty() { return; }
-                if event.keystroke.key == "escape" && is_editing {
-                    // Let Escape cancel active Korean IME preedit composition instead of
-                    // discarding the inline cell editor.
-                    let ime_composing = this
-                        .inline_input
-                        .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
-                    if !ime_composing {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                        this.cancel_inline_edit(window,cx);
-                    }
+                if event.keystroke.key == "escape" && this.handle_inline_escape(window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
                 } else if matches!(event.keystroke.key.as_str(), "enter" | "f2")
                     && !event.keystroke.modifiers.modified()
                     && !is_editing
@@ -3128,7 +3105,6 @@ impl Render for PgDataGridView {
                     }
                 }
             }))
-            // Row 1: Relation header + Data/DDL toggle + Export + Add Row + Refresh
             .child(
                 h_flex()
                     .w_full()
@@ -3401,7 +3377,6 @@ impl Render for PgDataGridView {
                         .child(tr!("서버 연결이 끊어졌습니다. 저장되지 않은 편집 내용은 검토·내보내기·취소(Discard)를 위해 안전하게 유지됩니다.", "Disconnected. Your unsaved edits are available for review, export or discard.")),
                 )
             })
-            // Read-only reason banner (when applicable)
             .when_some(
                 if !editable && self.view_mode == GridViewMode::Data {
                     read_only_reason
@@ -3422,7 +3397,6 @@ impl Render for PgDataGridView {
                     )
                 },
             )
-            // Pending changes bar
             .when(dirty_count > 0 && self.view_mode == GridViewMode::Data, |this| {
                 this.child(
                     h_flex()
@@ -3486,7 +3460,6 @@ impl Render for PgDataGridView {
                         ),
                 )
             })
-            // Row 2: Quick filter + structured filter + pagination controls
             .when(self.view_mode == GridViewMode::Data, |this| {
                 let col_count = filter_col_names.len();
                 this.child(
@@ -3517,7 +3490,6 @@ impl Render for PgDataGridView {
                                             this.run_quick_filter(window, cx);
                                         })),
                                 )
-                                // Structured filter builder
                                 .when(col_count > 0, |row| {
                                     row.child(
                                         div()
@@ -3565,7 +3537,6 @@ impl Render for PgDataGridView {
                                     )
                                 })
                                 .child(div().flex_1())
-                                // Pagination & column-order controls
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -3626,7 +3597,6 @@ impl Render for PgDataGridView {
                                         ),
                                 ),
                         )
-                        // Active sort + structured filter chips + status notice row
                         .when(
                             !self.active_sort.is_empty()
                                 || !self.active_filters.is_empty()
@@ -3767,7 +3737,6 @@ impl Render for PgDataGridView {
                         .child(err),
                 )
             })
-            // Main body: Virtualized Table or SQL DDL Editor
             .child(div().flex_1().min_h_0().w_full().child(match self.view_mode {
                 GridViewMode::Data => DataTable::new(&self.table_state)
                     .header_row_height(px(header_row_h))
@@ -3814,4 +3783,123 @@ fn format_count(n: usize) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PgDataGridView;
+    use crate::backend::mock::MockBackend;
+    use crate::backend::{DbGateBackend, PgSortDirection};
+    use crate::tokio_bridge::TokioBridge;
+    use gpui::EntityInputHandler as _;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[gpui::test]
+    fn multi_column_sort_caps_at_three_and_escape_preserves_editor_during_ime_preedit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (grid, vcx) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        for col in ["id", "order_no", "status", "amount_krw"] {
+            vcx.update(|window, cx| {
+                grid.update(cx, |g, cx| {
+                    g.apply_column_sort(col.into(), Some(PgSortDirection::Asc), window, cx);
+                });
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let active_cols: Vec<String> = vcx.update(|_, cx| {
+            grid.read(cx)
+                .active_sort
+                .iter()
+                .map(|s| s.column.clone())
+                .collect()
+        });
+        assert_eq!(active_cols, vec!["amount_krw", "status", "order_no"]);
+
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 1, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| {
+                grid.read(cx)
+                    .table_state()
+                    .read(cx)
+                    .delegate()
+                    .editing_cell
+                    .is_some()
+            }),
+            "editing_cell must be active before IME preedit"
+        );
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.inline_input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| {
+                grid.read(cx)
+                    .table_state()
+                    .read(cx)
+                    .delegate()
+                    .editing_cell
+                    .is_some()
+            }),
+            "first Escape during IME preedit must keep inline editor open"
+        );
+        assert!(vcx.update(|window, cx| {
+            let input = grid.read(cx).inline_input.clone();
+            input.update(cx, |input, cx| input.marked_text_range(window, cx).is_none())
+        }));
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| {
+            grid.read(cx)
+                .table_state()
+                .read(cx)
+                .delegate()
+                .editing_cell
+                .is_none()
+        }));
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+    }
 }

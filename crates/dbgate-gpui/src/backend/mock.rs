@@ -2626,7 +2626,6 @@ impl DbGateBackend for MockBackend {
             ));
         }
 
-        // Pre-validate expected_cells for atomic optimistic concurrency semantics
         for upd in &changes.updates {
             let row = store
                 .rows

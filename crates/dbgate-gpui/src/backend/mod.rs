@@ -22,14 +22,13 @@ pub type BackendResult<T> = std::result::Result<T, CommandError>;
 pub type EngineKind = SavedEngine;
 pub type SavedFolder = SavedConnectionFolder;
 
-/// Palette of accent colors matching DbGate.rs's connection appearance swatches.
 pub const APPEARANCE_COLORS: &[u32] = &[
-    0x74baff, // Sky Blue (default PG)
-    0x60d6b0, // Mint
-    0xf5c163, // Amber
-    0xff8585, // Coral Red (default Prod)
-    0xbf9cff, // Lavender
-    0xff9d70, // Warm Orange (default Redis)
+    0x74baff,
+    0x60d6b0,
+    0xf5c163,
+    0xff8585,
+    0xbf9cff,
+    0xff9d70,
 ];
 
 pub fn default_accent_for_engine(engine: EngineKind, is_production: bool) -> u32 {
@@ -43,7 +42,6 @@ pub fn default_accent_for_engine(engine: EngineKind, is_production: bool) -> u32
     }
 }
 
-/// Client-side visual badge & color preferences stored alongside `connections.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileAppearance {
@@ -60,7 +58,6 @@ impl ProfileAppearance {
     }
 }
 
-/// Saved connection profile combining `dbgate_core::SavedConnectionProfile` with client appearance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedProfile {
@@ -126,7 +123,6 @@ pub struct WorkspaceLayout {
 pub struct PgRelation {
     pub schema: String,
     pub name: String,
-    /// `"table"`, `"view"`, `"materialized_view"`, or `"foreign_table"`
     pub kind: String,
     pub estimated_rows: Option<u64>,
 }
@@ -361,6 +357,25 @@ impl ConnectSession {
         }
     }
 
+    pub fn tls_active(&self) -> bool {
+        match self {
+            Self::Postgres { info, .. } => info.ssl_active,
+            Self::Redis { info, .. } => info.tls_active,
+        }
+    }
+
+    pub fn server_version(&self) -> &str {
+        match self {
+            Self::Postgres { info, .. } => &info.server_version,
+            Self::Redis { info, .. } => &info.server_version,
+        }
+    }
+
+    pub fn server_version_display(&self) -> String {
+        format_server_version(self.engine(), self.server_version())
+            .unwrap_or_else(|| tr!("버전 확인 불가", "Version unavailable").to_owned())
+    }
+
     pub fn db_label(&self) -> String {
         match self {
             Self::Postgres { info, .. } => info.database.clone(),
@@ -396,6 +411,29 @@ impl ConnectSession {
             Self::Postgres { .. } => false,
             Self::Redis { keys_stale, .. } => *keys_stale,
         }
+    }
+}
+
+pub fn format_server_version(engine: EngineKind, server_version: &str) -> Option<String> {
+    let trimmed = server_version.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    let engine_name = match engine {
+        EngineKind::Postgres => "PostgreSQL",
+        EngineKind::Redis => "Redis",
+    };
+    let already_prefixed = trimmed
+        .get(..engine_name.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(engine_name))
+        && trimmed[engine_name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == '/' || c == '-');
+    if already_prefixed {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("{engine_name} {trimmed}"))
     }
 }
 
@@ -529,7 +567,6 @@ impl RedisKeyType {
 pub struct RedisKeyEntry {
     pub key: String,
     pub key_type: RedisKeyType,
-    /// `None` or negative means no expiry (`∞`).
     pub ttl_seconds: Option<i64>,
 }
 
@@ -567,11 +604,6 @@ pub struct RedisKeyDetail {
     pub elapsed_ms: u64,
 }
 
-/// Result of a Redis key mutation separating the write outcome from the follow-up detail reload.
-///
-/// When a write commits on Redis (`Ok(outcome)`) but the subsequent preview reload fails,
-/// `preview` is `None` and `reload_error` carries the reload error so the UI can clear
-/// submitted inputs and lock positional edits until the user refreshes.
 #[derive(Debug, Clone)]
 pub struct RedisMutationResult {
     pub preview: Option<RedisKeyDetail>,
@@ -593,12 +625,8 @@ pub struct RedisCommandOutput {
     pub elapsed_ms: u64,
 }
 
-/// Async backend contract mapped 1:1 onto `dbgate_core::DbGateService`.
-///
-/// Implemented by `CoreBackend` (production live backend) and `MockBackend` (`--mock` demo & tests).
 #[async_trait]
 pub trait DbGateBackend: Send + Sync + 'static {
-    /// A mock or embedded backend never inherits the desktop user's workspace.
     fn workspace_path(&self) -> Option<std::path::PathBuf> {
         None
     }
@@ -615,7 +643,6 @@ pub trait DbGateBackend: Send + Sync + 'static {
         None
     }
 
-    // --- Profiles & folders ---
     async fn list_workspace_layout(&self) -> BackendResult<WorkspaceLayout>;
     async fn save_connection(&self, input: SaveConnectionInput) -> BackendResult<SavedProfile>;
     async fn delete_saved_connection(&self, profile_id: &str) -> BackendResult<()>;
@@ -631,7 +658,6 @@ pub trait DbGateBackend: Send + Sync + 'static {
         appearance: ProfileAppearance,
     ) -> BackendResult<()>;
 
-    // --- Sessions ---
     async fn connect(
         &self,
         input: ConnectInput,
@@ -658,7 +684,6 @@ pub trait DbGateBackend: Send + Sync + 'static {
         database: &str,
     ) -> BackendResult<ConnectSession>;
 
-    // --- PostgreSQL ---
     async fn execute(&self, connection_id: &str, sql: &str) -> BackendResult<PgQueryResult>;
     async fn execute_in_database(
         &self,
@@ -715,7 +740,6 @@ pub trait DbGateBackend: Send + Sync + 'static {
         self.pg_apply_table_changes(connection_id, changes).await
     }
 
-    // --- Redis ---
     async fn redis_scan(
         &self,
         connection_id: &str,
@@ -806,8 +830,6 @@ pub fn format_ttl_full(ttl: Option<i64>) -> String {
     }
 }
 
-/// Normalizes a Redis database list so all reported databases are preserved in sorted order
-/// and `current_db` is always included even if it falls outside the default list.
 pub fn normalized_redis_databases(databases: &[i64], current_db: i64) -> Vec<i64> {
     let mut out: Vec<i64> = if databases.is_empty() {
         (0..16).collect()
@@ -822,26 +844,18 @@ pub fn normalized_redis_databases(databases: &[i64], current_db: i64) -> Vec<i64
     out
 }
 
-/// Masks credentials in single-line and multi-line Redis `AUTH` and `HELLO ... AUTH ...`
-/// commands via `dbgate-core`'s canonical execution-parser sanitizer (failing closed on
-/// syntax errors) before storing or rendering commands in console history.
 pub fn sanitize_redis_command_for_history(script: &str) -> String {
     dbgate_core::sanitize_redis_script_for_history(script.trim())
 }
 
-/// Detects the final target DB index if a Redis command script contains one or more
-/// `SELECT <db>` or `RESET` statements via `dbgate-core`'s canonical parser.
 pub fn detect_redis_db_change_in_script(script: &str) -> Option<i64> {
     dbgate_core::detect_redis_db_change_in_script(script)
 }
 
-/// Returns `true` when any command in the Redis console script may change the active database
-/// (`SELECT` or `RESET`, including inside multi-line scripts or transactions).
 pub fn script_may_change_redis_db(script: &str) -> bool {
     dbgate_core::script_may_change_redis_db(script)
 }
 
-/// Alias kept for callers inspecting explicit DB selection targets.
 pub fn detect_redis_select_db(script: &str) -> Option<i64> {
     dbgate_core::detect_redis_db_change_in_script(script)
 }
@@ -892,7 +906,6 @@ mod tests {
             "PING\nAUTH ***\nSELECT 2\nHELLO 3 AUTH *** *** SETNAME cli\nGET foo"
         );
 
-        // Escaped multi-byte UTF-8 characters (Korean & 4-byte emoji) after backslash must not panic.
         let korean_esc = r#"AUTH "비밀\한글""#;
         assert_eq!(sanitize_redis_command_for_history(korean_esc), "AUTH ***");
         let emoji_esc = r#"HELLO 3 AUTH "u\한" "p\🚀" SETNAME cli"#;
@@ -906,7 +919,6 @@ mod tests {
             "AUTH ***"
         );
 
-        // Concatenated quotes in command verb or arguments use dbgate-core's execution parser.
         assert_eq!(
             sanitize_redis_command_for_history(r#"AU"TH" topsecret"#),
             "AUTH ***"
@@ -916,7 +928,6 @@ mod tests {
             "HELLO 3 AUTH *** *** SETNAME app"
         );
 
-        // Unquoted backslash escapes keep escaped spaces inside a single token and decode verb escapes.
         assert_eq!(
             sanitize_redis_command_for_history(r#"AUTH pass\ word"#),
             "AUTH ***"
@@ -930,7 +941,6 @@ mod tests {
             "HELLO 3 AUTH *** *** SETNAME cli"
         );
 
-        // Unicode whitespace separates tokens cleanly.
         assert_eq!(
             sanitize_redis_command_for_history("AUTH\u{3000}s3cr3t"),
             "AUTH ***"
@@ -940,7 +950,6 @@ mod tests {
             "HELLO 3 AUTH *** ***"
         );
 
-        // Unclosed quotes or trailing double-quoted escape must fail closed without leaking secrets.
         let unclosed = sanitize_redis_command_for_history("AUTH \"unclosed supersecret");
         assert_eq!(unclosed, "<redacted: invalid command syntax>");
         assert!(!unclosed.contains("supersecret"));
@@ -1060,7 +1069,6 @@ mod tests {
         let live_ep = ConnectionEndpoint::from_pg_info(&pg_info);
         assert_eq!(live_ep, ConnectionEndpoint::from_saved_profile(&profile));
 
-        // Changing default database on the same host/port/user alters the PG endpoint.
         let mut db_changed = profile.clone();
         db_changed.database = Some("dev_db".into());
         assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&db_changed));
@@ -1069,7 +1077,6 @@ mod tests {
         db_cleared.database = None;
         assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&db_cleared));
 
-        // Changing host, port, user, ssh host, ssl mode, or cert path alters the endpoint.
         let mut host_changed = profile.clone();
         host_changed.host = "dev-db.local".into();
         assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&host_changed));
@@ -1093,7 +1100,6 @@ mod tests {
         profile.ssh_tunnel = None;
         assert_ne!(live_ep, ConnectionEndpoint::from_saved_profile(&profile));
 
-        // Redis endpoints also detect default DB index drift on the same host/port/user.
         let redis_info = RedisConnectionInfo {
             host: "cache.prod.internal".into(),
             port: 6379,
@@ -1143,5 +1149,47 @@ mod tests {
             redis_live_ep,
             ConnectionEndpoint::from_saved_profile(&redis_db_changed)
         );
+    }
+
+    #[test]
+    fn format_server_version_normalizes_engine_prefix_and_unknown_values() {
+        assert_eq!(
+            format_server_version(EngineKind::Postgres, "16.4"),
+            Some("PostgreSQL 16.4".into())
+        );
+        assert_eq!(
+            format_server_version(EngineKind::Postgres, "16.4 (Debian 16.4-1.pgdg120+1)"),
+            Some("PostgreSQL 16.4 (Debian 16.4-1.pgdg120+1)".into())
+        );
+        assert_eq!(
+            format_server_version(EngineKind::Postgres, "PostgreSQL 16.4 (Mock)"),
+            Some("PostgreSQL 16.4 (Mock)".into())
+        );
+        assert_eq!(
+            format_server_version(EngineKind::Redis, "7.4.1"),
+            Some("Redis 7.4.1".into())
+        );
+        assert_eq!(
+            format_server_version(EngineKind::Redis, "Redis 7.4.1 (Mock)"),
+            Some("Redis 7.4.1 (Mock)".into())
+        );
+        assert_eq!(format_server_version(EngineKind::Redis, "unknown"), None);
+        assert_eq!(format_server_version(EngineKind::Postgres, "   "), None);
+    }
+
+    #[test]
+    fn appearance_palette_workspace_path_and_select_db_alias_contracts() {
+        assert_eq!(APPEARANCE_COLORS.len(), 6);
+        let unique: std::collections::HashSet<u32> = APPEARANCE_COLORS.iter().copied().collect();
+        assert_eq!(unique.len(), APPEARANCE_COLORS.len());
+        assert_eq!(ProfileAppearance::default_for(EngineKind::Postgres).accent_hex, APPEARANCE_COLORS[0]);
+        assert_eq!(ProfileAppearance::default_for(EngineKind::Redis).accent_hex, APPEARANCE_COLORS[5]);
+
+        let mock = crate::backend::mock::MockBackend::new();
+        assert!(mock.workspace_path().is_none());
+
+        assert_eq!(detect_redis_select_db("SELECT 3"), Some(3));
+        assert_eq!(detect_redis_select_db("RESET"), Some(0));
+        assert_eq!(detect_redis_select_db("GET foo"), None);
     }
 }

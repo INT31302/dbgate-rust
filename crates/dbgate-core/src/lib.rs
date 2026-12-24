@@ -1,6 +1,3 @@
-//! Rust core for DbGate.rs (PostgreSQL, Redis, SSH tunneling, TLS/SSL,
-//! connection profiles + OS Keychain secrets, and the shared async session/service layer).
-
 pub mod error;
 pub mod export;
 pub mod pg_type_editor;
@@ -67,7 +64,6 @@ pub use ssl::{
 };
 pub use vault::{VaultManager, VAULT_FILE_NAME};
 
-/// Ensures the process-wide rustls CryptoProvider is installed before any TLS connection.
 pub fn init_crypto_provider() {
     redis_db::ensure_rustls_crypto_provider();
 }
@@ -83,4 +79,16 @@ pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
             .expect("failed to initialize tokio test runtime")
     });
     rt.block_on(fut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::init_crypto_provider;
+
+    #[test]
+    fn init_crypto_provider_is_idempotent_and_installs_rustls_default() {
+        init_crypto_provider();
+        init_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
 }

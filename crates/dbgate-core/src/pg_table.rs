@@ -41,12 +41,6 @@ pub enum PgRowIdentity {
 }
 
 impl PgRowIdentity {
-    /// Returns a deterministic, collision-free row identifier derived from this row's identity.
-    ///
-    /// - `PrimaryKey` uses a length-prefixed encoding (`pk:<byte_len>:<value>|...`) so composite
-    ///   keys and values containing delimiters (`|`, `:`) never collide.
-    /// - `Ctid` encodes the tuple identifier (`ctid:<ctid>`).
-    /// - `None` falls back to the result-set row index (`row:<fallback_index>`).
     pub fn stable_row_id(&self, fallback_index: usize) -> String {
         match self {
             Self::PrimaryKey { values } => {
@@ -443,8 +437,6 @@ fn build_table_data_order_clause(
     has_where: bool,
 ) -> Result<String, CommandError> {
     if sort.is_empty() {
-        // Avoid unindexed full-table scans/sorts (such as `ORDER BY ctid`, filtered queries,
-        // composite PKs, or partitioned tables) so `LIMIT` returns immediately.
         if meta.identity_mode == PgIdentityMode::PrimaryKey
             && meta.kind == "table"
             && !meta.is_partitioned
@@ -490,7 +482,6 @@ fn build_table_data_order_clause(
         order_parts.push(format!("{expr} {dir} NULLS LAST"));
     }
 
-    // Deterministic tie-breaker for explicit sorts using native PK columns or ctid.
     match meta.identity_mode {
         PgIdentityMode::PrimaryKey => {
             for pk in &meta.primary_key_columns {
@@ -709,7 +700,6 @@ fn build_where_clause(
     expected_cells: &HashMap<String, Option<String>>,
     params: &mut Vec<Option<String>>,
 ) -> Result<String, CommandError> {
-    // Always validate expected_cells keys against real catalog columns.
     let sorted_expected: BTreeMap<&str, &Option<String>> = expected_cells
         .iter()
         .map(|(k, v)| (k.as_str(), v))
@@ -963,13 +953,10 @@ impl Database {
                            AND con.contype = 'p'
                          ORDER BY k.ord";
 
-        // Pipeline independent catalog lookups in a single round-trip using `query_typed`;
-        // skip PK/FK lookups for views/foreign tables, and skip FK lookups during save writes.
         let (pk_rows, outgoing_fk_rows, incoming_fk_rows, col_rows) =
             if matches!(relkind.as_str(), "r" | "p") && include_fks {
                 self.bounded(try_join4(
                     self.client.query_typed(PK_SQL, &[(&rel_oid, Type::OID)]),
-                    // Outgoing & incoming foreign keys (composite-key safe via WITH ORDINALITY).
                     self.client.query_typed(
                         "SELECT con.conname::text,
                                 tn.nspname::text,
@@ -1241,7 +1228,6 @@ impl Database {
                          JOIN pg_catalog.pg_foreign_server fs ON fs.oid = ft.ftserver
                          WHERE ft.ftrelid = $1";
 
-        // Pipeline all OID-dependent DDL catalog queries in ONE round-trip using `query_typed`.
         let (col_rows, con_rows, idx_rows, ft_row) = match relkind.as_str() {
             "r" | "p" => {
                 let (cols, cons, idxs) = self
@@ -1360,7 +1346,6 @@ impl Database {
                 create_stmt.push(';');
                 statements.push(create_stmt);
 
-                // Non-constraint indexes
                 for r in idx_rows {
                     let idx_def: String = r.get(0);
                     let trimmed = idx_def.trim().trim_end_matches(';');
@@ -1475,7 +1460,6 @@ impl Database {
                 if from_cache
                     && matches!(err.code.as_deref(), Some("42P01" | "42703" | "42883")) =>
             {
-                // External DDL changed the table; evict stale cache entry and retry once with live metadata.
                 let key = (schema.trim().to_owned(), name.trim().to_owned());
                 self.meta_cache.write().await.remove(&key);
                 let fresh = Arc::new(self.introspect_relation_meta(schema, name, true).await?);
@@ -1546,8 +1530,6 @@ impl Database {
             .filter_map(|pk| meta.columns.iter().position(|c| &c.name == pk))
             .collect();
 
-        // Stream rows via single-RTT `query_typed_raw` (every filter param is `Type::TEXT`) and
-        // stop as soon as row or byte budget (4 MiB) is reached.
         let (rows, truncated, truncation_reason) = self
             .bounded(async {
                 let stream = self
@@ -1667,7 +1649,6 @@ impl Database {
             return Err(CommandError::validation("저장할 변경 사항이 없습니다.", false));
         }
 
-        // Re-introspect live catalog metadata (skipping unused FK queries) before starting the transaction.
         let meta = self
             .introspect_relation_meta(&input.schema, &input.name, false)
             .await?;
@@ -1685,7 +1666,6 @@ impl Database {
             ));
         }
 
-        // Build & validate ALL statements strictly before BEGIN, reusing a single column lookup map.
         #[derive(Clone, Copy)]
         enum StmtAction {
             Delete,
@@ -1720,8 +1700,6 @@ impl Database {
                 .await
                 .map_err(|err| (classify_pg_error(&err, self.tls, false), false))?;
 
-            // Pipeline all statements in strict delete -> update -> insert order over a single RTT
-            // using `execute_typed` (every bound parameter is `$n::text` -> `Type::TEXT`).
             let mut pipeline = FuturesOrdered::new();
             for (action, stmt) in &all_stmts {
                 let action = *action;
@@ -1741,8 +1719,6 @@ impl Database {
             let mut inserted = 0usize;
             let mut first_err: Option<CommandError> = None;
 
-            // Drain all pipelined responses to keep the protocol stream cleanly synchronized,
-            // recording the first SQL or affected-row conflict error before rolling back.
             while let Some((action, res)) = pipeline.next().await {
                 if first_err.is_some() {
                     continue;
@@ -1798,7 +1774,6 @@ impl Database {
                 Err(err)
             }
             Err(_) => {
-                // Timeout: best-effort cancel + abort driver, ZERO automatic retry.
                 self.cancel_best_effort().await;
                 self.driver.abort();
                 Err(CommandError::timeout(format!(
@@ -1979,7 +1954,6 @@ mod tests {
         assert_eq!(single_pk.stable_row_id(0), "pk:2:42");
         assert_eq!(single_pk.stable_row_id(99), "pk:2:42");
 
-        // Composite keys with pipe/colon delimiters must never collide across splits or arities.
         let split_a = PgRowIdentity::PrimaryKey {
             values: vec!["a|b".into(), "c".into()],
         };
@@ -1997,7 +1971,6 @@ mod tests {
         assert_ne!(split_a.stable_row_id(0), split_b.stable_row_id(0));
         assert_ne!(single_encoded.stable_row_id(0), pair_ab.stable_row_id(0));
 
-        // Empty values and delimiter-only values remain distinct.
         let one_empty = PgRowIdentity::PrimaryKey {
             values: vec!["".into()],
         };
@@ -2013,7 +1986,6 @@ mod tests {
         assert_ne!(one_empty.stable_row_id(0), two_empty.stable_row_id(0));
         assert_ne!(two_empty.stable_row_id(0), pipe_zero.stable_row_id(0));
 
-        // Multi-byte UTF-8 keys encode exact UTF-8 byte lengths.
         let kr_a = PgRowIdentity::PrimaryKey {
             values: vec!["한글|값".into(), "2".into()],
         };
@@ -2022,7 +1994,6 @@ mod tests {
         };
         assert_ne!(kr_a.stable_row_id(0), kr_b.stable_row_id(0));
 
-        // Ctid and None identities use disjoint prefixes that never collide with PrimaryKey.
         let ctid = PgRowIdentity::Ctid {
             ctid: "(0,3)".into(),
         };
@@ -2070,7 +2041,6 @@ mod tests {
         assert!(upd.sql.contains("\"id\" = CAST($1::text AS integer)"));
         assert!(upd.sql.contains("\"label\" = CAST($2::text AS text)"));
         assert!(upd.sql.contains("WHERE \"id\" = CAST($3::text AS integer)"));
-        // Injection literal MUST NEVER appear inside the SQL string itself!
         assert!(!upd.sql.contains("DROP TABLE"));
         assert_eq!(
             upd.params,
@@ -2081,7 +2051,6 @@ mod tests {
             ]
         );
 
-        // Insert distinguishes NULL vs empty string "" vs DEFAULT
         let mut ins_vals = HashMap::new();
         ins_vals.insert("id".into(), PgCellValue::Default);
         ins_vals.insert("label".into(), PgCellValue::Value { value: "".into() });
@@ -2103,7 +2072,6 @@ mod tests {
         );
         assert_eq!(ins_null.params, vec![Some("5".into())]);
 
-        // Rejects generated/read-only column edits
         let mut bad_changes = HashMap::new();
         bad_changes.insert(
             "computed".into(),
@@ -2161,7 +2129,6 @@ mod tests {
             ]
         );
 
-        // Missing expected_cells under ctid must be rejected!
         let missing_guard = build_delete_statement(
             &meta,
             &PgDeleteRowInput {
@@ -2178,7 +2145,6 @@ mod tests {
 
     #[test]
     fn table_data_limit_filters_and_sort_builders_validate_and_parameterize() {
-        // Limit clamping 1..=5000
         assert_eq!(clamp_table_data_limit(None), 100);
         assert_eq!(clamp_table_data_limit(Some(0)), 1);
         assert_eq!(clamp_table_data_limit(Some(250)), 250);
@@ -2188,7 +2154,6 @@ mod tests {
         let pk_meta = sample_pk_meta();
         let ctid_meta = sample_ctid_meta();
 
-        // Quick filter + structured filters (all operators + SQLi & wildcard immunity)
         let sqli = "100%_'; DROP TABLE \"order items\"; --";
         let (where_sql, params) = build_table_data_where_clause(
             &pk_meta.columns,
@@ -2234,7 +2199,6 @@ mod tests {
             ]
         );
 
-        // json column equals/not_equals falls back to ::text comparison
         let (json_where, json_params) = build_table_data_where_clause(
             &ctid_meta.columns,
             None,
@@ -2258,7 +2222,6 @@ mod tests {
         );
         assert_eq!(json_params, vec!["{\"a\":1}"]);
 
-        // Unknown column or missing filter value rejected with Validation
         let bad_col = build_table_data_where_clause(
             &pk_meta.columns,
             None,
@@ -2284,7 +2247,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing_val.kind, ErrorKind::Validation);
 
-        // Sort builder: NULLS LAST + deterministic PK/ctid tie-breaker + json ::text fallback
         let pk_sort = build_table_data_order_clause(
             &pk_meta,
             &[PgTableSortInput {
@@ -2341,18 +2303,14 @@ mod tests {
         let pk_meta = sample_pk_meta();
         let ctid_meta = sample_ctid_meta();
 
-        // Empty sort fast paths:
-        // - Unfiltered regular single-PK table keeps indexed PK ORDER BY
         assert_eq!(
             build_table_data_order_clause(&pk_meta, &[], false).unwrap(),
             " ORDER BY _dbgate_t.\"id\""
         );
-        // - Filtered single-PK table skips forced ORDER BY so PG stops at LIMIT + 1
         assert_eq!(
             build_table_data_order_clause(&pk_meta, &[], true).unwrap(),
             ""
         );
-        // - PK-less (ctid) table NEVER emits unindexed `ORDER BY _dbgate_t.ctid` when unsorted
         assert_eq!(
             build_table_data_order_clause(&ctid_meta, &[], false).unwrap(),
             ""
@@ -2361,14 +2319,12 @@ mod tests {
             build_table_data_order_clause(&ctid_meta, &[], true).unwrap(),
             ""
         );
-        // - Partitioned PK table skips forced cross-partition ORDER BY when unsorted
         let mut part_pk_meta = sample_pk_meta();
         part_pk_meta.is_partitioned = true;
         assert_eq!(
             build_table_data_order_clause(&part_pk_meta, &[], false).unwrap(),
             ""
         );
-        // - Composite PK table skips forced ORDER BY when unsorted
         let mut comp_pk_meta = sample_pk_meta();
         comp_pk_meta.primary_key_columns = vec!["label".into(), "id".into()];
         assert_eq!(
@@ -2376,7 +2332,6 @@ mod tests {
             ""
         );
 
-        // 2-column priority sort on PK table (even when filtered): preserves exact order + appends PK tie-breaker
         let two_col = build_table_data_order_clause(
             &pk_meta,
             &[
@@ -2397,7 +2352,6 @@ mod tests {
             " ORDER BY _dbgate_t.\"label\" DESC NULLS LAST, _dbgate_t.\"computed\" ASC NULLS LAST, _dbgate_t.\"id\""
         );
 
-        // 3-column priority sort including PK in the middle: preserves order & avoids duplicating PK
         let three_col_with_pk = build_table_data_order_clause(
             &pk_meta,
             &[
@@ -2422,7 +2376,6 @@ mod tests {
             " ORDER BY _dbgate_t.\"computed\" DESC NULLS LAST, _dbgate_t.\"id\" ASC NULLS LAST, _dbgate_t.\"label\" DESC NULLS LAST"
         );
 
-        // Duplicate column names: keeps first (highest-priority) entry and skips later duplicates
         let deduped = build_table_data_order_clause(
             &pk_meta,
             &[
@@ -2451,7 +2404,6 @@ mod tests {
             " ORDER BY _dbgate_t.\"label\" DESC NULLS LAST, _dbgate_t.\"computed\" ASC NULLS LAST, _dbgate_t.\"id\""
         );
 
-        // Composite PK table with explicit sort: only appends PK columns not already present in sort
         let comp_sort = build_table_data_order_clause(
             &comp_pk_meta,
             &[
@@ -2472,7 +2424,6 @@ mod tests {
             " ORDER BY _dbgate_t.\"computed\" ASC NULLS LAST, _dbgate_t.\"label\" DESC NULLS LAST, _dbgate_t.\"id\""
         );
 
-        // ctid table with explicit 2-column sort including json (::text fallback) + duplicate + ctid tie-breaker
         let ctid_multi = build_table_data_order_clause(
             &ctid_meta,
             &[
@@ -2497,7 +2448,6 @@ mod tests {
             " ORDER BY _dbgate_t.\"note\" DESC NULLS LAST, _dbgate_t.\"payload\"::text ASC NULLS LAST, _dbgate_t.ctid"
         );
 
-        // Read-only relation (PgIdentityMode::None): multi-column sort without tie-breaker; empty -> ""
         let mut view_meta = sample_pk_meta();
         view_meta.kind = "view".into();
         view_meta.identity_mode = PgIdentityMode::None;
@@ -2526,7 +2476,6 @@ mod tests {
             " ORDER BY _dbgate_t.\"label\" ASC NULLS LAST, _dbgate_t.\"id\" DESC NULLS LAST"
         );
 
-        // Unknown column anywhere in multi-column sort still fails with Validation
         let bad_multi = build_table_data_order_clause(
             &pk_meta,
             &[
@@ -2547,6 +2496,64 @@ mod tests {
     }
 
     #[test]
+    fn default_order_clause_omits_sort_for_ctid_composite_pk_filtered_and_partitioned_tables() {
+        let pk_meta = sample_pk_meta();
+        assert_eq!(
+            build_table_data_order_clause(&pk_meta, &[], false).unwrap(),
+            " ORDER BY _dbgate_t.\"id\""
+        );
+        assert_eq!(
+            build_table_data_order_clause(&pk_meta, &[], true).unwrap(),
+            ""
+        );
+
+        let mut partitioned_meta = sample_pk_meta();
+        partitioned_meta.is_partitioned = true;
+        assert_eq!(
+            build_table_data_order_clause(&partitioned_meta, &[], false).unwrap(),
+            ""
+        );
+
+        let mut composite_pk_meta = sample_pk_meta();
+        composite_pk_meta.primary_key_columns = vec!["id".into(), "label".into()];
+        assert_eq!(
+            build_table_data_order_clause(&composite_pk_meta, &[], false).unwrap(),
+            ""
+        );
+
+        let ctid_meta = sample_ctid_meta();
+        assert_eq!(
+            build_table_data_order_clause(&ctid_meta, &[], false).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn where_clause_rejects_unknown_expected_cells_column_names() {
+        let pk_meta = sample_pk_meta();
+        let col_map: HashMap<&str, &PgColumnMeta> = pk_meta
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let mut expected = HashMap::new();
+        expected.insert("nonexistent_col".into(), Some("val".into()));
+        let mut params = Vec::new();
+        let err = build_where_clause(
+            &pk_meta,
+            &col_map,
+            &PgRowIdentity::PrimaryKey {
+                values: vec!["1".into()],
+            },
+            &expected,
+            &mut params,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert!(!err.disconnected);
+    }
+
+    #[test]
     #[ignore = "requires DBGATE_TEST_URL pointing to a live PostgreSQL server"]
     fn live_pg_ddl_and_data_editing() {
         use crate::postgres::{open, PostgresConnectInput};
@@ -2564,8 +2571,6 @@ mod tests {
             .await
             .expect("PG connect for DDL/editing live test should succeed");
 
-            // Create isolated test schema with PK table (spaces, generated, identity, comments, index),
-            // PK-less table (json + text), view, and materialized view.
             db.execute(
                 r#"DROP SCHEMA IF EXISTS dbgate_ddl_edit_test CASCADE;
                    CREATE SCHEMA dbgate_ddl_edit_test;
@@ -2602,7 +2607,6 @@ mod tests {
             .await
             .unwrap();
 
-            // 1. pg_get_ddl for table with spaces, generated col, index, comments
             let tbl_ddl = db
                 .get_ddl("dbgate_ddl_edit_test", "order items")
                 .await
@@ -2618,7 +2622,6 @@ mod tests {
             assert!(tbl_ddl.ddl.contains("COMMENT ON TABLE"));
             assert!(tbl_ddl.ddl.contains("COMMENT ON COLUMN"));
 
-            // 2. pg_get_ddl for view & materialized view & missing relation
             let view_ddl = db
                 .get_ddl("dbgate_ddl_edit_test", "order_items_view")
                 .await
@@ -2643,7 +2646,6 @@ mod tests {
             assert_eq!(missing_ddl.kind, ErrorKind::Validation);
             assert!(!missing_ddl.disconnected);
 
-            // 3. pg_load_table_data: PK table, PK-less table, and read-only view
             let default_opts = PgTableDataQueryOptions::default();
             let pk_data = db
                 .load_table_data("dbgate_ddl_edit_test", "order items", &default_opts)
@@ -2672,7 +2674,6 @@ mod tests {
             assert_eq!(view_data.rows[0].row_id, "row:0");
             assert_eq!(view_data.rows[1].row_id, "row:1");
 
-            // Stable row_id across reversed sort orders on PK table
             let pk_asc = db
                 .load_table_data(
                     "dbgate_ddl_edit_test",
@@ -2706,10 +2707,6 @@ mod tests {
             assert_eq!(pk_desc.rows[0].row_id, pk_asc.rows[1].row_id);
             assert_eq!(pk_desc.rows[1].row_id, pk_asc.rows[0].row_id);
 
-            // 4. pg_apply_table_changes on PK table:
-            //    - INSERT with SQL injection literal + DEFAULT + empty string "" vs NULL
-            //    - UPDATE with Korean text + PK edit
-            //    - DELETE row 2
             let sqli = "'; DROP TABLE dbgate_ddl_edit_test.\"order items\"; --";
             let mut ins1 = HashMap::new();
             ins1.insert("id".into(), PgCellValue::Value { value: "3".into() });
@@ -2779,7 +2776,6 @@ mod tests {
                 }
             );
 
-            // Verify exact persisted rows (including empty string "" != NULL, DEFAULT, SQLi literal)
             let after_pk = db
                 .load_table_data("dbgate_ddl_edit_test", "order items", &default_opts)
                 .await
@@ -2793,9 +2789,6 @@ mod tests {
             assert_eq!(after_pk.rows[2].cells[0].as_deref(), Some("10"));
             assert_eq!(after_pk.rows[2].cells[1].as_deref(), Some(""));
 
-            // 5. Atomic ROLLBACK on duplicate PK constraint violation (23505):
-            //    Valid DELETE of row 3 + conflicting INSERT of duplicate id=4 -> entire TX rolls back,
-            //    row 3 still exists, and session stays healthy (not stuck in 25P02)!
             let mut dup_ins = HashMap::new();
             dup_ins.insert("id".into(), PgCellValue::Value { value: "4".into() });
             dup_ins.insert("big_id".into(), PgCellValue::Value { value: "1".into() });
@@ -2818,7 +2811,6 @@ mod tests {
             assert_eq!(dup_err.kind, ErrorKind::Sql);
             assert_eq!(dup_err.code.as_deref(), Some("23505"));
             assert!(!dup_err.disconnected);
-            // Session must be healthy (not 25P02) and row 3 must still exist!
             assert_eq!(
                 db.execute("SELECT count(*) FROM dbgate_ddl_edit_test.\"order items\" WHERE id = 3")
                     .await
@@ -2828,9 +2820,6 @@ mod tests {
                 Some("1")
             );
 
-            // 6. PK-less table (`ctid` + `expectedCells` guard):
-            //    - Stale expectedCells conflicts & rolls back cleanly
-            //    - Matching expectedCells updates & deletes cleanly (including `json` column without `=`)
             let ctid_data = db
                 .load_table_data("dbgate_ddl_edit_test", "no_pk_log", &default_opts)
                 .await
@@ -2845,7 +2834,6 @@ mod tests {
             let row0_id = ctid_data.rows[0].identity.clone();
             let row1_id = ctid_data.rows[1].identity.clone();
 
-            // Stale expectedCells -> conflict + atomic rollback
             let mut stale_expected = HashMap::new();
             stale_expected.insert("note".into(), Some("WRONG_VALUE".into()));
             let mut stale_chg = HashMap::new();
@@ -2880,7 +2868,6 @@ mod tests {
                 Some("2")
             );
 
-            // Valid ctid update (row 0) + ctid delete (row 1 with NULL expectedCell + json column)
             let mut row0_expected = HashMap::new();
             row0_expected.insert("payload".into(), ctid_data.rows[0].cells[0].clone());
             row0_expected.insert("note".into(), ctid_data.rows[0].cells[1].clone());
@@ -2925,9 +2912,6 @@ mod tests {
             assert_eq!(after_ctid.rows.len(), 1);
             assert_eq!(after_ctid.rows[0].cells[1].as_deref(), Some("수정됨"));
 
-            // 7. Filtering (quickFilter + structured filters + wildcard/SQLi safety),
-            //    Sorting (DESC NULLS LAST + native numeric sort), High limit (1..=5000),
-            //    and Outgoing / Incoming / Composite FK metadata!
             let filtered = db
                 .load_table_data(
                     "dbgate_ddl_edit_test",
@@ -2981,7 +2965,6 @@ mod tests {
             assert_eq!(sorted_desc.rows[0].cells[0].as_deref(), Some("10"));
             assert_eq!(sorted_desc.rows[1].cells[0].as_deref(), Some("4"));
 
-            // Composite FK ordinality + self-referencing FK test in isolated schema
             db.execute(
                 r#"CREATE TABLE dbgate_ddl_edit_test.parent_comp (
                      tenant_id int NOT NULL,
@@ -3036,7 +3019,6 @@ mod tests {
                 .find(|c| c.name == "id")
                 .unwrap()
                 .is_foreign_key);
-            // Outgoing composite FK + self-ref outgoing + self-ref incoming = 3 links
             assert!(child_meta.foreign_keys.iter().any(|fk| {
                 fk.direction == PgForeignKeyDirection::Outgoing
                     && fk.target_table == "parent_comp"
@@ -3056,7 +3038,6 @@ mod tests {
                     && fk.target_columns == vec!["parent_self_id"]
             }));
 
-            // Verify seeded FK tables in mvp_primary if present (`public.order_notes`, `analytics.order_audit`)
             let rels = db.relations().await.unwrap();
             if rels
                 .iter()
@@ -3103,7 +3084,6 @@ mod tests {
                 }));
             }
 
-            // Cleanup test schema
             db.execute("DROP SCHEMA IF EXISTS dbgate_ddl_edit_test CASCADE")
                 .await
                 .unwrap();

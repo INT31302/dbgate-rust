@@ -8,7 +8,7 @@ use crate::backend::{
 };
 use crate::theme::{DbGatePalette, apply_dbgate_theme, apply_dbgate_theme_with_font_size};
 use crate::tokio_bridge::TokioBridge;
-use crate::ui::connect_modal::{ConnectModal, ConnectModalEvent};
+use crate::ui::connect_modal::{ConnectModal, ConnectModalEvent, ConnectedSessionBannerInfo};
 use crate::ui::pg_data_grid::{PgDataGridEvent, PgDataGridView};
 use crate::ui::pg_sql_editor::{PgRebindTarget, PgSqlEditorEvent, PgSqlEditorView};
 use crate::ui::redis_browser::{RedisBrowserEvent, RedisBrowserView, RedisViewMode};
@@ -219,12 +219,10 @@ pub fn pick_connection_for_engine(
         .map(|s| s.connection_id().to_string())
 }
 
-/// Sums pending dirty edits across all open tabs.
 pub fn total_pending_dirty_changes(tab_dirty_counts: &[usize]) -> usize {
     tab_dirty_counts.iter().copied().sum()
 }
 
-/// Returns `true` when `Cmd+Q` must pause and prompt the user before quitting.
 pub fn should_confirm_quit(dirty_count: usize) -> bool {
     dirty_count > 0
 }
@@ -588,8 +586,6 @@ impl WorkbenchApp {
         cx.notify();
     }
 
-    /// Evaluates the unsaved-changes guard before closing a tab (`Cmd+W` or close button).
-    /// Returns `true` when deferred to confirmation modal.
     pub fn request_close_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
         if self.in_flight_redis_console_tabs.contains(tab_id) {
             self.reject_due_to_redis_console_switch(cx);
@@ -627,8 +623,6 @@ impl WorkbenchApp {
         false
     }
 
-    /// Evaluates the unsaved-changes guard before disconnecting a session.
-    /// Returns `true` when deferred to confirmation modal.
     pub fn request_disconnect_session(
         &mut self,
         connection_id: &str,
@@ -666,8 +660,6 @@ impl WorkbenchApp {
         false
     }
 
-    /// Evaluates the unsaved-changes guard before switching database on a connection.
-    /// Returns `true` when deferred to confirmation modal.
     pub fn request_switch_database(
         &mut self,
         connection_id: String,
@@ -716,8 +708,6 @@ impl WorkbenchApp {
         false
     }
 
-    /// Evaluates unsaved drafts across all Redis tabs on a connection before executing a
-    /// DB-changing Redis console script (`SELECT` / `RESET`).
     fn request_redis_console_execution(
         &mut self,
         tab_id: String,
@@ -812,8 +802,6 @@ impl WorkbenchApp {
         self.in_flight_redis_console_tabs.insert(tab_id.to_owned());
         view.update(cx, |v, cx| v.set_console_running(true, cx));
 
-        // Immediately clear cached sidebar Redis keys while the DB-changing script is in flight
-        // so stale keys from the previous database cannot be clicked.
         let prev_redis_keys = self.sessions.iter_mut().find_map(|s| match s {
             ConnectSession::Redis {
                 connection_id: cid,
@@ -1431,10 +1419,6 @@ impl WorkbenchApp {
         .detach();
     }
 
-    /// Evaluates the `Cmd+Q` unsaved-changes guard.
-    ///
-    /// Returns `true` if pending edits exist and the confirmation modal was opened (quit deferred),
-    /// or `false` if clean exit (`disconnect_all` + `cx.quit()`) was initiated.
     pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.has_any_applying_tabs(cx) {
             self.reject_due_to_applying(cx);
@@ -1522,7 +1506,6 @@ impl WorkbenchApp {
         cx.notify();
     }
 
-    /// Helper for headless tests to access the first open PostgreSQL grid view.
     pub fn first_pg_grid(&self) -> Option<Entity<PgDataGridView>> {
         self.tabs.iter().find_map(|t| match &t.content {
             WorkTabContent::PgData(grid) => Some(grid.clone()),
@@ -1530,7 +1513,6 @@ impl WorkbenchApp {
         })
     }
 
-    /// Helper for headless tests to inspect all open PostgreSQL grid views.
     pub fn pg_grids(&self) -> Vec<Entity<PgDataGridView>> {
         self.tabs
             .iter()
@@ -1541,7 +1523,6 @@ impl WorkbenchApp {
             .collect()
     }
 
-    /// Helper for headless tests to access the first open PostgreSQL SQL editor view.
     pub fn first_pg_sql_editor(&self) -> Option<Entity<PgSqlEditorView>> {
         self.tabs.iter().find_map(|t| match &t.content {
             WorkTabContent::PgSql(editor) => Some(editor.clone()),
@@ -1549,7 +1530,6 @@ impl WorkbenchApp {
         })
     }
 
-    /// Helper for headless tests to inspect all open PostgreSQL SQL editor views.
     pub fn pg_sql_editors(&self) -> Vec<Entity<PgSqlEditorView>> {
         self.tabs
             .iter()
@@ -1560,7 +1540,6 @@ impl WorkbenchApp {
             .collect()
     }
 
-    /// Helper for headless tests to inspect all open Redis browser / console views.
     pub fn redis_views(&self) -> Vec<Entity<RedisBrowserView>> {
         self.tabs
             .iter()
@@ -1571,7 +1550,6 @@ impl WorkbenchApp {
             .collect()
     }
 
-    /// Helper for headless tests to open a PG table tab on a connection.
     pub fn open_pg_table_tab_for_connection(
         &mut self,
         connection_id: &str,
@@ -1586,7 +1564,6 @@ impl WorkbenchApp {
         id
     }
 
-    /// Helper for headless tests to open a Redis key browser tab on a connection.
     pub fn open_redis_browser_tab_for_connection(
         &mut self,
         connection_id: &str,
@@ -1600,7 +1577,6 @@ impl WorkbenchApp {
         id
     }
 
-    /// Helper for headless tests to open a second Redis console tab on a connection.
     pub fn open_redis_console_tab_for_connection(
         &mut self,
         connection_id: &str,
@@ -1701,7 +1677,6 @@ impl WorkbenchApp {
         self.switching_connections.contains(connection_id)
     }
 
-    /// Helper for headless tests to inspect active sessions count.
     pub fn session_count(&self) -> usize {
         self.sessions.len()
     }
@@ -1710,7 +1685,6 @@ impl WorkbenchApp {
         &self.sessions
     }
 
-    /// Helper for headless tests to inspect whether an error banner is currently displayed.
     pub fn has_error_banner(&self) -> bool {
         matches!(self.banner, Some(WorkbenchBanner::Error { .. }))
     }
@@ -1825,8 +1799,6 @@ impl WorkbenchApp {
         cx.notify();
     }
 
-    /// Surfaces a `CommandError` in the dismissible banner and automatically cleans up any
-    /// dropped session when `error.disconnected` is `true` while preserving open SQL editor tabs.
     pub fn handle_backend_error(
         &mut self,
         connection_id: Option<&str>,
@@ -1888,8 +1860,6 @@ impl WorkbenchApp {
             }
         }
 
-        // Preserve SQL editor tabs AND any PG grid / Redis tabs with unsaved edits or drafts,
-        // marking them disconnected so server actions are disabled while edits stay visible.
         let mut retained_ids = HashSet::new();
         for tab in &self.tabs {
             if tab.connection_id != connection_id {
@@ -2253,6 +2223,19 @@ impl WorkbenchApp {
         .detach();
     }
 
+    fn primary_session_for_profile(&self, profile_id: &str) -> Option<&ConnectSession> {
+        self.sessions
+            .iter()
+            .rev()
+            .find(|s| s.profile_id() == Some(profile_id) && !s.reconnect_required())
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .rev()
+                    .find(|s| s.profile_id() == Some(profile_id))
+            })
+    }
+
     fn open_connect_modal(
         &mut self,
         editing: Option<SavedProfile>,
@@ -2261,7 +2244,14 @@ impl WorkbenchApp {
     ) {
         let backend = self.backend.clone();
         let folders = self.folders.clone();
-        let modal = cx.new(|cx| ConnectModal::new(backend, folders, editing, window, cx));
+        let connected_session = editing
+            .as_ref()
+            .and_then(|profile| self.primary_session_for_profile(profile.id()))
+            .map(ConnectedSessionBannerInfo::from_session);
+        let modal = cx.new(|cx| {
+            ConnectModal::new(backend, folders, editing, window, cx)
+                .with_connected_session(connected_session)
+        });
         let sub = cx.subscribe_in(
             &modal,
             window,
@@ -2351,7 +2341,6 @@ impl WorkbenchApp {
         }
         self.upsert_session(session, cx);
 
-        // Rebind any preserved disconnected SQL tabs for this profile/connection without auto-running.
         if engine == EngineKind::Postgres {
             for tab in &mut self.tabs {
                 let matches_profile = profile_id.is_some() && tab.profile_id == profile_id;
@@ -2379,7 +2368,6 @@ impl WorkbenchApp {
             }
         }
 
-        // Open a helpful initial tab if none exist for this connection yet.
         if !self.tabs.iter().any(|t| t.connection_id == cid) {
             let tid = match engine {
                 EngineKind::Postgres => self.open_pg_sql_tab(&cid, window, cx),
@@ -2412,8 +2400,6 @@ impl WorkbenchApp {
         let switch_gen = self.bump_session_generation(&connection_id);
         self.set_connection_switching(&connection_id, true, switch_gen, window, cx);
 
-        // Immediately clear cached sidebar Redis keys when starting a Redis DB switch so stale
-        // keys from the previous database cannot be clicked while the switch is in flight.
         let prev_redis_state = self.sessions.iter_mut().find_map(|s| match s {
             ConnectSession::Redis {
                 connection_id: cid,
@@ -2559,9 +2545,6 @@ impl WorkbenchApp {
                             if let Some(actual_db) = observed_redis_db
                                 && actual_db != previous_db
                             {
-                                // SELECT succeeded before SCAN/TYPE failed: transition session and
-                                // tabs to actual_db with empty keys and mark keys_stale = true so
-                                // Sidebar shows a retryable failure notice instead of "0 keys".
                                 let mut dbs = (0..16).collect::<Vec<_>>();
                                 if let Some(ConnectSession::Redis {
                                     info,
@@ -3173,6 +3156,14 @@ impl WorkbenchApp {
         self.sidebar.update(cx, |sb, cx| {
             sb.set_sessions(sessions, cx);
         });
+        if let Some(modal) = self.connect_modal.clone() {
+            let updated = modal
+                .read(cx)
+                .editing_profile_id()
+                .and_then(|pid| self.primary_session_for_profile(pid))
+                .map(ConnectedSessionBannerInfo::from_session);
+            modal.update(cx, |m, cx| m.set_connected_session(updated, cx));
+        }
         self.sync_pg_sql_rebind_targets(cx);
     }
 
@@ -3231,7 +3222,6 @@ impl WorkbenchApp {
     ) -> String {
         let mut target = format!("pg:{connection_id}:{schema}.{table}");
         if !filters.is_empty() {
-            // A relationship jump must never replace a dirty tab or start an unfiltered query.
             target.push_str(&format!(":relation:{}", self.next_tab_seq));
         }
         if let Some(existing) = self
@@ -3320,7 +3310,6 @@ impl WorkbenchApp {
                         cx,
                     );
                     this.select_tab(&id, cx);
-                    // The source grid leaves the dispatch tree when following a foreign key.
                     this.focus_active_tab(window, cx);
                 }
                 PgDataGridEvent::OpenInSqlTab { connection_id, sql } => {
@@ -3974,10 +3963,8 @@ impl WorkbenchApp {
             (*index + 1) % ids.len()
         };
         let id = ids[*index].clone();
-        // Keep keyboard dispatch on a stable ancestor while the active tab changes.
         window.focus(&self.focus_handle, cx);
         self.show_tab(&id, cx);
-        // Some event sources send a modified Tab without separate flagsChanged events.
         if !window.modifiers().control {
             self.finish_cycle(window, cx);
         }
@@ -4440,7 +4427,6 @@ impl WorkbenchApp {
                 .items_center()
                 .justify_between()
                 .gap_2()
-                // Left: explorer toggle + logo + DbGate.rs + version pill
                 .child(
                     h_flex()
                         .items_center()
@@ -4508,7 +4494,6 @@ impl WorkbenchApp {
                                 }),
                         ),
                 )
-                // Center: Quick object finder bar (shown only when connected, matching existing UI)
                 .child(if has_sessions {
                     h_flex()
                         .id("quick-finder-trigger")
@@ -4555,7 +4540,6 @@ impl WorkbenchApp {
                 } else {
                     div().into_any_element()
                 })
-                // Right: + 새 연결 + [A- | 13px | A+] + 🌐 EN/한국어 (exact match to existing top-actions)
                 .child(
                     h_flex()
                         .items_center()
@@ -6328,8 +6312,6 @@ mod tests {
                 vcx.update(|_, cx| wb.read(cx).is_connection_switching("conn-prof-cache-redis"))
             );
 
-            // Remove the executing console tab mid-flight and drop every local strong reference
-            // so weak_console genuinely expires before the delayed SELECT 1 completes.
             vcx.update(|_, cx| {
                 wb.update(cx, |app, cx| app.close_tab_immediately(&console_tab_id, cx));
             });
