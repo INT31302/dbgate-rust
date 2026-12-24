@@ -24,10 +24,6 @@ pub(crate) struct SessionMeta {
     pub reconnect_required: bool,
 }
 
-/// Production live backend wrapping [`dbgate_core::DbGateService`].
-///
-/// Uses real PostgreSQL (`tokio-postgres` + TLS/mTLS + SSH tunneling), real Redis (`redis::aio`
-/// + TLS + SSH tunneling), real `connections.json`, and the macOS Keychain.
 pub struct CoreBackend {
     service: DbGateService,
     session_meta: RwLock<HashMap<String, SessionMeta>>,
@@ -43,12 +39,10 @@ impl Default for CoreBackend {
 }
 
 impl CoreBackend {
-    /// Creates a production `CoreBackend` backed by the default app data directory and OS Keychain.
     pub fn new_default() -> Self {
         Self::from_service(DbGateService::new_default())
     }
 
-    /// Creates a `CoreBackend` wrapping an explicit [`DbGateService`] (for isolated testing).
     pub fn from_service(service: DbGateService) -> Self {
         let (initial_appearances, appearance_load_error) = Self::load_appearances_sync(&service);
         Self {
@@ -137,8 +131,6 @@ impl CoreBackend {
         }
     }
 
-    // Service-call boundaries forwarding expected DB directly to DbGateService's
-    // lock-protected server-side database checks.
     async fn execute_in_service(
         &self,
         connection_id: &str,
@@ -703,8 +695,6 @@ impl DbGateBackend for CoreBackend {
         };
         self.persist_appearances_snapshot(&next_snapshot).await?;
         *self.appearances.write().await = next_snapshot;
-        // Only propagate appearance to live sessions whose connected endpoint still matches
-        // the saved profile; never strip PROD warnings from a session still pointing at the old host.
         {
             let mut metas = self.session_meta.write().await;
             for meta in metas.values_mut() {
@@ -1177,7 +1167,6 @@ mod tests {
         assert!(page2.has_more);
         assert_eq!(page2.elapsed_ms, 7);
 
-        // Byte-capped truncation must NOT advertise `has_more = true` past fetched rows
         let byte_capped_resp = PgTableDataResponse {
             schema: "public".into(),
             name: "blobs".into(),
@@ -1374,7 +1363,6 @@ mod tests {
         let loaded: HashMap<String, ProfileAppearance> = serde_json::from_str(&raw).unwrap();
         assert_eq!(loaded.get("prof-1"), Some(&app));
 
-        // Verify no leftover temp files remain in the directory.
         let leftover_tmps: Vec<_> = std::fs::read_dir(&tmp_dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1382,7 +1370,6 @@ mod tests {
             .collect();
         assert!(leftover_tmps.is_empty(), "temp file must not remain after atomic rename");
 
-        // Replace appearance.json with a directory so atomic rename fails reliably on macOS/Unix.
         std::fs::remove_file(&appearance_path).unwrap();
         std::fs::create_dir_all(&appearance_path).unwrap();
 
@@ -1398,7 +1385,6 @@ mod tests {
             .expect_err("write failure must propagate as CommandError");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert!(!err.disconnected);
-        // Failed persistence must not corrupt in-memory appearances.
         assert!(!backend.appearances.read().await.contains_key("prof-2"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1443,7 +1429,6 @@ mod tests {
             .expect("corrupt appearance.json must expose a startup load warning");
         assert!(warning.contains("appearance.json"));
 
-        // Saving appearance must refuse to overwrite the corrupt file on disk.
         let err = backend
             .set_profile_appearance(
                 "prof-1",
@@ -1462,8 +1447,6 @@ mod tests {
             "corrupt appearance.json contents must remain untouched on disk"
         );
 
-        // Save a profile, then delete it: profile is removed while returning partial-failure notice
-        // and keeping the corrupt appearance.json intact.
         let saved = backend
             .save_connection(SaveConnectionInput {
                 id: None,
@@ -1563,7 +1546,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Replace appearance.json with a directory to force an atomic rename failure on cleanup.
         let appearance_path = tmp_dir.join(APPEARANCE_FILE_NAME);
         std::fs::remove_file(&appearance_path).unwrap();
         std::fs::create_dir_all(&appearance_path).unwrap();
@@ -1656,7 +1638,6 @@ mod tests {
             },
         );
 
-        // Editing host from prod to dev + unchecking PROD must keep live SessionMeta locked to PROD.
         backend
             .save_connection(SaveConnectionInput {
                 id: Some(saved.id().to_owned()),
@@ -1701,7 +1682,6 @@ mod tests {
         assert!(meta_after_drift.reconnect_required);
         assert_eq!(meta_after_drift.endpoint, prod_endpoint);
 
-        // Reverting host back to prod clears reconnect_required and resumes metadata sync.
         backend
             .save_connection(SaveConnectionInput {
                 id: Some(saved.id().to_owned()),
@@ -1745,8 +1725,6 @@ mod tests {
         assert_eq!(meta_after_revert.accent_hex, 0xbf9cff);
         assert!(!meta_after_revert.reconnect_required);
 
-        // Changing ONLY the saved default database on the same host/port/user + unchecking PROD
-        // must also mark reconnect_required = true and keep live SessionMeta locked to PROD.
         backend
             .save_connection(SaveConnectionInput {
                 id: Some(saved.id().to_owned()),
@@ -1791,7 +1769,6 @@ mod tests {
         assert!(meta_after_db_drift.reconnect_required);
         assert_eq!(meta_after_db_drift.endpoint, prod_endpoint);
 
-        // Same check for Redis default DB index drift (db0 -> db1 on identical host/port/user).
         let saved_redis = backend
             .save_connection(SaveConnectionInput {
                 id: None,

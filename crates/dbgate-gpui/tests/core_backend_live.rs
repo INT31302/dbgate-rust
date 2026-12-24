@@ -1,10 +1,3 @@
-//! End-to-end live integration tests exercising `dbgate_gpui::backend::live::CoreBackend`
-//! (and `TokioBridge`) directly against real PostgreSQL (`DBGATE_TEST_URL`) and Redis
-//! (`DBGATE_REDIS_TEST_URL`) instances.
-//!
-//! All tests use an isolated temporary config directory and an in-memory `SecretStore` so real
-//! user config files and macOS Keychain entries are never touched.
-
 use dbgate_core::{
     CommandError, DbGateService, ErrorKind, ProfileStore, SecretBundle, SecretStore,
     format_cell_display, validate_and_normalize_table_changes,
@@ -171,7 +164,6 @@ async fn live_core_backend_postgres_end_to_end() {
     let env = IsolatedBackendEnv::new("pg");
     let backend = &env.backend;
 
-    // 1. Empty workspace layout -> Folder + Profile CRUD + Appearance + Reorder
     let empty = backend.list_workspace_layout().await.unwrap();
     assert!(empty.folders.is_empty());
     assert!(empty.profiles.is_empty());
@@ -225,7 +217,6 @@ async fn live_core_backend_postgres_end_to_end() {
         .await
         .unwrap();
 
-    // Ensure connections.json never persists plaintext passwords
     if let Some(ref pw) = pg.password {
         let on_disk = std::fs::read_to_string(&env.profiles_file).unwrap();
         assert!(!on_disk.contains(pw));
@@ -246,14 +237,12 @@ async fn live_core_backend_postgres_end_to_end() {
     assert!(reordered.profiles[0].is_production);
     assert_eq!(reordered.profiles[0].accent_hex, 0xff8585);
 
-    // Deleting folder moves profile safely to root
     let after_del_folder = backend
         .delete_connection_folder(&folder_dev.id)
         .await
         .unwrap();
     assert_eq!(after_del_folder.profiles[0].folder_id(), None);
 
-    // 2. test_connection (direct + saved secret merge)
     let probe = backend
         .test_connection(
             ConnectInput::Postgres(PostgresConnectInput::Params {
@@ -273,7 +262,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(probe.database.as_deref(), Some(pg.database.as_str()));
     assert!(!probe.server_version.is_empty());
 
-    // 3. connect_saved_connection & direct connect + disconnect + switch_database
     let session = backend
         .connect_saved_connection(saved.id(), None, None)
         .await
@@ -324,7 +312,6 @@ async fn live_core_backend_postgres_end_to_end() {
         assert_eq!(switched_back.db_label(), pg.database);
     }
 
-    // 4. Create isolated schema, refresh, execute, pg_get_ddl
     let schema = format!("dbgate_gpui_live_{}", std::process::id());
     let setup_sql = format!(
         r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE;
@@ -370,7 +357,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(qr.result.rows.len(), 4);
     assert_eq!(qr.result.rows[0][2].as_deref(), Some("문 앞 배송"));
 
-    // SQL division error must not disconnect session
     let sql_err = backend.execute(&conn_id, "SELECT 1 / 0").await.unwrap_err();
     assert_eq!(sql_err.kind, ErrorKind::Sql);
     assert!(!sql_err.disconnected);
@@ -382,7 +368,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert!(ddl.ddl.contains("CREATE TABLE"));
     assert!(ddl.ddl.contains("\"orders live\""));
 
-    // 5. pg_load_table_data: server-side pagination (limit + offset), sort, structured filter + quick_filter
     let page1 = backend
         .pg_load_table_data(
             &conn_id,
@@ -422,7 +407,6 @@ async fn live_core_backend_postgres_end_to_end() {
         }
     );
 
-    // Check F-01 UTF-8 byte sizing on live 500-char Korean text
     let disp = format_cell_display(page1.rows[0].cells[2].as_deref(), 80);
     assert!(disp.truncated);
     assert_eq!(disp.size_label, "1.5 KB");
@@ -458,7 +442,6 @@ async fn live_core_backend_postgres_end_to_end() {
         }
     );
 
-    // quick_filter Korean search
     let quick = backend
         .pg_load_table_data(
             &conn_id,
@@ -477,7 +460,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(quick.rows.len(), 1);
     assert_eq!(quick.rows[0].cells[1].as_deref(), Some("ORD-03"));
 
-    // 6. Export CSV / JSON / SQL INSERT to isolated temp dir
     for fmt in [ExportFormat::Csv, ExportFormat::Json, ExportFormat::SqlInsert] {
         let payload = prepare_pg_table_export(&page1, fmt);
         let out_path = env.temp_dir.path().join(&payload.default_filename);
@@ -491,7 +473,6 @@ async fn live_core_backend_postgres_end_to_end() {
     let qr_csv = prepare_pg_query_export(&qr, "live_query", ExportFormat::Csv);
     assert!(qr_csv.content.contains("문 앞 배송"));
 
-    // 7. pg_apply_table_changes using UI helper + pg_type_editor validation
     let full = backend
         .pg_load_table_data(
             &conn_id,
@@ -589,8 +570,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(reloaded.rows[3].cells[2].as_deref(), Some("기본 메모"));
     assert_eq!(reloaded.rows[3].cells[4].as_deref(), Some("true"));
 
-    // 7b. Stable PK edit key across reverse sort: edit row A -> reverse sort -> delete row B
-    // must update A's PK and delete B's PK (never colliding on positional index).
     let asc_view = backend
         .pg_load_table_data_in_database(
             &conn_id,
@@ -610,7 +589,7 @@ async fn live_core_backend_postgres_end_to_end() {
         )
         .await
         .unwrap();
-    let row_a = asc_view.rows[0].clone(); // PK id=1
+    let row_a = asc_view.rows[0].clone();
     let row_a_key = stable_row_edit_key(&row_a);
     assert_eq!(row_a.row_id, "pk:1:1");
 
@@ -643,7 +622,7 @@ async fn live_core_backend_postgres_end_to_end() {
         )
         .await
         .unwrap();
-    let row_b = desc_view.rows[0].clone(); // PK id=5 at index 0 after reverse sort
+    let row_b = desc_view.rows[0].clone();
     let row_b_key = stable_row_edit_key(&row_b);
     assert_ne!(row_a_key, row_b_key);
     assert_eq!(row_b.row_id, "pk:1:5");
@@ -701,7 +680,6 @@ async fn live_core_backend_postgres_end_to_end() {
         Some("역정렬 후 PK A 보존 수정")
     );
 
-    // 7c. Server-side stale expected_database guards reject mismatched PG calls without disconnecting
     let stale_db = "__stale_other_database__";
     let stale_exec = backend
         .execute_in_database(&conn_id, Some(stale_db), "SELECT 1")
@@ -751,7 +729,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(stale_apply.kind, ErrorKind::Validation);
     assert!(!stale_apply.disconnected);
 
-    // Confirm session is still healthy and row id=1 was NOT deleted by the rejected stale apply
     let verify_still_intact = backend
         .execute_in_database(
             &conn_id,
@@ -762,7 +739,6 @@ async fn live_core_backend_postgres_end_to_end() {
         .unwrap();
     assert_eq!(verify_still_intact.result.rows[0][0].as_deref(), Some("3"));
 
-    // 8. Optimistic concurrency conflict rejection on ctid table
     let no_pk = backend
         .pg_load_table_data(
             &conn_id,
@@ -817,7 +793,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(conflict.kind, ErrorKind::Sql);
     assert!(!conflict.disconnected);
 
-    // Confirm atomic rollback, then apply with matching expected_cells
     let after_conflict = backend
         .pg_load_table_data(
             &conn_id,
@@ -873,7 +848,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(ok_res.updated, 1);
     assert_eq!(ok_res.deleted, 1);
 
-    // 8b. PK-less INHERITS parent table loads as read-only and rejects apply_table_changes
     let inherits_sql = format!(
         r#"CREATE TABLE "{schema}".parent_no_pk (
              tag text NOT NULL,
@@ -926,7 +900,6 @@ async fn live_core_backend_postgres_end_to_end() {
     assert_eq!(inherits_apply_err.kind, ErrorKind::Validation);
     assert!(!inherits_apply_err.disconnected);
 
-    // 9. Cleanup schema, saved profiles, and disconnect_all
     backend
         .execute(&conn_id, &format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .await
@@ -953,7 +926,6 @@ async fn live_core_backend_redis_end_to_end() {
     let env = IsolatedBackendEnv::new("redis");
     let backend = &env.backend;
 
-    // 1. Save Redis profile + test_connection + connect_saved_connection
     let saved = backend
         .save_connection(SaveConnectionInput {
             id: None,
@@ -1021,7 +993,6 @@ async fn live_core_backend_redis_end_to_end() {
     let k_zset = format!("{prefix}:zset");
     let page_prefix = format!("{prefix}:page");
 
-    // 2. redis_execute + seed 220 keys for multi-page SCAN cursor test
     let ping = backend.redis_execute(&conn_id, "PING").await.unwrap();
     assert_eq!(ping.text, "PONG");
 
@@ -1034,7 +1005,6 @@ async fn live_core_backend_redis_end_to_end() {
         backend.redis_execute(&conn_id, &cmd).await.unwrap();
     }
 
-    // 3. redis_scan multi-page cursor pagination
     let pat = format!("{page_prefix}:*");
     let mut cursor = Some(0u64);
     let mut pages = 0usize;
@@ -1058,7 +1028,6 @@ async fn live_core_backend_redis_end_to_end() {
     assert!(pages >= 2, "expected >= 2 SCAN pages, got {pages}");
     assert_eq!(seen.len(), total_page_keys);
 
-    // 4. redis_mutate_key (String, TTL/PERSIST, Hash, List, Set, ZSet) + redis_get
     let s1 = backend
         .redis_mutate_key(
             &conn_id,
@@ -1091,7 +1060,6 @@ async fn live_core_backend_redis_end_to_end() {
         .unwrap();
     assert_eq!(s2.ttl_seconds, None);
 
-    // WRONGTYPE recovery leaves session healthy
     let wt = backend
         .redis_execute(&conn_id, &format!("HGETALL {k_str}"))
         .await
@@ -1099,7 +1067,6 @@ async fn live_core_backend_redis_end_to_end() {
     assert_eq!(wt.kind, ErrorKind::RedisCommand);
     assert!(!wt.disconnected);
 
-    // Hash
     backend
         .redis_mutate_key(
             &conn_id,
@@ -1141,7 +1108,6 @@ async fn live_core_backend_redis_end_to_end() {
         .await
         .unwrap();
 
-    // List (Push Head/Tail + Set)
     backend
         .redis_mutate_key(
             &conn_id,
@@ -1181,7 +1147,6 @@ async fn live_core_backend_redis_end_to_end() {
         _ => panic!("expected List payload"),
     }
 
-    // Set
     let set_add = backend
         .redis_mutate_key(
             &conn_id,
@@ -1208,7 +1173,6 @@ async fn live_core_backend_redis_end_to_end() {
         .unwrap();
     assert!(!set_rm.exists);
 
-    // ZSet
     let z_add = backend
         .redis_mutate_key(
             &conn_id,
@@ -1238,11 +1202,9 @@ async fn live_core_backend_redis_end_to_end() {
         .unwrap();
     assert!(!z_rm.exists);
 
-    // switch_database DB 0 -> DB 1 + stale expected_db rejection + console SELECT authoritative current_db
     let db1 = backend.switch_database(&conn_id, "1").await.unwrap();
     assert_eq!(db1.db_label(), "db1");
 
-    // Stale expected_db=Some(0) while active DB is 1 must be rejected server-side without disconnecting
     let stale_scan = backend
         .redis_scan_in_db(&conn_id, Some(0), None, Some(0), Some(10))
         .await
@@ -1282,21 +1244,18 @@ async fn live_core_backend_redis_end_to_end() {
     let db0 = backend.switch_database(&conn_id, "0").await.unwrap();
     assert_eq!(db0.db_label(), "db0");
 
-    // Console SELECT 1 reports authoritative current_db: Some(1)
     let select1 = backend
         .redis_execute_in_db(&conn_id, Some(0), "SELECT 1")
         .await
         .unwrap();
     assert_eq!(select1.current_db, Some(1));
 
-    // Discarded MULTI/SELECT 2/DISCARD must NOT change authoritative current_db
     let discarded = backend
         .redis_execute_in_db(&conn_id, Some(1), "MULTI\nSELECT 2\nDISCARD")
         .await
         .unwrap();
     assert_eq!(discarded.current_db, Some(1));
 
-    // Switch back to DB 0 via console SELECT 0
     let select0 = backend
         .redis_execute_in_db(&conn_id, Some(1), "SELECT 0")
         .await
@@ -1304,8 +1263,6 @@ async fn live_core_backend_redis_end_to_end() {
     assert_eq!(select0.current_db, Some(0));
     assert_eq!(backend.redis_current_db(&conn_id).await.unwrap(), 0);
 
-    // Partial-failure multi-line script: SELECT 1 succeeds before WRONGTYPE fails,
-    // and redis_current_db reports the authoritative server DB (1).
     let k_db1_str = format!("{prefix}:db1_str");
     backend
         .redis_execute_in_db(&conn_id, Some(0), &format!("SELECT 1\nSET {k_db1_str} plain"))
@@ -1329,14 +1286,12 @@ async fn live_core_backend_redis_end_to_end() {
         "redis_current_db must report DB 1 after partial-failure SELECT 1 + WRONGTYPE"
     );
 
-    // Clean up DB 1 test key and switch back to DB 0
     backend
         .redis_execute_in_db(&conn_id, Some(1), &format!("DEL {k_db1_str}\nSELECT 0"))
         .await
         .unwrap();
     assert_eq!(backend.redis_current_db(&conn_id).await.unwrap(), 0);
 
-    // Unclosed MULTI; SELECT 1 must be rejected pre-wire without mutating server DB or session state
     let unclosed_multi_err = backend
         .redis_execute_in_db(&conn_id, Some(0), "MULTI\nSELECT 1")
         .await
@@ -1350,7 +1305,6 @@ async fn live_core_backend_redis_end_to_end() {
         .unwrap();
     assert_eq!(post_multi_ping.text, "PONG");
 
-    // 5. Cleanup keys, delete profile, disconnect
     let mut del_cmd = format!("DEL {k_str} {k_hash} {k_list} {k_set} {k_zset}");
     for i in 0..total_page_keys {
         del_cmd.push_str(&format!(" {page_prefix}:{i:03}"));

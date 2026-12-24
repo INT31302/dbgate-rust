@@ -1,11 +1,6 @@
 use gpui::{App, Hsla, Window, px, rgb};
 use gpui_component::{ActiveTheme, Theme, ThemeMode};
 
-/// DbGate.rs semantic accent and domain palette synchronized with Dark / Light themes.
-///
-/// Colors are tuned directly against the DbGate.rs screenshots (`assets/screenshot-*.png`)
-/// for crisp macOS native density while preserving clear engine, environment, dirty-edit,
-/// and Redis data-type affordances.
 #[derive(Clone, Copy, Debug)]
 pub struct DbGatePalette {
     pub is_dark: bool,
@@ -185,16 +180,10 @@ impl DbGatePalette {
     }
 }
 
-/// Base rem size for `gpui-component` Tailwind spacing & typography tokens (`text_xs = 11.25px`,
-/// `text_sm = 13.125px`, `Button::small` / `Input::small` = `22.5px` height & `13.125px` text).
-/// Kept stable across `A- / A+` data-font adjustments so toolbar chrome never shrinks out of proportion.
 pub const DEFAULT_UI_REM_SIZE_PX: f32 = 15.0;
 
-/// Default data-grid / editor monospace font size (`13px`, matching `--data-font-size` in the web UI).
 pub const DEFAULT_DATA_FONT_SIZE_PX: f32 = 13.0;
 
-/// Applies DbGate.rs colors onto `gpui_component::Theme` so built-in components
-/// (`Table`, `Input`, `Button`, `Resizable`, `Scrollbars`) match the DbGate.rs aesthetic.
 pub fn apply_dbgate_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
     apply_dbgate_theme_with_font_size(mode, DEFAULT_DATA_FONT_SIZE_PX, window, cx);
 }
@@ -359,8 +348,6 @@ mod tests {
             assert_eq!(theme.colors.sidebar_primary, dark.accent_blue);
             assert_eq!(theme.colors.status_bar, dark.panel);
             assert_eq!(theme.colors.link, dark.accent_blue);
-            // DataTable paints `table_active` as an absolute overlay on top of cell content;
-            // opaque overlays hide selected cell text completely.
             assert!(
                 theme.colors.table_active.a > 0.0 && theme.colors.table_active.a < 0.35,
                 "table_active overlay must stay translucent in dark mode, got alpha={}",

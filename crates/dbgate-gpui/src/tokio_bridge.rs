@@ -4,12 +4,6 @@ use std::future::Future;
 use std::sync::Arc;
 use tokio::runtime::{Builder, Handle, Runtime};
 
-/// Bridges GPUI's foreground/smol executor with a dedicated multi-threaded Tokio runtime.
-///
-/// `dbgate-core` relies on Tokio (`tokio-postgres`, `redis::aio`, `russh`, `tokio::time`).
-/// Registering a single shared runtime as a GPUI global lets any UI view run Tokio futures
-/// off the main UI thread and receive typed `CommandError` results back on GPUI's async
-/// task executor without blocking frames.
 #[derive(Clone)]
 pub struct TokioBridge {
     runtime: Arc<Runtime>,
@@ -38,7 +32,6 @@ impl Drop for AbortOnDrop {
 }
 
 impl TokioBridge {
-    /// Initializes and registers the shared Tokio runtime in GPUI globals.
     pub fn init(cx: &mut App) {
         if cx.has_global::<Self>() {
             return;
@@ -62,9 +55,6 @@ impl TokioBridge {
         self.runtime.handle().clone()
     }
 
-    /// Spawns a Tokio future returning `Result<T, CommandError>` onto the shared Tokio thread
-    /// pool and delivers the typed result back onto GPUI's executor. Dropping the returned GPUI
-    /// `Task` aborts the underlying Tokio task.
     pub fn spawn<T, F>(cx: &App, fut: F) -> Task<Result<T, CommandError>>
     where
         T: Send + 'static,
@@ -90,8 +80,6 @@ impl TokioBridge {
         })
     }
 
-    /// Spawns an infallible Tokio future (e.g., native file dialog picker) onto the shared
-    /// Tokio runtime.
     pub fn spawn_value<T, F>(cx: &App, fut: F) -> Task<Option<T>>
     where
         T: Send + 'static,
@@ -135,7 +123,6 @@ mod tests {
         drop(guard);
         assert!(completed.load(Ordering::SeqCst));
 
-        // Dropping an armed guard aborts the underlying Tokio task.
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel();
         let handle2 = tokio::spawn(async move {
@@ -158,5 +145,67 @@ mod tests {
             .await
             .expect("dropping armed guard must abort underlying Tokio task")
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn tokio_bridge_spawn_and_spawn_value_deliver_results_and_abort_on_drop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::TokioBridge;
+        use dbgate_core::CommandError;
+
+        cx.executor().allow_parking();
+        cx.update(TokioBridge::init);
+        cx.update(TokioBridge::init);
+
+        let ok_task = cx.update(|cx| TokioBridge::spawn(cx, async { Ok::<_, CommandError>(42usize) }));
+        let err_task = cx.update(|cx| {
+            TokioBridge::spawn(cx, async {
+                Err::<usize, _>(CommandError::validation("bad input", false))
+            })
+        });
+        let val_task = cx.update(|cx| TokioBridge::spawn_value(cx, async { "ready".to_owned() }));
+        let panic_task = cx.update(|cx| {
+            TokioBridge::spawn_value(cx, async {
+                panic!("simulated background panic");
+            })
+        });
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (aborted_tx, aborted_rx) = tokio::sync::oneshot::channel::<()>();
+        let dropped_task = cx.update(|cx| {
+            TokioBridge::spawn(cx, async move {
+                struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+                impl Drop for DropSignal {
+                    fn drop(&mut self) {
+                        if let Some(tx) = self.0.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+                let _signal = DropSignal(Some(aborted_tx));
+                let _ = started_tx.send(());
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<_, CommandError>(())
+            })
+        });
+
+        assert_eq!(ok_task.await.unwrap(), 42);
+        assert_eq!(err_task.await.unwrap_err().message, "bad input");
+        assert_eq!(val_task.await.as_deref(), Some("ready"));
+        assert_eq!(panic_task.await, None);
+
+        started_rx.await.unwrap();
+        drop(dropped_task);
+        let aborted = cx
+            .update(|cx| {
+                TokioBridge::spawn_value(cx, async move {
+                    tokio::time::timeout(Duration::from_secs(2), aborted_rx)
+                        .await
+                        .is_ok()
+                })
+            })
+            .await;
+        assert_eq!(aborted, Some(true));
     }
 }

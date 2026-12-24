@@ -1,5 +1,3 @@
-//! Native macOS GPUI desktop client for DbGate.rs wired directly to `dbgate-core`.
-
 #[macro_use]
 mod locale;
 pub mod assets;
