@@ -7,8 +7,6 @@ on:
       - 'docs/**'
       - '**/*.md'
       - 'LICENSE*'
-      - 'assets/screenshot-*.png'
-      - 'assets/en/**'
   push:
     tags: ['v*.*.*']
   workflow_dispatch:

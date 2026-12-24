@@ -17,7 +17,7 @@
   <a href="https://github.com/INT31302/dbgate-rust/releases"><strong>macOS 릴리스 보기</strong></a>
 </p>
 
-![DbGate.rs PostgreSQL 데이터 뷰어 및 통합 탐색기](../../assets/screenshot-postgres-data.png)
+![DbGate.rs PostgreSQL 데이터 뷰어 및 통합 탐색기](../screenshots/ko/screenshot-postgres-data.png)
 
 ---
 
@@ -35,12 +35,12 @@
 
 JSON 셀을 더블클릭하면 값을 검증하고 정렬하거나 압축할 수 있습니다.
 
-![GPUI JSON 편집기](../../assets/screenshot-json.png)
+![GPUI JSON 편집기](../screenshots/ko/screenshot-json.png)
 
 ### Redis 키 탐색 & 인라인 편집
 PostgreSQL과 Redis 연결을 같은 탐색기 트리에서 동시에 관리하며, 5종 자료구조(`string`, `hash`, `list`, `set`, `zset`) 값과 TTL을 바로 편집할 수 있습니다.
 
-![DbGate.rs Redis 키 탐색 및 Hash 인라인 편집기](../../assets/screenshot-redis.png)
+![DbGate.rs Redis 키 탐색 및 Hash 인라인 편집기](../screenshots/ko/screenshot-redis.png)
 
 ---
 

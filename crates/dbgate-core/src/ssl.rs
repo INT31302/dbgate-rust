@@ -142,7 +142,6 @@ pub fn normalize_ssl_certs(
     let ca_cert_path = ca_display.as_deref().map(expand_tilde);
     let client_cert_path = cert_display.as_deref().map(expand_tilde);
     let client_key_path = key_display.as_deref().map(expand_tilde);
-    // Keep passphrase only when a client key path is present; ignore harmlessly otherwise.
     let client_key_password = if client_key_path.is_some() {
         cfg.client_key_password
             .as_deref()
@@ -238,8 +237,6 @@ fn load_client_private_key(
         }
     }
 
-    // Always use `private_key_from_pem_passphrase` (even with empty `b""`) so OpenSSL passes
-    // a non-NULL userdata pointer and NEVER tries to prompt interactively on stdin/TTY.
     let pass_bytes = passphrase.map_or(&b""[..], str::as_bytes);
     PKey::private_key_from_pem_passphrase(key_bytes, pass_bytes).map_err(|err| {
         let reasons_lc: String = err
@@ -553,7 +550,6 @@ mod tests {
 
     #[test]
     fn normalize_trims_validates_pair_expands_tilde_and_never_leaks_password() {
-        // All blank -> Ok(None) even if password was passed without key path
         let blank = normalize_ssl_certs(Some(&SslCertConfig {
             ca_cert_path: Some("   ".into()),
             client_cert_path: Some("".into()),
@@ -563,7 +559,6 @@ mod tests {
         .unwrap();
         assert!(blank.is_none());
 
-        // Client cert without key -> Korean validation error
         let cert_only = normalize_ssl_certs(Some(&SslCertConfig {
             ca_cert_path: None,
             client_cert_path: Some("/tmp/client.crt".into()),
@@ -579,7 +574,6 @@ mod tests {
         );
         assert!(!cert_only.message.contains("SuperSecretKeyPass!"));
 
-        // Client key without cert -> Korean validation error
         let key_only = normalize_ssl_certs(Some(&SslCertConfig {
             ca_cert_path: None,
             client_cert_path: None,
@@ -594,7 +588,6 @@ mod tests {
         );
         assert!(!key_only.message.contains("SuperSecretKeyPass!"));
 
-        // Debug representation must redact client_key_password
         let cfg = SslCertConfig {
             ca_cert_path: Some(" ~/certs/ca.crt ".into()),
             client_cert_path: Some("~/certs/client.crt".into()),
@@ -629,7 +622,6 @@ mod tests {
             );
         }
 
-        // SslCertSummary JSON serialization has ONLY non-secret path fields (never password)
         let summary_json = serde_json::to_value(&norm.summary).unwrap();
         assert_eq!(
             summary_json,
@@ -676,7 +668,6 @@ mod tests {
         std::fs::write(&other_key_path, other_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
         std::fs::write(&garbage_path, b"not a valid pem block").unwrap();
 
-        // 1. Missing CA file -> Korean tls_certificate error
         let missing_norm = normalize_ssl_certs(Some(&SslCertConfig {
             ca_cert_path: Some(dir.join("missing-ca.crt").to_string_lossy().into_owned()),
             ..Default::default()
@@ -686,7 +677,6 @@ mod tests {
         assert_eq!(missing_err.kind, ErrorKind::TlsCertificate);
         assert!(missing_err.message.contains("파일을 찾을 수 없음"));
 
-        // 2. Invalid CA PEM -> Korean tls_certificate error
         let bad_ca_norm = normalize_ssl_certs(Some(&SslCertConfig {
             ca_cert_path: Some(garbage_path.to_string_lossy().into_owned()),
             ..Default::default()
@@ -696,7 +686,6 @@ mod tests {
         assert_eq!(bad_ca_err.kind, ErrorKind::TlsCertificate);
         assert!(bad_ca_err.message.contains("PEM"));
 
-        // 3. Encrypted key WITHOUT passphrase -> immediate Korean error (never hangs on TTY!)
         let no_pass_norm = normalize_ssl_certs(Some(&SslCertConfig {
             ca_cert_path: Some(ca_path.to_string_lossy().into_owned()),
             client_cert_path: Some(cert_path.to_string_lossy().into_owned()),
@@ -708,7 +697,6 @@ mod tests {
         assert_eq!(no_pass_err.kind, ErrorKind::TlsCertificate);
         assert!(no_pass_err.message.contains("암호화된 클라이언트 키"));
 
-        // 4. Encrypted key with WRONG passphrase -> Korean error, NEVER leaks passphrase
         let wrong_pass = "WrongPassShouldNeverLeak!999";
         let wrong_pass_norm = normalize_ssl_certs(Some(&SslCertConfig {
             ca_cert_path: Some(ca_path.to_string_lossy().into_owned()),
@@ -723,7 +711,6 @@ mod tests {
         assert!(!wrong_pass_err.message.contains(wrong_pass));
         assert!(!wrong_pass_err.message.contains("PRIVATE KEY"));
 
-        // 5. Passphrase containing NUL byte -> safe Korean error (no panic, no leak)
         let nul_pass_norm = normalize_ssl_certs(Some(&SslCertConfig {
             client_cert_path: Some(cert_path.to_string_lossy().into_owned()),
             client_key_path: Some(enc_key_path.to_string_lossy().into_owned()),
@@ -735,7 +722,6 @@ mod tests {
         assert_eq!(nul_err.kind, ErrorKind::TlsCertificate);
         assert!(!nul_err.message.contains("bad\0secret"));
 
-        // 6. Mismatched cert & key pair -> Korean error
         let mismatch_norm = normalize_ssl_certs(Some(&SslCertConfig {
             client_cert_path: Some(cert_path.to_string_lossy().into_owned()),
             client_key_path: Some(other_key_path.to_string_lossy().into_owned()),
@@ -746,7 +732,6 @@ mod tests {
         assert_eq!(mismatch_err.kind, ErrorKind::TlsCertificate);
         assert!(mismatch_err.message.contains("일치하지 않습니다"));
 
-        // 7. Valid CA + encrypted client key with CORRECT passphrase -> succeeds in memory!
         let ok_norm = normalize_ssl_certs(Some(&SslCertConfig {
             ca_cert_path: Some(ca_path.to_string_lossy().into_owned()),
             client_cert_path: Some(cert_path.to_string_lossy().into_owned()),
@@ -762,10 +747,8 @@ mod tests {
         assert!(!format!("{loaded:?}").contains("BEGIN PRIVATE KEY"));
         assert!(!format!("{loaded:?}").contains(pass));
 
-        // 8. Applies cleanly to an OpenSSL SslConnectorBuilder (including duplicate CA certs)
         let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
         apply_to_openssl_builder(&mut builder, &loaded).unwrap();
-        // Applying again tests duplicate cert tolerance in X509Store
         apply_to_openssl_builder(&mut builder, &loaded).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -808,22 +791,18 @@ mod tests {
         let file = sub.join("ca.crt");
         std::fs::write(&file, b"test").unwrap();
 
-        // Existing parent dir of current_path wins
         assert_eq!(
             resolve_ssl_file_start_dir(Some(file.to_string_lossy().as_ref()), Some(&base)),
             Some(sub.clone())
         );
-        // Tilde path expands against home
         assert_eq!(
             resolve_ssl_file_start_dir(Some("~/certs/ca.crt"), Some(&base)),
             Some(sub.clone())
         );
-        // Nonexistent parent falls back to home
         assert_eq!(
             resolve_ssl_file_start_dir(Some("/nonexistent_dir_xyz/ca.crt"), Some(&base)),
             Some(base.clone())
         );
-        // Empty/None current_path falls back to home
         assert_eq!(
             resolve_ssl_file_start_dir(None, Some(&base)),
             Some(base.clone())
@@ -831,5 +810,20 @@ mod tests {
         assert_eq!(resolve_ssl_file_start_dir(None, None), None);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalize_drops_client_key_password_when_client_key_path_is_absent() {
+        let norm = normalize_ssl_certs(Some(&SslCertConfig {
+            ca_cert_path: Some("~/certs/ca.crt".into()),
+            client_cert_path: None,
+            client_key_path: None,
+            client_key_password: Some("ignored-without-key".into()),
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(norm.ca_cert_path.is_some());
+        assert!(norm.client_key_path.is_none());
+        assert!(norm.client_key_password.is_none());
     }
 }

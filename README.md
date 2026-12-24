@@ -17,7 +17,7 @@
   <a href="https://github.com/INT31302/dbgate-rust/releases"><strong>View macOS releases</strong></a>
 </p>
 
-![DbGate.rs PostgreSQL data viewer and unified explorer](assets/en/screenshot-postgres-data.png)
+![DbGate.rs PostgreSQL data viewer and unified explorer](docs/screenshots/en/screenshot-postgres-data.png)
 
 ---
 
@@ -35,13 +35,13 @@ Local builds use an ad hoc signature without Apple notarization. macOS may reque
 
 Double-click a JSON cell to validate, format or minify its contents.
 
-![GPUI JSON editor](assets/en/screenshot-json.png)
+![GPUI JSON editor](docs/screenshots/en/screenshot-json.png)
 
 ### Redis key browser and inline editing
 
 Manage PostgreSQL and Redis connections in one explorer tree. Edit values for five Redis data types (`string`, `hash`, `list`, `set`, `zset`) and adjust their time to live (TTL) inline.
 
-![DbGate.rs Redis key browser and inline hash editor](assets/en/screenshot-redis.png)
+![DbGate.rs Redis key browser and inline hash editor](docs/screenshots/en/screenshot-redis.png)
 
 ---
 
