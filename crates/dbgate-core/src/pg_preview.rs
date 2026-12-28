@@ -1,13 +1,5 @@
-//! Decides which SQL can be stopped once the preview limit is reached.
-//!
-//! The simple query protocol has no row limit, so without `LIMIT` the server sends the whole result
-//! even though only the first rows are displayed. Everything not recognized here as a single
-//! read-only query runs unchanged, so an unusual syntax costs time, not correctness.
-
-/// Longer identifiers are truncated by the server (NAMEDATALEN - 1).
 const MAX_IDENTIFIER_BYTES: usize = 63;
 
-/// Keywords often followed by `(`, which can not be function names without quotes.
 const RESERVED_WORDS: &[&str] = &[
     "all",
     "and",
@@ -37,21 +29,17 @@ const RESERVED_WORDS: &[&str] = &[
     "where",
 ];
 
-/// Row-limited form of a user query.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LimitedQuery {
     pub sql: String,
-    /// Names followed by `(`. If any of them is a volatile function, all rows must be processed.
     pub called_names: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
-    /// Unquoted identifier or keyword, in lower case.
     Word(String),
     QuotedIdent(String),
     Symbol(u8),
-    /// String literal, its content is not needed.
     Literal,
 }
 
@@ -108,13 +96,11 @@ impl Scanner<'_> {
         }
     }
 
-    /// Reads a string literal, `pos` is at the opening quote.
     fn skip_string(&mut self, backslash_escapes: bool) -> Option<()> {
         self.pos += 1;
         loop {
             match (self.peek(0)?, self.peek(1)) {
                 (b'\\', Some(_)) if backslash_escapes => self.pos += 2,
-                // The end of the string depends on standard_conforming_strings.
                 (b'\\', Some(b'\'')) => return None,
                 (b'\'', Some(b'\'')) => self.pos += 2,
                 (b'\'', _) => {
@@ -126,7 +112,6 @@ impl Scanner<'_> {
         }
     }
 
-    /// Reads a quoted identifier, `pos` is at the opening quote.
     fn quoted_ident(&mut self) -> Option<String> {
         let start = self.pos + 1;
         self.pos = start;
@@ -142,7 +127,6 @@ impl Scanner<'_> {
         }
     }
 
-    /// Reads `$tag$ ... $tag$`, returns false when `$` does not start a string.
     fn skip_dollar_string(&mut self) -> Option<bool> {
         let rest = &self.sql[self.pos..];
         let Some(tag_len) = rest[1..].find('$') else {
@@ -158,7 +142,6 @@ impl Scanner<'_> {
         Some(true)
     }
 
-    /// Returns `None` for text which can not be tokenized reliably, `Some(None)` at the end.
     fn next(&mut self) -> Option<Option<Token>> {
         self.skip_blank()?;
         let Some(byte) = self.peek(0) else {
@@ -182,7 +165,6 @@ impl Scanner<'_> {
                         self.skip_string(true)?;
                         Token::Literal
                     }
-                    // Unicode escapes would have to be decoded to know the name.
                     ("u", Some(b'&'), Some(b'"')) => return None,
                     _ => Token::Word(word),
                 }
@@ -196,7 +178,6 @@ impl Scanner<'_> {
     }
 }
 
-/// `AS MATERIALIZED` is available since PostgreSQL 12.
 pub(super) fn supports_limit(server_version: &str) -> bool {
     let digits = server_version
         .bytes()
@@ -207,7 +188,6 @@ pub(super) fn supports_limit(server_version: &str) -> bool {
         .is_ok_and(|major| major >= 12)
 }
 
-/// Wraps the query to return at most `max_rows` rows. Returns `None` when it has to run unchanged.
 pub(super) fn limit_query(sql: &str, max_rows: usize) -> Option<LimitedQuery> {
     let mut scanner = Scanner { sql, pos: 0 };
     let mut brackets = Vec::new();
@@ -222,7 +202,7 @@ pub(super) fn limit_query(sql: &str, max_rows: usize) -> Option<LimitedQuery> {
             continue;
         }
         if body_end.is_some() {
-            return None; // another statement
+            return None;
         }
         match &token {
             Token::Word(word) => {
@@ -235,7 +215,6 @@ pub(super) fn limit_query(sql: &str, max_rows: usize) -> Option<LimitedQuery> {
                 let after_for = previous == Some(Token::Word("for".into()));
                 match word.as_str() {
                     "into" | "insert" | "update" | "delete" | "merge" => return None,
-                    // row locks: FOR [NO KEY] UPDATE, FOR [KEY] SHARE
                     "no" | "key" | "share" if after_for => return None,
                     _ => {}
                 }
@@ -270,9 +249,6 @@ pub(super) fn limit_query(sql: &str, max_rows: usize) -> Option<LimitedQuery> {
     }
     let body = &sql[..body_end.unwrap_or(sql.len())];
     Some(LimitedQuery {
-        // The materialized CTE is planned as if all rows were needed, so the query keeps its own plan
-        // and only stops earlier. A plain LIMIT can make the server choose a slower plan, e.g. for
-        // GROUP BY. Line breaks protect the wrapper from a line comment at the end of the query.
         sql: format!(
             "WITH _dbgate_preview AS MATERIALIZED (\n{body}\n) SELECT * FROM _dbgate_preview LIMIT {max_rows}"
         ),
@@ -359,7 +335,6 @@ mod tests {
             "SELECT * FROM t FOR NO KEY UPDATE",
             "SELECT * FROM t for /* x */ share",
             "SELECT * FROM t FOR KEY SHARE",
-            // old servers read `1for` as two tokens
             "SELECT * FROM t LIMIT 1for share",
         ] {
             assert_unlimited(sql);
@@ -386,7 +361,6 @@ mod tests {
     #[test]
     fn leaves_text_which_can_not_be_wrapped_safely() {
         for sql in [
-            // unbalanced parentheses must not merge with the wrapper into a valid query
             "SELECT 1) AS x, (SELECT 2",
             "SELECT (1",
             "SELECT 1)",
@@ -394,9 +368,7 @@ mod tests {
             "SELECT \"open",
             "SELECT $$open",
             "SELECT 1 /* open",
-            // meaning depends on standard_conforming_strings
             r"SELECT 'a\'; DELETE FROM t; --'",
-            // escaped identifiers would need decoding to check the called function
             r#"SELECT U&"\0066oo"(1)"#,
         ] {
             assert_unlimited(sql);

@@ -27,8 +27,6 @@ pub enum ConnectInput {
 }
 
 impl ConnectInput {
-    /// Reuse the profile parser when a URI is saved without retaining its password.
-    /// The override is held only for the immediate connection attempt.
     pub fn uri_password(&self) -> Result<Option<String>, CommandError> {
         match self {
             Self::Postgres(input @ PostgresConnectInput::Uri { .. }) =>
@@ -262,7 +260,6 @@ pub async fn run_test_connection(
         ConnectInput::Postgres(pg_input) => {
             let db = postgres::open(pg_input).await?;
             let info = db.info().clone();
-            // Immediately drop DB session & any SSH tunnel without registering in SessionRegistry.
             drop(db);
             let tls_verified = info.ssl_active
                 && matches!(info.ssl_mode.as_str(), "verify-ca" | "verify-full");
@@ -281,7 +278,6 @@ pub async fn run_test_connection(
             })
         }
         ConnectInput::Redis(redis_input) => {
-            // Fast probe: skips full key SCAN, TYPE/TTL, DBSIZE, and CONFIG GET.
             let info = redis_db::open_probe(redis_input).await?;
             Ok(TestConnectionResponse {
                 engine: SavedEngine::Redis,
@@ -300,10 +296,6 @@ pub async fn run_test_connection(
     }
 }
 
-/// Shared async backend service owning active DB sessions and profile storage.
-///
-/// Cheap to clone (`Arc`-backed session registry & profile store) so it can be shared across
-/// GPUI async tasks and background workers.
 #[derive(Clone)]
 pub struct DbGateService {
     sessions: Arc<SessionRegistry>,
@@ -318,18 +310,14 @@ impl Default for DbGateService {
 }
 
 impl DbGateService {
-    /// Creates a service with an explicit `app_data_dir` and the OS Keychain-backed `ProfileStore`.
     pub fn new(app_data_dir: Option<PathBuf>) -> Self {
         Self::with_profile_store(app_data_dir, ProfileStore::new_system())
     }
 
-    /// Creates a service pointing at the standard DbGate.rs application data directory
-    /// (respecting `DBGATE_TAURI_CONFIG_DIR`) and the OS Keychain-backed `ProfileStore`.
     pub fn new_default() -> Self {
         Self::new(profiles::default_app_data_dir())
     }
 
-    /// Creates a service with a custom `ProfileStore` (e.g. in-memory `SecretStore` for tests).
     pub fn with_profile_store(app_data_dir: Option<PathBuf>, profiles: ProfileStore) -> Self {
         redis_db::ensure_rustls_crypto_provider();
         Self {
@@ -339,8 +327,6 @@ impl DbGateService {
         }
     }
 
-    /// Returns a cheap clone sharing the same session registry and profile store, bound to a
-    /// specific `app_data_dir`.
     pub fn with_app_data_dir(&self, app_data_dir: Option<PathBuf>) -> Self {
         Self {
             sessions: Arc::clone(&self.sessions),
@@ -492,7 +478,6 @@ impl DbGateService {
             CommandError::connection(None, "저장된 연결 정보를 준비하지 못했습니다.")
         })??;
 
-        // Resolve and connect in Rust memory; `connect_input` (holding ephemeral secrets) drops immediately.
         let res = open_connect_input(&connect_input, &self.sessions).await;
         drop(connect_input);
         res
@@ -517,7 +502,6 @@ impl DbGateService {
         Ok(entry.generation)
     }
 
-    /// Returns the authoritative active Redis database index for an open Redis session.
     pub async fn redis_current_db(&self, connection_id: &str) -> Result<i64, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
@@ -630,8 +614,6 @@ impl DbGateService {
         self.execute_in_database(connection_id, None, sql).await
     }
 
-    /// Executes SQL after verifying under the exclusive session lock that the active PostgreSQL
-    /// database still matches `expected_database` (when provided).
     pub async fn execute_in_database(
         &self,
         connection_id: &str,
@@ -640,7 +622,6 @@ impl DbGateService {
     ) -> Result<QueryResult, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            // Exclusive lock: user SQL may issue BEGIN/COMMIT/SET session state.
             let entry = entry_arc.write().await;
             let res = match &entry.kind {
                 SessionKind::Postgres(db) => {
@@ -673,8 +654,6 @@ impl DbGateService {
             .await
     }
 
-    /// Scans Redis keys after verifying under the session lock that the active Redis DB index
-    /// still matches `expected_db` (when provided).
     pub async fn redis_scan_in_db(
         &self,
         connection_id: &str,
@@ -697,7 +676,6 @@ impl DbGateService {
     ) -> Result<RedisScanResponse, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            // Shared read lock: Redis MultiplexedConnection supports concurrent scan + key reads.
             let entry = entry_arc.read().await;
             let res = match &entry.kind {
                 SessionKind::Redis(r) => match validate_expected_redis_db(r.info().db, expected_db)
@@ -726,8 +704,6 @@ impl DbGateService {
         self.redis_get_inner(connection_id, None, key).await
     }
 
-    /// Reads a Redis key preview after verifying under the session lock that the active Redis DB
-    /// index still matches `expected_db` (when provided).
     pub async fn redis_get_in_db(
         &self,
         connection_id: &str,
@@ -773,8 +749,6 @@ impl DbGateService {
         self.redis_execute_inner(connection_id, None, command).await
     }
 
-    /// Executes a Redis console script after verifying under the exclusive session lock that the
-    /// active Redis DB index still matches `expected_db` (when provided).
     pub async fn redis_execute_in_db(
         &self,
         connection_id: &str,
@@ -793,7 +767,6 @@ impl DbGateService {
     ) -> Result<RedisCommandResult, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            // Exclusive lock: console scripts may run SELECT / MULTI / AUTH.
             let mut entry = entry_arc.write().await;
             let mut db_changed = false;
             let res = match &mut entry.kind {
@@ -836,8 +809,6 @@ impl DbGateService {
             .await
     }
 
-    /// Loads PostgreSQL DDL after verifying under the session lock that the active PostgreSQL
-    /// database still matches `expected_database` (when provided).
     pub async fn pg_get_ddl_in_database(
         &self,
         connection_id: &str,
@@ -879,8 +850,6 @@ impl DbGateService {
             .await
     }
 
-    /// Loads PostgreSQL table data after verifying under the session lock that the active
-    /// PostgreSQL database still matches `expected_database` (when provided).
     pub async fn pg_load_table_data_in_database(
         &self,
         connection_id: &str,
@@ -933,8 +902,6 @@ impl DbGateService {
             .await
     }
 
-    /// Applies PostgreSQL table edits after verifying under the exclusive session lock that the
-    /// active PostgreSQL database still matches `expected_database` (when provided).
     pub async fn pg_apply_table_changes_in_database(
         &self,
         connection_id: &str,
@@ -953,7 +920,6 @@ impl DbGateService {
     ) -> Result<PgApplyChangesResult, CommandError> {
         let entry_arc = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            // Exclusive lock: runs an explicit BEGIN...COMMIT transaction.
             let entry = entry_arc.write().await;
             let res = match &entry.kind {
                 SessionKind::Postgres(db) => {
@@ -984,8 +950,6 @@ impl DbGateService {
             .await
     }
 
-    /// Mutates a Redis key after verifying under the session lock that the active Redis DB index
-    /// still matches `expected_db` (when provided).
     pub async fn redis_mutate_key_in_db(
         &self,
         connection_id: &str,
@@ -996,10 +960,6 @@ impl DbGateService {
             .await
     }
 
-    /// Mutates a Redis key after verifying under the session lock that the active Redis DB index
-    /// still matches `expected_db` (when provided), preserving write success when a follow-up
-    /// `get_key` reload fails. Drops the session if the write error, reload error, or underlying
-    /// connection indicates disconnect.
     pub async fn redis_mutate_key_outcome_in_db(
         &self,
         connection_id: &str,
@@ -1658,7 +1618,6 @@ mod tests {
             serde_json::json!({ "inserted": 1, "updated": 1, "deleted": 1 })
         );
 
-        // Verify all 10 RedisKeyMutationInput variants deserialize cleanly
         let redis_ops = [
             serde_json::json!({ "op": "string_set", "key": "k", "value": "v", "ttlSeconds": 60 }),
             serde_json::json!({ "op": "set_ttl", "key": "k", "ttlSeconds": -1 }),
@@ -1819,12 +1778,10 @@ mod tests {
             let store = ProfileStore::with_secret_store(Arc::new(InMemorySecretStore::default()));
             let service = DbGateService::with_profile_store(Some(dir.clone()), store);
 
-            // Empty workspace initially
             let initial = service.list_workspace_layout().await.unwrap();
             assert!(initial.folders.is_empty());
             assert!(initial.profiles.is_empty());
 
-            // Create folder + profile, reorder, and delete via async service API
             let folder = service
                 .save_connection_folder(SaveFolderInput {
                     id: None,
@@ -1879,7 +1836,6 @@ mod tests {
             service.delete_saved_connection(&profile.id).await.unwrap();
             assert!(service.list_saved_connections().await.unwrap().is_empty());
 
-            // Unknown connection operations return ConnectionClosed + disconnected=true
             let err = service.execute("conn-missing", "SELECT 1").await.unwrap_err();
             assert_eq!(err.kind, ErrorKind::ConnectionClosed);
             assert!(err.disconnected);
@@ -1887,12 +1843,10 @@ mod tests {
             assert_eq!(err_redis.kind, ErrorKind::ConnectionClosed);
             assert!(err_redis.disconnected);
 
-            // Disconnect / disconnect_all on empty registry succeed cleanly
             service.disconnect("conn-missing").await.unwrap();
             service.disconnect_all().await;
             assert!(service.active_connection_ids().await.is_empty());
 
-            // with_app_data_dir shares session registry & profile store while rebinding config dir
             let rebound = service.with_app_data_dir(Some(dir.join("sub")));
             assert_eq!(
                 rebound.resolve_profiles_path().unwrap(),
@@ -1900,7 +1854,6 @@ mod tests {
             );
             assert!(Arc::ptr_eq(&service.sessions, &rebound.sessions));
 
-            // default_app_data_dir matches the app bundle identifier org.dbgate.postgres
             if let Some(default_dir) = profiles::default_app_data_dir() {
                 assert!(default_dir.ends_with(profiles::DEFAULT_APP_IDENTIFIER));
             }
@@ -1911,7 +1864,6 @@ mod tests {
 
     #[test]
     fn save_text_file_helpers_sanitize_names_extensions_titles_and_write_utf8() {
-        // Filename sanitization (strip path separators, prevent traversal, fallback "export.txt")
         assert_eq!(sanitize_export_file_name("order_items.csv"), "order_items.csv");
         assert_eq!(sanitize_export_file_name("  주문 내역.json  "), "주문 내역.json");
         assert_eq!(sanitize_export_file_name("../secret.sql"), "secret.sql");
@@ -1925,7 +1877,6 @@ mod tests {
         assert_eq!(sanitize_export_file_name("../../"), "export.txt");
         assert_eq!(sanitize_export_file_name("///\\\\\\"), "export.txt");
 
-        // Extension allowlist
         for (input, expected) in [
             (Some("csv"), Some("csv")),
             (Some("TSV"), Some("tsv")),
@@ -1941,12 +1892,10 @@ mod tests {
             assert_eq!(normalize_export_extension(input), expected);
         }
 
-        // Dialog title default & trim
         assert_eq!(resolve_save_dialog_title(None), "파일로 내보내기");
         assert_eq!(resolve_save_dialog_title(Some("   ")), "파일로 내보내기");
         assert_eq!(resolve_save_dialog_title(Some(" CSV 저장 ")), "CSV 저장");
 
-        // UTF-8 file write success & Korean validation error on failure
         crate::block_on(async {
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1963,7 +1912,6 @@ mod tests {
             assert_eq!(written_path, file_path.to_string_lossy());
             assert_eq!(std::fs::read_to_string(&file_path).unwrap(), payload);
 
-            // Writing directly to a directory path fails with Korean Validation error
             let err = write_utf8_text_file(dir.clone(), "data".into())
                 .await
                 .unwrap_err();
@@ -2032,7 +1980,6 @@ mod tests {
                     }
                     "SCAN" => {
                         if current_db == 1 {
-                            // Return a non-UTF-8 key name so SCAN fails after SELECT 1 succeeded.
                             let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$2\r\n\xff\xfe\r\n");
                         } else {
                             let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
@@ -2085,14 +2032,12 @@ mod tests {
             assert_eq!(service.redis_current_db(&conn_id).await.unwrap(), 0);
             assert_eq!(service.session_generation(&conn_id).await.unwrap(), 0);
 
-            // SELECT 1 succeeds, then SCAN fails on non-UTF-8 key: DB and generation must update.
             let switch_err = service.switch_database(&conn_id, "1").await.unwrap_err();
             assert_eq!(switch_err.kind, ErrorKind::RedisCommand);
             assert!(!switch_err.disconnected);
             assert_eq!(service.redis_current_db(&conn_id).await.unwrap(), 1);
             assert_eq!(service.session_generation(&conn_id).await.unwrap(), 1);
 
-            // Stale requests targeting DB 0 are rejected; requests targeting DB 1 succeed.
             let stale = service
                 .redis_execute_in_db(&conn_id, Some(0), "PING".into())
                 .await
@@ -2106,7 +2051,6 @@ mod tests {
             assert_eq!(ok_db1.formatted, "PONG");
             assert_eq!(ok_db1.current_db, 1);
 
-            // Out-of-range SELECT fails before changing DB: neither DB nor generation changes.
             let bad_db = service.switch_database(&conn_id, "99").await.unwrap_err();
             assert_eq!(bad_db.kind, ErrorKind::RedisCommand);
             assert!(!bad_db.disconnected);
@@ -2173,7 +2117,6 @@ mod tests {
                         let _ = writer.write_all(b":2\r\n");
                         let _ = writer.flush();
                         if key == "drop_after_write" {
-                            // Close socket right after write succeeds so follow-up get_key disconnects.
                             drop(writer);
                             break;
                         }
@@ -2216,7 +2159,6 @@ mod tests {
                 ConnectResponse::Postgres { .. } => panic!("expected Redis ConnectResponse"),
             };
 
-            // Stale expected_db is rejected before touching the server, keeping session alive
             let stale = service
                 .redis_mutate_key_outcome_in_db(
                     &conn_id,
@@ -2233,7 +2175,6 @@ mod tests {
             assert!(!stale.disconnected);
             assert_eq!(service.active_connection_ids().await, vec![conn_id.clone()]);
 
-            // Non-disconnecting reload error preserves write success and keeps session open
             let noperm = service
                 .redis_mutate_key_outcome_in_db(
                     &conn_id,
@@ -2252,7 +2193,6 @@ mod tests {
             assert!(!reload_err.disconnected);
             assert_eq!(service.active_connection_ids().await, vec![conn_id.clone()]);
 
-            // Disconnecting reload error still preserves write success AND drops dead session
             let dropped = service
                 .redis_mutate_key_outcome_in_db(
                     &conn_id,
@@ -2274,5 +2214,55 @@ mod tests {
         });
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn connect_input_uri_password_extracts_decoded_password_for_pg_and_redis_only() {
+        let pg_uri = ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: "postgresql://alice:p%40ss%21@127.0.0.1:5432/app".into(),
+            ssl_certs: None,
+            ssh_tunnel: None,
+        });
+        assert_eq!(pg_uri.uri_password().unwrap().as_deref(), Some("p@ss!"));
+
+        let pg_no_pw = ConnectInput::Postgres(PostgresConnectInput::Uri {
+            uri: "postgresql://alice@127.0.0.1:5432/app".into(),
+            ssl_certs: None,
+            ssh_tunnel: None,
+        });
+        assert_eq!(pg_no_pw.uri_password().unwrap(), None);
+
+        let pg_params = ConnectInput::Postgres(PostgresConnectInput::Params {
+            host: "127.0.0.1".into(),
+            port: Some(5432),
+            database: Some("app".into()),
+            user: "alice".into(),
+            password: Some("secret".into()),
+            ssl_mode: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        });
+        assert_eq!(pg_params.uri_password().unwrap(), None);
+
+        let redis_uri = ConnectInput::Redis(RedisConnectInput::Uri {
+            uri: "rediss://default:r%23pass@127.0.0.1:6380/0".into(),
+            tls_verify: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        });
+        assert_eq!(redis_uri.uri_password().unwrap().as_deref(), Some("r#pass"));
+
+        let redis_params = ConnectInput::Redis(RedisConnectInput::Params {
+            host: "127.0.0.1".into(),
+            port: Some(6379),
+            username: None,
+            password: Some("secret".into()),
+            db: Some(0),
+            tls: Some(false),
+            tls_verify: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        });
+        assert_eq!(redis_params.uri_password().unwrap(), None);
     }
 }

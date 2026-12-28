@@ -1,0 +1,9 @@
+mod backend_and_unit;
+mod harness;
+mod lifecycle;
+mod pg_grid;
+mod profiles_and_sidebar;
+mod redis_console_and_db;
+mod redis_drafts;
+mod redis_inline_edits;
+mod redis_scan_sync;

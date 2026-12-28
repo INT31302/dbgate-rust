@@ -1,4 +1,5 @@
 mod actions;
+mod where_filter;
 use crate::backend::{
     CommandError, DbGateBackend, EngineKind, ExportFormat, PgCellValue, PgColumnMeta, PgDataRow,
     PgDeleteRowInput, PgFilterOperator, PgIdentityMode, PgInsertRowInput, PgRowIdentity,
@@ -13,17 +14,26 @@ use crate::theme::DbGatePalette;
 use crate::tokio_bridge::TokioBridge;
 use actions::RelationTarget;
 use dbgate_core::{
-    format_cell_display, validate_and_normalize_pg_cell, validate_and_normalize_table_changes,
+    format_cell_display, normalize_custom_where_clause, validate_and_normalize_pg_cell,
+    validate_and_normalize_table_changes,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState, Position};
 use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState};
-use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, Size, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, Icon, IconName, Sizable, Size, h_flex, v_flex};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+pub(crate) use where_filter::format_filters_to_where;
+use where_filter::{
+    CellFilterOp, SuggestionKind, WhereCombinator, WhereSuggestion, append_where_predicate,
+    apply_snippet_replacement, build_open_in_sql_query, compute_where_suggestions,
+    format_cell_filter_predicate, format_sql_ident,
+    is_range_comparable_column, operator_menu_snippets,
+};
 
 #[derive(Clone, Debug)]
 pub enum PgDataGridEvent {
@@ -32,6 +42,7 @@ pub enum PgDataGridEvent {
         schema: String,
         table: String,
         filters: Vec<PgTableFilterInput>,
+        where_clause: Option<String>,
     },
     BackendError {
         connection_id: String,
@@ -96,38 +107,26 @@ impl PageSizeOption {
     }
 }
 
-fn filter_operators() -> [(PgFilterOperator, &'static str); 11] {
-    [
-        (PgFilterOperator::Contains, tr!("포함", "Contains")),
-        (PgFilterOperator::Equals, "="),
-        (PgFilterOperator::NotEquals, "!="),
-        (PgFilterOperator::StartsWith, tr!("시작", "Starts with")),
-        (PgFilterOperator::EndsWith, tr!("끝", "Ends with")),
-        (PgFilterOperator::Gt, ">"),
-        (PgFilterOperator::Gte, ">="),
-        (PgFilterOperator::Lt, "<"),
-        (PgFilterOperator::Lte, "<="),
-        (PgFilterOperator::IsNull, "IS NULL"),
-        (PgFilterOperator::IsNotNull, "IS NOT NULL"),
-    ]
-}
+const MAX_WHERE_HISTORY: usize = 10;
 
-fn operator_label(op: PgFilterOperator) -> &'static str {
-    filter_operators()
-        .iter()
-        .find(|(o, _)| *o == op)
-        .map(|(_, l)| *l)
-        .unwrap_or("=")
-}
-
-fn operator_needs_value(op: PgFilterOperator) -> bool {
-    !matches!(op, PgFilterOperator::IsNull | PgFilterOperator::IsNotNull)
+fn truncate_menu_preview(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+        .collect();
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let cut: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ActiveEditCell {
     expanded: bool,
     json: bool,
+    uuid: bool,
     row_ix: usize,
     row_key: String,
     data_col_ix: usize,
@@ -138,9 +137,6 @@ struct ActiveEditCell {
     initial_text: String,
 }
 
-/// Derives a canonical, collision-free edit key from a row's identity so staged updates,
-/// deletes, and snapshots never collide across re-sorts, filters, or pagination even if
-/// positional `row_id` values are reused.
 pub fn stable_row_edit_key(row: &PgDataRow) -> String {
     match &row.identity {
         PgRowIdentity::PrimaryKey { values } => {
@@ -158,8 +154,6 @@ pub fn stable_row_edit_key(row: &PgDataRow) -> String {
     }
 }
 
-/// Formats the pagination and truncation status copy, explicitly distinguishing byte-cap
-/// truncation (including 0-row oversized responses) from row-cap truncation.
 pub fn format_page_range_label(
     shown_rows: usize,
     offset: usize,
@@ -226,9 +220,6 @@ pub fn format_page_range_label(
     }
 }
 
-/// Resolves an inline text submission against the cell's initial value so leaving an
-/// unmodified `NULL` or `DEFAULT` cell on Blur/Enter preserves `NULL`/`DEFAULT` instead of
-/// coercing it into `""` (which would fail non-text validation or dirty a text column).
 pub fn resolve_inline_text_commit(
     initial_cell: &PgCellValue,
     initial_text: &str,
@@ -250,8 +241,6 @@ pub struct StagedInsertRow {
     pub values: BTreeMap<String, PgCellValue>,
 }
 
-/// Preserves any user-reordered column arrangement across table reloads (sort/filter/pagination)
-/// by matching column names from the previous order and appending newly discovered columns at the end.
 pub fn preserve_column_order(
     prev_meta: &[PgColumnMeta],
     prev_order: &[usize],
@@ -287,8 +276,10 @@ pub struct PgGridDelegate {
     owner: WeakEntity<PgDataGridView>,
     columns: Vec<Column>,
     col_meta: Vec<PgColumnMeta>,
-    /// Visual data-column index (`col_ix - 1`) -> canonical index in `col_meta` / `row.cells`.
     column_order: Vec<usize>,
+    /// Canonical `data_col_ix` sets participating in Outgoing / Incoming foreign key relations.
+    outgoing_fk_cols: HashSet<usize>,
+    incoming_fk_cols: HashSet<usize>,
     data: Option<Arc<PgTableData>>,
     editable: bool,
     locked: bool,
@@ -297,12 +288,10 @@ pub struct PgGridDelegate {
     selected_cell: Option<(usize, usize)>,
     editing_cell: Option<ActiveEditCell>,
     inline_input: Entity<InputState>,
-    /// Map of `stable_row_edit_key -> (column_name -> PgCellValue)`
     staged_updates: BTreeMap<String, BTreeMap<String, PgCellValue>>,
     staged_deletes: HashSet<String>,
     staged_inserts: Vec<StagedInsertRow>,
-    /// Original row snapshots keyed by `stable_row_edit_key` so `PgRowIdentity` and
-    /// `expected_cells` survive server-side pagination/sorting before Apply.
+    staged_insert_initial_values: HashMap<String, BTreeMap<String, PgCellValue>>,
     staged_row_snapshots: HashMap<String, PgDataRow>,
     next_insert_seq: usize,
 }
@@ -337,7 +326,6 @@ pub fn next_staged_insert_id(next_seq: &mut usize) -> String {
     format!("new-{seq}")
 }
 
-/// Builds an optimistic-concurrency `expected_cells` snapshot from the originally loaded row.
 pub fn build_expected_cells(
     col_meta: &[PgColumnMeta],
     row: &PgDataRow,
@@ -352,11 +340,6 @@ pub fn build_expected_cells(
         .collect()
 }
 
-/// Constructs a real [`PgTableChangesInput`] carrying `PgRowIdentity`, `expected_cells`,
-/// and column-name-keyed cell changes, ready for `validate_and_normalize_table_changes`.
-///
-/// Looks up original rows in `row_snapshots` first (preserving staged edits across pagination)
-/// and falls back to the currently loaded `rows` slice.
 #[allow(clippy::too_many_arguments)]
 pub fn build_pg_table_changes_input(
     schema: &str,
@@ -431,6 +414,8 @@ impl PgGridDelegate {
             columns: Vec::new(),
             col_meta: Vec::new(),
             column_order: Vec::new(),
+            outgoing_fk_cols: HashSet::new(),
+            incoming_fk_cols: HashSet::new(),
             data: None,
             editable: true,
             locked: false,
@@ -442,6 +427,7 @@ impl PgGridDelegate {
             staged_updates: BTreeMap::new(),
             staged_deletes: HashSet::new(),
             staged_inserts: Vec::new(),
+            staged_insert_initial_values: HashMap::new(),
             staged_row_snapshots: HashMap::new(),
             next_insert_seq: 1,
         }
@@ -472,6 +458,22 @@ impl PgGridDelegate {
         let next_order = preserve_column_order(&self.col_meta, &self.column_order, &data.columns);
         self.col_meta = data.columns.clone();
         self.column_order = next_order;
+        self.outgoing_fk_cols.clear();
+        self.incoming_fk_cols.clear();
+        for fk in &data.foreign_keys {
+            for local in &fk.local_columns {
+                if let Some(ix) = self.col_meta.iter().position(|c| &c.name == local) {
+                    match fk.direction {
+                        crate::backend::PgForeignKeyDirection::Outgoing => {
+                            self.outgoing_fk_cols.insert(ix);
+                        }
+                        crate::backend::PgForeignKeyDirection::Incoming => {
+                            self.incoming_fk_cols.insert(ix);
+                        }
+                    }
+                }
+            }
+        }
         self.data = Some(Arc::clone(data));
         self.columns = build_table_columns(&data.columns, &self.column_order, active_sort);
         if !self.rows().is_empty() && self.selected_cell.is_none() {
@@ -500,7 +502,6 @@ impl PgGridDelegate {
         }
     }
 
-    // Borrow full values for rendering and sizing. Only an active editor needs an owned copy.
     fn cell(&self, row_ix: usize, ix: usize) -> (GridCell<'_>, bool) {
         let name = &self.col_meta[ix].name;
         let staged = if let Some(insert) = self.staged_inserts.get(row_ix) {
@@ -555,6 +556,7 @@ fn default_col_width(col: &PgColumnMeta) -> Pixels {
         _ => match col.type_name.as_str() {
             "bigint" | "integer" | "boolean" | "int4" | "int8" | "int2" | "smallint" => px(108.),
             "jsonb" | "json" | "text" => px(220.),
+            "uuid" => px(284.),
             "timestamptz" | "timestamp" | "timestamp with time zone" => px(196.),
             _ => px(148.),
         },
@@ -720,8 +722,6 @@ impl TableDelegate for PgGridDelegate {
             ColumnSort::Descending => Some(PgSortDirection::Desc),
             ColumnSort::Default => None,
         };
-        // Defer on the window (not via TableState's Context) so TableState is not leased when
-        // apply_column_sort reads/updates it.
         let owner = self.owner.clone();
         window.defer(cx, move |window, cx| {
             if let Some(owner) = owner.upgrade() {
@@ -931,8 +931,11 @@ impl TableDelegate for PgGridDelegate {
         let (cell_val, is_dirty) = self.cell(row_ix, data_col_ix);
 
         if is_editing && !self.editing_cell.as_ref().is_some_and(|e| e.expanded) {
+            let owner_uuid = self.owner.clone();
             let owner_null = self.owner.clone();
             let owner_def = self.owner.clone();
+            let is_uuid =
+                dbgate_core::classify_pg_type(&meta.type_name) == dbgate_core::PgTypeClass::Uuid;
             let nullable = meta.nullable;
             let can_default = meta.has_default || meta.is_identity;
             let cell_elem_id = row_ix * 2048 + data_col_ix;
@@ -957,6 +960,31 @@ impl TableDelegate for PgGridDelegate {
                         .min_w_0()
                         .child(Input::new(&self.inline_input).small().appearance(false)),
                 )
+                .when(is_uuid, |this| {
+                    this.child(
+                        div()
+                            .id(("gen-uuidv7", cell_elem_id))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .bg(palette.accent_blue_bg)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.accent_blue)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.control_hover).text_color(palette.text))
+                            .child("v7")
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                if let Some(owner) = owner_uuid.upgrade() {
+                                    owner.update(cx, |view, cx| {
+                                        view.fill_inline_edit_uuid_v7(window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                })
                 .when(nullable, |this| {
                     this.child(
                         div()
@@ -1128,8 +1156,34 @@ impl TableDelegate for PgGridDelegate {
             }
         };
 
+        let owner_menu = self.owner.clone();
+        let owner_cmd_jump = self.owner.clone();
+        let owner_btn_jump = self.owner.clone();
+        let locked_menu = self.locked;
+        let meta_menu = meta.clone();
+        let is_uuid_cell =
+            dbgate_core::classify_pg_type(&meta.type_name) == dbgate_core::PgTypeClass::Uuid;
+        let (cell_val_menu, is_default_menu) = match cell_val {
+            GridCell::Text(v) => (Some(v.to_owned()), false),
+            GridCell::Null => (None, false),
+            GridCell::Default => (None, true),
+        };
+        let has_outgoing_fk = self.outgoing_fk_cols.contains(&data_col_ix);
+        let has_incoming_fk = self.incoming_fk_cols.contains(&data_col_ix);
+        let can_jump_cell = !self.locked
+            && cell_val_menu.is_some()
+            && (has_outgoing_fk || has_incoming_fk);
+        let jump_symbol = match (has_outgoing_fk, has_incoming_fk) {
+            (true, true) => "⇄",
+            (true, false) => "→",
+            (false, true) => "←",
+            (false, false) => "",
+        };
+        let menu_relations = actions::resolve_relation_targets(self, row_ix, data_col_ix);
+        let cell_elem_id = row_ix * 2048 + data_col_ix;
+
         h_flex()
-            .id(("cell", row_ix * 2048 + data_col_ix))
+            .id(("cell", cell_elem_id))
             .size_full()
             .px_2()
             .items_center()
@@ -1142,7 +1196,73 @@ impl TableDelegate for PgGridDelegate {
                 this.border_l_2().border_color(palette.dirty_border)
             })
             .when(can_edit_cell, |this| this.cursor_pointer())
+            .when(can_jump_cell, |this| {
+                this.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    if ev.modifiers.platform && !ev.modifiers.alt && !ev.modifiers.control {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        if let Some(owner) = owner_cmd_jump.upgrade() {
+                            owner.update(cx, |view, cx| {
+                                view.open_relations_for_cell(row_ix, data_col_ix, window, cx);
+                            });
+                        }
+                    }
+                })
+            })
             .child(div().flex_1().min_w_0().overflow_hidden().child(content))
+            .when(can_jump_cell, |this| {
+                this.child(
+                    div()
+                        .id(("rel-jump", cell_elem_id))
+                        .px(px(4.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .bg(if is_selected {
+                            if has_outgoing_fk {
+                                palette.pg_badge_bg
+                            } else {
+                                palette.success_bg
+                            }
+                        } else {
+                            Hsla::transparent_black()
+                        })
+                        .text_color(if is_selected {
+                            if has_outgoing_fk {
+                                palette.fk_fg
+                            } else {
+                                palette.success_fg
+                            }
+                        } else {
+                            palette.text_muted.opacity(0.75)
+                        })
+                        .hover(|s| {
+                            s.bg(if has_outgoing_fk {
+                                palette.pg_badge_bg
+                            } else {
+                                palette.success_bg
+                            })
+                            .text_color(if has_outgoing_fk {
+                                palette.fk_fg
+                            } else {
+                                palette.success_fg
+                            })
+                        })
+                        .child(jump_symbol)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            if let Some(owner) = owner_btn_jump.upgrade() {
+                                owner.update(cx, |view, cx| {
+                                    view.open_relations_for_cell(row_ix, data_col_ix, window, cx);
+                                });
+                            }
+                        }),
+                )
+            })
             .when(is_dirty && !is_insert, |this| {
                 this.child(
                     div()
@@ -1152,6 +1272,253 @@ impl TableDelegate for PgGridDelegate {
                         .bg(palette.dirty_border)
                         .flex_shrink_0(),
                 )
+            })
+            .context_menu(move |mut menu, _, cx| {
+                let has_existing_where = owner_menu
+                    .upgrade()
+                    .is_some_and(|v| !v.read(cx).where_text(cx).trim().is_empty());
+                let col_ident = format_sql_ident(&meta_menu.name);
+
+                let add_filter_item =
+                    |menu: gpui_component::menu::PopupMenu,
+                     label: String,
+                     op: CellFilterOp,
+                     combinator: WhereCombinator| {
+                        let owner = owner_menu.clone();
+                        menu.item(
+                            PopupMenuItem::new(label)
+                                .disabled(locked_menu)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(owner) = owner.upgrade() {
+                                        owner.update(cx, |view, cx| {
+                                            view.filter_by_cell(
+                                                row_ix,
+                                                data_col_ix,
+                                                op,
+                                                combinator,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        )
+                    };
+
+                if !is_default_menu {
+                    match &cell_val_menu {
+                        None => {
+                            menu = add_filter_item(
+                                menu,
+                                tr_fmt!(
+                                    "NULL만 보기 ({col_ident} IS NULL)",
+                                    "Filter NULL ({col_ident} IS NULL)"
+                                ),
+                                CellFilterOp::IsNull,
+                                WhereCombinator::Replace,
+                            );
+                            menu = add_filter_item(
+                                menu,
+                                tr_fmt!(
+                                    "NULL 제외 ({col_ident} IS NOT NULL)",
+                                    "Exclude NULL ({col_ident} IS NOT NULL)"
+                                ),
+                                CellFilterOp::IsNotNull,
+                                WhereCombinator::Replace,
+                            );
+                            if has_existing_where {
+                                menu = menu.separator();
+                                menu = add_filter_item(
+                                    menu,
+                                    tr_fmt!(
+                                        "AND로 추가 ({col_ident} IS NULL)",
+                                        "Add AND ({col_ident} IS NULL)"
+                                    ),
+                                    CellFilterOp::IsNull,
+                                    WhereCombinator::And,
+                                );
+                                menu = add_filter_item(
+                                    menu,
+                                    tr_fmt!(
+                                        "AND로 제외 ({col_ident} IS NOT NULL)",
+                                        "Add AND ({col_ident} IS NOT NULL)"
+                                    ),
+                                    CellFilterOp::IsNotNull,
+                                    WhereCombinator::And,
+                                );
+                                menu = add_filter_item(
+                                    menu,
+                                    tr_fmt!(
+                                        "OR로 추가 ({col_ident} IS NULL)",
+                                        "Add OR ({col_ident} IS NULL)"
+                                    ),
+                                    CellFilterOp::IsNull,
+                                    WhereCombinator::Or,
+                                );
+                            }
+                        }
+                        Some(raw) => {
+                            let val_preview = truncate_menu_preview(raw, 24);
+                            menu = add_filter_item(
+                                menu,
+                                tr_fmt!(
+                                    "이 값으로 필터 ({col_ident} = {val_preview})",
+                                    "Filter by value ({col_ident} = {val_preview})"
+                                ),
+                                CellFilterOp::Equals,
+                                WhereCombinator::Replace,
+                            );
+                            menu = add_filter_item(
+                                menu,
+                                tr_fmt!(
+                                    "이 값 제외 ({col_ident} != {val_preview})",
+                                    "Exclude value ({col_ident} != {val_preview})"
+                                ),
+                                CellFilterOp::NotEquals,
+                                WhereCombinator::Replace,
+                            );
+                            if is_range_comparable_column(&meta_menu) {
+                                menu = add_filter_item(
+                                    menu,
+                                    tr_fmt!(
+                                        "이 값 이상 ({col_ident} >= {val_preview})",
+                                        "Greater or equal ({col_ident} >= {val_preview})"
+                                    ),
+                                    CellFilterOp::Gte,
+                                    WhereCombinator::Replace,
+                                );
+                                menu = add_filter_item(
+                                    menu,
+                                    tr_fmt!(
+                                        "이 값 이하 ({col_ident} <= {val_preview})",
+                                        "Less or equal ({col_ident} <= {val_preview})"
+                                    ),
+                                    CellFilterOp::Lte,
+                                    WhereCombinator::Replace,
+                                );
+                            }
+                            if has_existing_where {
+                                menu = menu.separator();
+                                menu = add_filter_item(
+                                    menu,
+                                    tr_fmt!(
+                                        "AND 조건 추가 ({col_ident} = {val_preview})",
+                                        "Add AND ({col_ident} = {val_preview})"
+                                    ),
+                                    CellFilterOp::Equals,
+                                    WhereCombinator::And,
+                                );
+                                menu = add_filter_item(
+                                    menu,
+                                    tr_fmt!(
+                                        "AND 제외 추가 ({col_ident} != {val_preview})",
+                                        "Add AND ({col_ident} != {val_preview})"
+                                    ),
+                                    CellFilterOp::NotEquals,
+                                    WhereCombinator::And,
+                                );
+                                menu = add_filter_item(
+                                    menu,
+                                    tr_fmt!(
+                                        "OR 조건 추가 ({col_ident} = {val_preview})",
+                                        "Add OR ({col_ident} = {val_preview})"
+                                    ),
+                                    CellFilterOp::Equals,
+                                    WhereCombinator::Or,
+                                );
+                            }
+                        }
+                    }
+                    menu = menu.separator();
+                }
+
+                if can_edit_cell && is_uuid_cell {
+                    let owner_uuid = owner_menu.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr!("UUIDv7 자동 생성 및 입력", "Generate UUIDv7"))
+                            .disabled(locked_menu)
+                            .on_click(move |_, window, cx| {
+                                if let Some(owner) = owner_uuid.upgrade() {
+                                    owner.update(cx, |view, cx| {
+                                        view.generate_uuid_v7_for_cell(
+                                            row_ix,
+                                            data_col_ix,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                    menu = menu.separator();
+                }
+
+                let owner_copy = owner_menu.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(tr!("셀 복사 (⌘C)", "Copy cell (⌘C)")).on_click(
+                        move |_, _, cx| {
+                            if let Some(owner) = owner_copy.upgrade() {
+                                owner.update(cx, |view, cx| {
+                                    view.copy_cell_at(row_ix, data_col_ix, cx);
+                                    view.status_notice = Some(crate::locale::Notice::new(
+                                        "셀 값을 클립보드에 복사했습니다.",
+                                        "Copied cell value to clipboard.",
+                                    ));
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ),
+                );
+
+                let navigable_rels: Vec<_> = menu_relations
+                    .iter()
+                    .filter(|t| t.is_navigable())
+                    .cloned()
+                    .collect();
+                if !navigable_rels.is_empty() {
+                    menu = menu.separator();
+                    menu = menu.label(tr!("PK / FK 참조 이동", "Navigate PK / FK"));
+                    for rel in navigable_rels.iter().take(6) {
+                        let target = rel.clone();
+                        let label = rel.menu_label();
+                        let owner_rel = owner_menu.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .disabled(locked_menu)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(owner) = owner_rel.upgrade() {
+                                        owner.update(cx, |view, cx| {
+                                            view.jump_to_target(target.clone(), cx);
+                                        });
+                                    }
+                                }),
+                        );
+                    }
+                    if navigable_rels.len() > 1 {
+                        let owner_all = owner_menu.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(tr!(
+                                "관계 탐색기 열기… (⌘↓)",
+                                "Open relation picker… (⌘↓)"
+                            ))
+                            .disabled(locked_menu)
+                            .on_click(move |_, window, cx| {
+                                if let Some(owner) = owner_all.upgrade() {
+                                    owner.update(cx, |view, cx| {
+                                        view.open_relations_for_cell(
+                                            row_ix,
+                                            data_col_ix,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                        );
+                    }
+                }
+                menu
             })
             .into_any_element()
     }
@@ -1174,13 +1541,21 @@ pub struct PgDataGridView {
     truncated: bool,
     truncation_reason: Option<TruncationReason>,
     active_sort: Vec<PgTableSortInput>,
-    active_filters: Vec<PgTableFilterInput>,
+    applied_where_clause: String,
+    applied_quick_filter: String,
+    where_history: Vec<String>,
+    where_suggestions_open: bool,
+    where_suggestions_force: bool,
+    where_suggestion_idx: Option<usize>,
+    suppress_next_where_change: bool,
     picker: Option<(actions::TemporalPicker, Subscription)>,
     large_input: Entity<TextareaState>,
     relations: Vec<RelationTarget>,
+    relation_source_summary: String,
+    relation_selected_idx: usize,
     relation_search: Entity<InputState>,
-    filter_col_idx: usize,
-    filter_op_idx: usize,
+    pending_cancel_insert: Option<String>,
+    confirm_dialog_focus: FocusHandle,
     total_rows: Option<usize>,
     shown_rows: usize,
     elapsed_ms: u64,
@@ -1201,7 +1576,7 @@ pub struct PgDataGridView {
     last_loaded_data: Option<Arc<PgTableData>>,
     table_state: Entity<TableState<PgGridDelegate>>,
     filter_input: Entity<InputState>,
-    struct_filter_value_input: Entity<InputState>,
+    where_input: Entity<InputState>,
     inline_input: Entity<InputState>,
     ddl_input: Entity<EditorState>,
     ddl_loaded: bool,
@@ -1238,6 +1613,7 @@ impl PgDataGridView {
             false,
             0,
             vec![],
+            None,
             window,
             cx,
         )
@@ -1257,6 +1633,7 @@ impl PgDataGridView {
         initial_db_switching: bool,
         initial_session_generation: u64,
         initial_filters: Vec<PgTableFilterInput>,
+        initial_where: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1267,12 +1644,24 @@ impl PgDataGridView {
             Some(5000) => PageSizeOption::Page5000,
             _ => PageSizeOption::Page100,
         };
+        let initial_where = initial_where
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format_filters_to_where(&initial_filters));
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr!("전체 열 빠른 검색…", "Search all columns…"))
+                .placeholder(tr!("빠른 검색… (⇧⌘F)", "Quick search… (⇧⌘F)"))
         });
-        let struct_filter_value_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr!("필터 값", "Filter value")));
+        let where_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(tr!(
+                "SQL WHERE 조건 입력… (예: status = 'paid' AND id > 10) · ⌘F",
+                "SQL WHERE clause… (e.g. status = 'paid' AND id > 10) · ⌘F"
+            ));
+            if !initial_where.is_empty() {
+                input = input.default_value(initial_where.clone());
+            }
+            input
+        });
         let inline_input = cx.new(|cx| InputState::new(window, cx));
         let ddl_input = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -1344,19 +1733,41 @@ impl PgDataGridView {
         subscriptions.push(cx.subscribe_in(
             &filter_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     this.run_quick_filter(window, cx);
                 }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
-            &struct_filter_value_input,
+            &where_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.add_structured_filter(window, cx);
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.apply_where_filter(window, cx);
                 }
+                InputEvent::Change => {
+                    if this.suppress_next_where_change {
+                        this.suppress_next_where_change = false;
+                        cx.notify();
+                        return;
+                    }
+                    this.where_suggestions_open = true;
+                    this.where_suggestions_force = false;
+                    this.where_suggestion_idx = None;
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.where_suggestions_open = false;
+                    this.where_suggestions_force = false;
+                    this.where_suggestion_idx = None;
+                    cx.notify();
+                }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -1364,10 +1775,14 @@ impl PgDataGridView {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
-                    this.commit_inline_edit(window, cx);
+                    if this.pending_cancel_insert.is_none() {
+                        this.commit_inline_edit(window, cx);
+                    }
                 }
                 InputEvent::Blur => {
-                    this.commit_inline_edit(window, cx);
+                    if this.pending_cancel_insert.is_none() {
+                        this.commit_inline_edit(window, cx);
+                    }
                 }
                 InputEvent::Change => {
                     cx.notify();
@@ -1386,14 +1801,107 @@ impl PgDataGridView {
             &relation_search,
             window,
             |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    && let Some(i) = this.relation_indices(cx).first()
-                {
-                    this.jump_to(*i, cx);
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        let indices = this.relation_indices(cx);
+                        if !indices.is_empty() {
+                            let pos = this.relation_selected_idx.min(indices.len() - 1);
+                            this.jump_to(indices[pos], cx);
+                        }
+                    }
+                    InputEvent::Change => {
+                        this.relation_selected_idx = 0;
+                    }
+                    _ => {}
                 }
                 cx.notify();
             },
         ));
+        let weak_esc = cx.entity().downgrade();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+                return;
+            }
+            let Some(entity) = weak_esc.upgrade() else {
+                return;
+            };
+            let should_intercept = entity.update(cx, |view, cx| {
+                if view.view_mode != GridViewMode::Data {
+                    return false;
+                }
+                if view.pending_cancel_insert.is_some()
+                    && view.confirm_dialog_focus.is_focused(window)
+                {
+                    return true;
+                }
+                if !view.relations.is_empty()
+                    && view
+                        .relation_search
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                {
+                    return view
+                        .relation_search
+                        .update(cx, |s, cx| s.marked_text_range(window, cx).is_none());
+                }
+                if view.where_input.read(cx).focus_handle(cx).is_focused(window) {
+                    return view
+                        .where_input
+                        .update(cx, |s, cx| s.marked_text_range(window, cx).is_none());
+                }
+                if view
+                    .filter_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    return view
+                        .filter_input
+                        .update(cx, |s, cx| s.marked_text_range(window, cx).is_none());
+                }
+                let (editing_expanded, selected_is_insert) = {
+                    let d = view.table_state.read(cx).delegate();
+                    (
+                        d.editing_cell.as_ref().map(|e| e.expanded),
+                        d.selected_cell
+                            .is_some_and(|(r, _)| r < d.staged_inserts.len()),
+                    )
+                };
+                match editing_expanded {
+                    Some(true)
+                        if view.large_input.read(cx).focus_handle(cx).is_focused(window) =>
+                    {
+                        view.large_input
+                            .update(cx, |s, cx| s.marked_text_range(window, cx).is_none())
+                    }
+                    Some(false)
+                        if view
+                            .inline_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window) =>
+                    {
+                        view.inline_input
+                            .update(cx, |s, cx| s.marked_text_range(window, cx).is_none())
+                    }
+                    None if selected_is_insert
+                        && view
+                            .table_state
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if should_intercept {
+                cx.stop_propagation();
+            }
+        }));
+
         let mut view = Self {
             backend,
             connection_id,
@@ -1411,13 +1919,21 @@ impl PgDataGridView {
             truncated: false,
             truncation_reason: None,
             active_sort: Vec::new(),
-            active_filters: initial_filters,
+            applied_where_clause: initial_where,
+            applied_quick_filter: String::new(),
+            where_history: Vec::new(),
+            where_suggestions_open: false,
+            where_suggestions_force: false,
+            where_suggestion_idx: None,
+            suppress_next_where_change: false,
             picker: None,
             large_input,
             relation_search,
             relations: Vec::new(),
-            filter_col_idx: 0,
-            filter_op_idx: 0,
+            relation_source_summary: String::new(),
+            relation_selected_idx: 0,
+            pending_cancel_insert: None,
+            confirm_dialog_focus: cx.focus_handle(),
             total_rows: None,
             shown_rows: 0,
             elapsed_ms: 0,
@@ -1438,7 +1954,7 @@ impl PgDataGridView {
             last_loaded_data: None,
             table_state,
             filter_input,
-            struct_filter_value_input,
+            where_input,
             inline_input,
             ddl_input,
             ddl_loaded: false,
@@ -1455,10 +1971,17 @@ impl PgDataGridView {
 
     pub(super) fn localize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_input.update(cx, |i, cx| {
-            i.set_placeholder(tr!("전체 열 빠른 검색…", "Search all columns…"), window, cx)
+            i.set_placeholder(tr!("빠른 검색… (⇧⌘F)", "Quick search… (⇧⌘F)"), window, cx)
         });
-        self.struct_filter_value_input.update(cx, |i, cx| {
-            i.set_placeholder(tr!("필터 값", "Filter value"), window, cx)
+        self.where_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr!(
+                    "SQL WHERE 조건 입력… (예: status = 'paid' AND id > 10) · ⌘F",
+                    "SQL WHERE clause… (e.g. status = 'paid' AND id > 10) · ⌘F"
+                ),
+                window,
+                cx,
+            )
         });
         self.relation_search.update(cx, |i, cx| {
             i.set_placeholder(tr!("관련 테이블 검색", "Search related tables"), window, cx)
@@ -1548,8 +2071,6 @@ impl PgDataGridView {
         cx.notify();
     }
 
-    /// Marks the grid disconnected while keeping staged unsaved edits and loaded rows visible
-    /// for review, export, discard, or tab close.
     pub fn mark_disconnected(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
         self.db_switching = false;
@@ -1755,8 +2276,338 @@ impl PgDataGridView {
         if !self.guard_reload_for_dirty_state(window, cx) {
             return;
         }
+        self.applied_quick_filter = self.filter_input.read(cx).value().trim().to_owned();
         self.offset = 0;
         self.reload_data(window, cx);
+    }
+
+    pub fn where_text(&self, cx: &App) -> String {
+        self.where_input.read(cx).value().to_string()
+    }
+
+    pub fn quick_filter_text(&self, cx: &App) -> String {
+        self.filter_input.read(cx).value().to_string()
+    }
+
+    pub fn applied_where_clause(&self) -> &str {
+        &self.applied_where_clause
+    }
+
+    pub fn applied_quick_filter(&self) -> &str {
+        &self.applied_quick_filter
+    }
+
+    pub fn where_history(&self) -> &[String] {
+        &self.where_history
+    }
+
+    pub fn is_where_focused(&self, window: &Window, cx: &App) -> bool {
+        self.where_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    pub fn is_quick_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.filter_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    pub fn focus_where_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.where_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            if !input.value().is_empty() {
+                input.select_all(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn focus_quick_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.where_suggestions_open = false;
+        self.where_suggestions_force = false;
+        self.where_suggestion_idx = None;
+        self.filter_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            if !input.value().is_empty() {
+                input.select_all(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn apply_where_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
+        self.where_suggestions_open = false;
+        self.where_suggestions_force = false;
+        self.where_suggestion_idx = None;
+        let raw = self.where_input.read(cx).value().to_string();
+        match normalize_custom_where_clause(&raw) {
+            Ok(Some(cleaned)) => {
+                if cleaned != raw {
+                    self.where_input
+                        .update(cx, |input, cx| input.set_value(cleaned.clone(), window, cx));
+                }
+                self.applied_where_clause = cleaned;
+            }
+            Ok(None) => {
+                if !raw.is_empty() {
+                    self.where_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                self.applied_where_clause.clear();
+            }
+            Err(err) => {
+                self.error_message = Some(err.message);
+                cx.notify();
+                return;
+            }
+        }
+        self.applied_quick_filter = self.filter_input.read(cx).value().trim().to_owned();
+        self.offset = 0;
+        self.reload_data(window, cx);
+    }
+
+    pub fn set_where_text_and_apply(
+        &mut self,
+        sql: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = sql.into();
+        self.where_input
+            .update(cx, |input, cx| input.set_value(sql, window, cx));
+        self.apply_where_filter(window, cx);
+    }
+
+    pub fn set_quick_filter_text_and_apply(
+        &mut self,
+        query: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = query.into();
+        self.filter_input
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.run_quick_filter(window, cx);
+    }
+
+    pub fn clear_where_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.where_suggestions_open = false;
+        self.where_suggestions_force = false;
+        self.where_suggestion_idx = None;
+        let had_applied = !self.applied_where_clause.is_empty();
+        if had_applied && !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
+        self.where_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.error_message = None;
+        if had_applied {
+            self.applied_where_clause.clear();
+            self.offset = 0;
+            self.reload_data(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_quick_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_applied = !self.applied_quick_filter.is_empty();
+        if had_applied && !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
+        self.filter_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if had_applied {
+            self.applied_quick_filter.clear();
+            self.offset = 0;
+            self.reload_data(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.where_suggestions_open = false;
+        self.where_suggestions_force = false;
+        self.where_suggestion_idx = None;
+        let had_applied =
+            !self.applied_where_clause.is_empty() || !self.applied_quick_filter.is_empty();
+        if had_applied && !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
+        self.where_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.filter_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.error_message = None;
+        if had_applied {
+            self.applied_where_clause.clear();
+            self.applied_quick_filter.clear();
+            self.offset = 0;
+            self.reload_data(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn record_where_history(&mut self, clause: &str) {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.where_history.retain(|h| h != trimmed);
+        self.where_history.insert(0, trimmed.to_owned());
+        self.where_history.truncate(MAX_WHERE_HISTORY);
+    }
+
+    fn current_where_suggestions(&self, cx: &App) -> Vec<WhereSuggestion> {
+        let input = self.where_input.read(cx);
+        let text = input.value();
+        let cursor = input.cursor();
+        let table = self.table_state.read(cx);
+        compute_where_suggestions(
+            text.as_str(),
+            cursor,
+            &table.delegate().col_meta,
+            self.where_suggestions_force,
+        )
+    }
+
+    fn accept_where_suggestion(
+        &mut self,
+        suggestion: &WhereSuggestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.where_input.read(cx).value().to_string();
+        let (next_text, cursor_chars) = apply_snippet_replacement(
+            &current,
+            suggestion.replace_range.clone(),
+            &suggestion.insert,
+            suggestion.cursor_back_chars,
+        );
+        self.suppress_next_where_change = true;
+        self.where_input.update(cx, |input, cx| {
+            input.replace_all(next_text, window, cx);
+            input.set_cursor_position(Position::new(0, cursor_chars as u32), window, cx);
+        });
+        if suggestion.kind == SuggestionKind::Column {
+            self.where_suggestions_open = true;
+            self.where_suggestions_force = true;
+            self.where_suggestion_idx = None;
+        } else {
+            self.where_suggestions_open = false;
+            self.where_suggestions_force = false;
+            self.where_suggestion_idx = None;
+        }
+        cx.notify();
+    }
+
+    fn insert_where_column(&mut self, col_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let ident = format_sql_ident(col_name);
+        let (current, cursor) = {
+            let input = self.where_input.read(cx);
+            let val = input.value().to_string();
+            let raw_cursor = input.cursor();
+            let focused = input.focus_handle(cx).is_focused(window);
+            let cursor = if !focused && raw_cursor == 0 && !val.is_empty() {
+                val.len()
+            } else {
+                raw_cursor
+            };
+            (val, cursor)
+        };
+        let (next_text, cursor_chars) =
+            apply_snippet_replacement(&current, cursor..cursor, &format!("{ident} "), 0);
+        self.suppress_next_where_change = true;
+        self.where_input.update(cx, |input, cx| {
+            input.replace_all(next_text, window, cx);
+            input.set_cursor_position(Position::new(0, cursor_chars as u32), window, cx);
+        });
+        self.where_suggestions_open = true;
+        self.where_suggestions_force = true;
+        self.where_suggestion_idx = None;
+        cx.notify();
+    }
+
+    fn insert_where_snippet(
+        &mut self,
+        insert: &str,
+        cursor_back_chars: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (current, cursor) = {
+            let input = self.where_input.read(cx);
+            let val = input.value().to_string();
+            let raw_cursor = input.cursor();
+            let focused = input.focus_handle(cx).is_focused(window);
+            let cursor = if !focused && raw_cursor == 0 && !val.is_empty() {
+                val.len()
+            } else {
+                raw_cursor
+            };
+            (val, cursor)
+        };
+        let (next_text, cursor_chars) =
+            apply_snippet_replacement(&current, cursor..cursor, insert, cursor_back_chars);
+        self.suppress_next_where_change = true;
+        self.where_input.update(cx, |input, cx| {
+            input.replace_all(next_text, window, cx);
+            input.set_cursor_position(Position::new(0, cursor_chars as u32), window, cx);
+        });
+        self.where_suggestions_open = false;
+        self.where_suggestions_force = false;
+        self.where_suggestion_idx = None;
+        cx.notify();
+    }
+
+    fn filter_by_cell(
+        &mut self,
+        row_ix: usize,
+        data_col_ix: usize,
+        op: CellFilterOp,
+        combinator: WhereCombinator,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_reload_for_dirty_state(window, cx) {
+            return;
+        }
+        let predicate = {
+            let table = self.table_state.read(cx);
+            let d = table.delegate();
+            let Some(meta) = d.col_meta.get(data_col_ix) else {
+                return;
+            };
+            let cell = match d.cell(row_ix, data_col_ix).0 {
+                GridCell::Text(v) => Some(v),
+                GridCell::Null => None,
+                GridCell::Default => return,
+            };
+            format_cell_filter_predicate(meta, cell, op)
+        };
+        let existing = self.where_input.read(cx).value().to_string();
+        let next_where = append_where_predicate(&existing, combinator, &predicate);
+        self.set_where_text_and_apply(next_where, window, cx);
+    }
+
+    pub fn filter_by_selected_cell(
+        &mut self,
+        append_and: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.table_state.read(cx).delegate().selected_cell;
+        let Some((row_ix, data_col_ix)) = selected else {
+            return;
+        };
+        let combinator = if append_and {
+            WhereCombinator::And
+        } else {
+            WhereCombinator::Replace
+        };
+        self.filter_by_cell(row_ix, data_col_ix, CellFilterOp::Equals, combinator, window, cx);
     }
 
     pub fn table_selection_config(&self, cx: &App) -> (bool, bool, Option<(usize, usize)>, usize) {
@@ -1843,7 +2694,8 @@ impl PgDataGridView {
         let expected_db = self.expected_database.clone();
         let schema = self.schema.clone();
         let table = self.table_name.clone();
-        let quick_filter = self.filter_input.read(cx).value().to_string();
+        let quick_filter = self.applied_quick_filter.clone();
+        let custom_where = self.applied_where_clause.clone();
         let opts = PgTableQueryOptions {
             limit: self.page_size.as_limit(),
             offset: self.offset,
@@ -1852,7 +2704,12 @@ impl PgDataGridView {
             } else {
                 Some(quick_filter)
             },
-            filters: self.active_filters.clone(),
+            where_clause: if custom_where.trim().is_empty() {
+                None
+            } else {
+                Some(custom_where.clone())
+            },
+            filters: Vec::new(),
             sort: self.active_sort.clone(),
         };
 
@@ -1890,8 +2747,8 @@ impl PgDataGridView {
                         view.truncation_reason = data.truncation_reason;
                         view.elapsed_ms = data.elapsed_ms;
                         view.error_message = None;
-                        if view.filter_col_idx >= data.columns.len() {
-                            view.filter_col_idx = 0;
+                        if !custom_where.trim().is_empty() {
+                            view.record_where_history(&custom_where);
                         }
                         let active_sort = view.active_sort.clone();
                         view.table_state.update(cx, |table, cx| {
@@ -2043,7 +2900,6 @@ impl PgDataGridView {
                     direction: dir,
                 },
             );
-            // Keep up to 3 stacked sort columns cleanly.
             self.active_sort.truncate(3);
         }
         self.offset = 0;
@@ -2059,61 +2915,128 @@ impl PgDataGridView {
         self.reload_data(window, cx);
     }
 
-    fn add_structured_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard_reload_for_dirty_state(window, cx) {
-            return;
+    fn render_where_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.where_suggestions_open {
+            return None;
         }
-        let col_name = {
-            let table = self.table_state.read(cx);
-            table
-                .delegate()
-                .col_meta
-                .get(self.filter_col_idx)
-                .map(|c| c.name.clone())
-        };
-        let Some(column) = col_name else {
-            return;
-        };
-        let (operator, _) = filter_operators()
-            .get(self.filter_op_idx)
-            .copied()
-            .unwrap_or((PgFilterOperator::Contains, tr!("포함", "Contains")));
-        let raw_val = self.struct_filter_value_input.read(cx).value().to_string();
-        if operator_needs_value(operator) && raw_val.trim().is_empty() {
-            self.error_message =
-                Some(tr!("필터 조건 값을 입력하세요.", "Enter a filter value.").into());
-            cx.notify();
-            return;
+        let suggestions = self.current_where_suggestions(cx);
+        if suggestions.is_empty() {
+            return None;
         }
-        self.active_filters.push(PgTableFilterInput {
-            column,
-            operator,
-            value: if operator_needs_value(operator) {
-                Some(raw_val)
-            } else {
-                None
-            },
-        });
-        self.struct_filter_value_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
-        self.offset = 0;
-        self.reload_data(window, cx);
-    }
+        let palette = DbGatePalette::for_cx(cx);
+        let selected_idx = self.where_suggestion_idx;
+        let mono_font = cx.theme().mono_font_family.clone();
 
-    fn remove_structured_filter(
-        &mut self,
-        idx: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.guard_reload_for_dirty_state(window, cx) {
-            return;
-        }
-        if idx < self.active_filters.len() {
-            self.active_filters.remove(idx);
-            self.offset = 0;
-            self.reload_data(window, cx);
-        }
+        Some(
+            deferred(
+                v_flex()
+                    .id("where-suggestions-popup")
+                    .absolute()
+                    .top_full()
+                    .left_0()
+                    .mt_1()
+                    .min_w(px(300.))
+                    .max_w(px(480.))
+                    .rounded_md()
+                    .bg(palette.panel)
+                    .border_1()
+                    .border_color(palette.line)
+                    .shadow_lg()
+                    .occlude()
+                    .py_1()
+                    .child(
+                        div()
+                            .px_2p5()
+                            .pb_1()
+                            .border_b_1()
+                            .border_color(palette.line_subtle)
+                            .text_size(px(10.5))
+                            .text_color(palette.text_muted)
+                            .child(tr!(
+                                "Tab 완성 · ↑↓ 선택 · Enter 적용 · Esc 닫기",
+                                "Tab complete · ↑↓ select · Enter apply · Esc close"
+                            )),
+                    )
+                    .children(suggestions.into_iter().enumerate().map(|(ix, item)| {
+                        let is_selected = selected_idx == Some(ix);
+                        let is_default_tab = selected_idx.is_none() && ix == 0;
+                        let item_click = item.clone();
+                        h_flex()
+                            .id(("where-sugg", ix))
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                palette.accent_blue_bg
+                            } else if is_default_tab {
+                                palette.control
+                            } else {
+                                Hsla::transparent_black()
+                            })
+                            .hover(|s| s.bg(palette.control_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    this.accept_where_suggestion(&item_click, window, cx);
+                                }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_selected {
+                                                palette.accent_blue
+                                            } else {
+                                                palette.text
+                                            })
+                                            .truncate()
+                                            .child(item.label),
+                                    )
+                                    .when_some(item.badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(px(3.))
+                                                .bg(if badge == "PK" {
+                                                    palette.dirty_bg
+                                                } else {
+                                                    palette.pg_badge_bg
+                                                })
+                                                .text_color(if badge == "PK" {
+                                                    palette.pk_fg
+                                                } else {
+                                                    palette.fk_fg
+                                                })
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(badge),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .flex_shrink_0()
+                                    .child(item.detail),
+                            )
+                    })),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
     }
 
     fn go_prev_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2138,9 +3061,6 @@ impl PgDataGridView {
         }
     }
 
-    /// Builds an effective tri-state export snapshot (`Value` / `Null` / `Default`) reflecting
-    /// the currently loaded rows merged with staged updates, staged deletes, staged inserts,
-    /// and any active uncommitted inline cell edit.
     pub fn build_effective_export_cells(
         &self,
         cx: &App,
@@ -2171,7 +3091,6 @@ impl PgDataGridView {
         let deletes = &delegate.staged_deletes;
         let mut inserts = delegate.staged_inserts.clone();
 
-        // Apply active uncommitted inline cell edit when modified.
         if let Some(active) = delegate.editing_cell.as_ref() {
             let current_text = self.editor_value(cx).to_string();
             if current_text.as_str() != active.initial_text.as_str() {
@@ -2210,7 +3129,6 @@ impl PgDataGridView {
         let mut seen_keys = HashSet::new();
         let mut merged_rows = Vec::with_capacity(resp.rows.len() + inserts.len());
 
-        // Apply staged updates and drop staged deletes on loaded rows.
         for row in &resp.rows {
             let row_key = stable_row_edit_key(row);
             seen_keys.insert(row_key.clone());
@@ -2228,7 +3146,6 @@ impl PgDataGridView {
             merged_rows.push(cells);
         }
 
-        // Preserve any off-page staged updates captured in row snapshots before pagination.
         for (row_key, col_edits) in &updates {
             if seen_keys.contains(row_key) || deletes.contains(row_key) {
                 continue;
@@ -2244,8 +3161,6 @@ impl PgDataGridView {
             }
         }
 
-        // Append staged insert rows, mapping omitted identity/default/read-only columns to Default
-        // and omitted nullable columns without defaults to Null.
         for ins in &inserts {
             let cells = resp
                 .columns
@@ -2267,10 +3182,6 @@ impl PgDataGridView {
         Some((resp, merged_rows))
     }
 
-    /// Builds an export snapshot reflecting the currently loaded rows merged with any staged
-    /// updates, staged deletes, staged inserts, and active uncommitted inline cell edit.
-    ///
-    /// When there are no unsaved edits (`dirty_count == 0`), returns `last_loaded_data` verbatim.
     pub fn build_effective_export_table_data(&self, cx: &App) -> Option<PgTableDataResponse> {
         let (mut resp, cell_rows) = self.build_effective_export_cells(cx)?;
         if self.dirty_count(cx) == 0 {
@@ -2294,10 +3205,6 @@ impl PgDataGridView {
         Some(resp)
     }
 
-    /// Formats the effective table data (including any unsaved staged edits) into an export payload.
-    ///
-    /// Returns `None` while Apply, data load, or post-Apply reload is pending/failed so stale
-    /// pre-Apply rows cannot be exported.
     pub fn prepare_export_payload(&self, format: ExportFormat, cx: &App) -> Option<ExportPayload> {
         if self.applying || self.loading || self.pending_post_apply_reload {
             return None;
@@ -2540,6 +3447,8 @@ impl PgDataGridView {
                         || dbgate_core::is_long_or_multiline_text(Some(&initial_text), 160),
                     json: dbgate_core::detect_pg_editor_kind(&meta.type_name)
                         == dbgate_core::PgEditorKind::Json,
+                    uuid: dbgate_core::classify_pg_type(&meta.type_name)
+                        == dbgate_core::PgTypeClass::Uuid,
                     row_ix,
                     row_key,
                     data_col_ix,
@@ -2729,6 +3638,39 @@ impl PgDataGridView {
         ok
     }
 
+    fn handle_inline_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.expanded(cx)
+            || !self.relations.is_empty()
+            || self.pending_cancel_insert.is_some()
+            || self.table_state.read(cx).delegate().editing_cell.is_none()
+        {
+            return false;
+        }
+        let ime_composing = self
+            .inline_input
+            .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
+        if ime_composing {
+            self.inline_input
+                .update(cx, |input, cx| input.unmark_text(window, cx));
+        } else {
+            let (row_ix, inserts_len) = {
+                let d = self.table_state.read(cx).delegate();
+                (
+                    d.editing_cell.as_ref().map(|e| e.row_ix),
+                    d.staged_inserts.len(),
+                )
+            };
+            if let Some(row_ix) = row_ix
+                && row_ix < inserts_len
+            {
+                self.request_cancel_staged_insert(row_ix, window, cx);
+            } else {
+                self.cancel_inline_edit(window, cx);
+            }
+        }
+        true
+    }
+
     fn cancel_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
         window.focus(&self.table_state.read(cx).focus_handle(cx), cx);
@@ -2737,6 +3679,166 @@ impl PgDataGridView {
             cx.notify();
         });
         self.error_message = None;
+        cx.notify();
+    }
+
+    pub fn is_cancel_insert_dialog_open(&self) -> bool {
+        self.pending_cancel_insert.is_some()
+    }
+
+    fn staged_insert_has_user_edits(&self, row_ix: usize, cx: &App) -> bool {
+        let table = self.table_state.read(cx);
+        let d = table.delegate();
+        let Some(ins) = d.staged_inserts.get(row_ix) else {
+            return false;
+        };
+        if let Some(active) = d.editing_cell.as_ref()
+            && active.row_ix == row_ix
+            && self.editor_value(cx).as_str() != active.initial_text.as_str()
+        {
+            return true;
+        }
+        match d.staged_insert_initial_values.get(&ins.temp_id) {
+            Some(initial) => &ins.values != initial,
+            None => ins.values.values().any(|v| match v {
+                PgCellValue::Value { value } => !value.is_empty(),
+                PgCellValue::Null | PgCellValue::Default => false,
+            }),
+        }
+    }
+
+    fn remove_staged_insert_by_id(
+        &mut self,
+        temp_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker = None;
+        self.pending_cancel_insert = None;
+        self.error_message = None;
+        self.table_state.update(cx, |table, cx| {
+            let d = table.delegate_mut();
+            d.editing_cell = None;
+            d.staged_inserts.retain(|r| r.temp_id != temp_id);
+            d.staged_insert_initial_values.remove(temp_id);
+            if d.total_row_count() == 0 {
+                d.selected_cell = None;
+            } else if let Some((r, c)) = d.selected_cell
+                && r >= d.total_row_count()
+            {
+                d.selected_cell = Some((d.total_row_count() - 1, c));
+            }
+            cx.notify();
+        });
+        window.focus(&self.table_state.read(cx).focus_handle(cx), cx);
+        self.status_notice = Some(crate::locale::Notice::new(
+            "새 행 생성을 취소했습니다.",
+            "Cancelled new row.",
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn request_cancel_staged_insert(
+        &mut self,
+        row_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(temp_id) = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .staged_inserts
+            .get(row_ix)
+            .map(|r| r.temp_id.clone())
+        else {
+            return;
+        };
+        if self.staged_insert_has_user_edits(row_ix, cx) {
+            self.pending_cancel_insert = Some(temp_id);
+            window.focus(&self.confirm_dialog_focus, cx);
+            cx.notify();
+        } else {
+            self.remove_staged_insert_by_id(&temp_id, window, cx);
+        }
+    }
+
+    pub fn confirm_cancel_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(temp_id) = self.pending_cancel_insert.take() else {
+            return;
+        };
+        self.remove_staged_insert_by_id(&temp_id, window, cx);
+    }
+
+    pub fn dismiss_cancel_insert_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_cancel_insert = None;
+        let active_expanded = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .editing_cell
+            .as_ref()
+            .map(|e| e.expanded);
+        match active_expanded {
+            Some(true) => self.large_input.update(cx, |i, cx| i.focus(window, cx)),
+            Some(false) => self.inline_input.update(cx, |i, cx| i.focus(window, cx)),
+            None => window.focus(&self.table_state.read(cx).focus_handle(cx), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn fill_inline_edit_uuid_v7(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying
+            || self.loading
+            || self.pending_post_apply_reload
+            || self.db_switching
+            || self.disconnected
+        {
+            return;
+        }
+        let generated = dbgate_core::generate_uuid_v7();
+        self.set_inline_edit_text(generated, window, cx);
+        if self.expanded(cx) {
+            self.large_input.update(cx, |i, cx| i.focus(window, cx));
+        } else {
+            self.inline_input.update(cx, |i, cx| i.focus(window, cx));
+        }
+    }
+
+    pub fn generate_uuid_v7_for_cell(
+        &mut self,
+        row_ix: usize,
+        data_col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.applying
+            || self.loading
+            || self.pending_post_apply_reload
+            || self.db_switching
+            || self.disconnected
+        {
+            return;
+        }
+        let is_editable_uuid = {
+            let d = self.table_state.read(cx).delegate();
+            d.editable
+                && d.col_meta.get(data_col_ix).is_some_and(|m| {
+                    m.editable
+                        && dbgate_core::classify_pg_type(&m.type_name)
+                            == dbgate_core::PgTypeClass::Uuid
+                })
+        };
+        if !is_editable_uuid {
+            return;
+        }
+        let generated = dbgate_core::generate_uuid_v7();
+        self.begin_edit_cell(row_ix, data_col_ix, window, cx);
+        self.commit_inline_edit_special(PgCellValue::Value { value: generated }, window, cx);
+        self.status_notice = Some(crate::locale::Notice::new(
+            "UUIDv7 값을 자동 생성해 입력했습니다.",
+            "Generated and applied a UUIDv7 value.",
+        ));
         cx.notify();
     }
 
@@ -2750,6 +3852,7 @@ impl PgDataGridView {
             return;
         }
         let mut first_editable_col = 0usize;
+        let mut auto_generated_uuid = false;
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             if !delegate.editable {
@@ -2768,6 +3871,18 @@ impl PgDataGridView {
                 }
                 if col.has_default || col.is_identity {
                     values.insert(col.name.clone(), PgCellValue::Default);
+                } else if dbgate_core::classify_pg_type(&col.type_name)
+                    == dbgate_core::PgTypeClass::Uuid
+                    && !col.nullable
+                    && !col.is_foreign_key
+                {
+                    values.insert(
+                        col.name.clone(),
+                        PgCellValue::Value {
+                            value: dbgate_core::generate_uuid_v7(),
+                        },
+                    );
+                    auto_generated_uuid = true;
                 } else if col.nullable {
                     values.insert(col.name.clone(), PgCellValue::Null);
                 } else {
@@ -2780,11 +3895,20 @@ impl PgDataGridView {
                 }
             }
             delegate
+                .staged_insert_initial_values
+                .insert(temp_id.clone(), values.clone());
+            delegate
                 .staged_inserts
                 .insert(0, StagedInsertRow { temp_id, values });
             table.scroll_to_row(0, cx);
             cx.notify();
         });
+        if auto_generated_uuid {
+            self.status_notice = Some(crate::locale::Notice::new(
+                "새 행의 필수 UUID 열에 UUIDv7을 자동 생성했습니다.",
+                "Auto-generated UUIDv7 for required UUID column(s).",
+            ));
+        }
         self.begin_edit_cell(0, first_editable_col, window, cx);
         cx.notify();
     }
@@ -2809,6 +3933,7 @@ impl PgDataGridView {
             delegate.editing_cell = None;
             if is_insert {
                 delegate.staged_inserts.retain(|r| r.temp_id != row_key);
+                delegate.staged_insert_initial_values.remove(row_key);
             } else if delegate.staged_deletes.contains(row_key) {
                 delegate.staged_deletes.remove(row_key);
                 if !delegate.staged_updates.contains_key(row_key) {
@@ -2859,9 +3984,11 @@ impl PgDataGridView {
             delegate.staged_updates.clear();
             delegate.staged_deletes.clear();
             delegate.staged_inserts.clear();
+            delegate.staged_insert_initial_values.clear();
             delegate.staged_row_snapshots.clear();
             cx.notify();
         });
+        self.pending_cancel_insert = None;
         self.error_message = None;
         self.status_notice = Some(crate::locale::Notice::new(
             "보류 중인 변경 사항을 모두 취소했습니다.",
@@ -2972,7 +4099,6 @@ impl PgDataGridView {
                         view.table_state.update(cx, |table, cx| {
                             let d = table.delegate_mut();
                             d.editing_cell = None;
-                            // Remove only the submitted change set so any subsequent edits are preserved.
                             for (row_key, cols) in &submitted_updates {
                                 if let Some(staged_cols) = d.staged_updates.get_mut(row_key) {
                                     for (col_name, submitted_val) in cols {
@@ -2991,6 +4117,8 @@ impl PgDataGridView {
                             }
                             d.staged_inserts
                                 .retain(|ins| !submitted_insert_ids.contains(&ins.temp_id));
+                            d.staged_insert_initial_values
+                                .retain(|id, _| !submitted_insert_ids.contains(id));
                             d.staged_row_snapshots.retain(|k, _| {
                                 d.staged_updates.contains_key(k) || d.staged_deletes.contains(k)
                             });
@@ -3040,7 +4168,7 @@ impl Render for PgDataGridView {
             read_only_reason,
             selected_cell,
             is_editing,
-            filter_col_names,
+            col_meta_snapshot,
             has_custom_columns,
         ) = {
             let table = self.table_state.read(cx);
@@ -3050,22 +4178,17 @@ impl Render for PgDataGridView {
                 d.read_only_reason.clone(),
                 d.selected_cell,
                 d.editing_cell.is_some(),
-                d.col_meta
-                    .iter()
-                    .map(|c| c.name.clone())
-                    .collect::<Vec<_>>(),
+                d.col_meta.clone(),
                 d.has_custom_column_order(),
             )
         };
         let allow_all = self.backend.is_mock();
-        let current_filter_col = filter_col_names
-            .get(self.filter_col_idx)
-            .cloned()
-            .unwrap_or_else(|| tr!("열", "Column").into());
-        let (current_op, current_op_label) = filter_operators()
-            .get(self.filter_op_idx)
-            .copied()
-            .unwrap_or((PgFilterOperator::Contains, tr!("포함", "Contains")));
+        let where_draft = self.where_input.read(cx).value().to_string();
+        let quick_draft = self.filter_input.read(cx).value().to_string();
+        let where_active = !self.applied_where_clause.trim().is_empty();
+        let quick_active = !self.applied_quick_filter.trim().is_empty();
+        let where_has_unapplied_edit = where_draft.trim() != self.applied_where_clause.trim();
+        let has_any_active_filter = where_active || quick_active;
 
         let page_range_label = format_page_range_label(
             self.shown_rows,
@@ -3087,20 +4210,49 @@ impl Render for PgDataGridView {
         v_flex()
             .size_full().relative()
             .bg(palette.canvas)
+            .capture_action(cx.listener(|this, _: &gpui_component::input::Escape, window, cx| {
+                if this.handle_inline_escape(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &gpui_component::dialog::Cancel, window, cx| {
+                if this.handle_inline_escape(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if this.expanded(cx) || !this.relations.is_empty() { return; }
-                if event.keystroke.key == "escape" && is_editing {
-                    // Let Escape cancel active Korean IME preedit composition instead of
-                    // discarding the inline cell editor.
-                    let ime_composing = this
-                        .inline_input
-                        .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
-                    if !ime_composing {
+                if this.pending_cancel_insert.is_some() {
+                    if this.handle_cancel_insert_modal_key(event, window, cx) {
                         cx.stop_propagation();
                         window.prevent_default();
-                        this.cancel_inline_edit(window,cx);
                     }
-                } else if matches!(event.keystroke.key.as_str(), "enter" | "f2")
+                    return;
+                }
+                if this.expanded(cx) {
+                    if this.handle_escape_key(event, window, cx) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                    return;
+                }
+                if !this.relations.is_empty() {
+                    if this.handle_relation_modal_key(event, window, cx) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                    return;
+                }
+                if this.handle_filter_key(event, window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if this.handle_escape_key(event, window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if matches!(event.keystroke.key.as_str(), "enter" | "f2")
                     && !event.keystroke.modifiers.modified()
                     && !is_editing
                     && !this.applying
@@ -3117,7 +4269,7 @@ impl Render for PgDataGridView {
                         .focus_handle(cx)
                         .is_focused(window)
                         || this
-                            .struct_filter_value_input
+                            .where_input
                             .read(cx)
                             .focus_handle(cx)
                             .is_focused(window);
@@ -3128,7 +4280,6 @@ impl Render for PgDataGridView {
                     }
                 }
             }))
-            // Row 1: Relation header + Data/DDL toggle + Export + Add Row + Refresh
             .child(
                 h_flex()
                     .w_full()
@@ -3336,14 +4487,17 @@ impl Render for PgDataGridView {
                                         let sql = if this.view_mode == GridViewMode::Ddl {
                                             this.ddl_input.read(cx).value().to_string()
                                         } else {
-                                            let quote = |s: &str| {
-                                                format!("\"{}\"", s.replace('"', "\"\""))
-                                            };
-                                            format!(
-                                                "SELECT * FROM {}.{} LIMIT {};",
-                                                quote(&this.schema),
-                                                quote(&this.table_name),
-                                                this.page_size.as_limit().unwrap_or(100)
+                                            let cols = this.table_state.read(cx).delegate().col_meta.clone();
+                                            build_open_in_sql_query(
+                                                &this.schema,
+                                                &this.table_name,
+                                                (!this.applied_where_clause.trim().is_empty())
+                                                    .then_some(this.applied_where_clause.as_str()),
+                                                (!this.applied_quick_filter.trim().is_empty())
+                                                    .then_some(this.applied_quick_filter.as_str()),
+                                                &cols,
+                                                &this.active_sort,
+                                                this.page_size.as_limit().unwrap_or(100),
                                             )
                                         };
                                         if !sql.trim().is_empty() {
@@ -3401,7 +4555,6 @@ impl Render for PgDataGridView {
                         .child(tr!("서버 연결이 끊어졌습니다. 저장되지 않은 편집 내용은 검토·내보내기·취소(Discard)를 위해 안전하게 유지됩니다.", "Disconnected. Your unsaved edits are available for review, export or discard.")),
                 )
             })
-            // Read-only reason banner (when applicable)
             .when_some(
                 if !editable && self.view_mode == GridViewMode::Data {
                     read_only_reason
@@ -3422,7 +4575,6 @@ impl Render for PgDataGridView {
                     )
                 },
             )
-            // Pending changes bar
             .when(dirty_count > 0 && self.view_mode == GridViewMode::Data, |this| {
                 this.child(
                     h_flex()
@@ -3465,8 +4617,12 @@ impl Render for PgDataGridView {
                                         .small()
                                         .ghost()
                                         .disabled(discard_disabled)
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.discard_changes(cx);
+                                            window.focus(
+                                                &this.table_state.read(cx).focus_handle(cx),
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(
@@ -3486,9 +4642,92 @@ impl Render for PgDataGridView {
                         ),
                 )
             })
-            // Row 2: Quick filter + structured filter + pagination controls
             .when(self.view_mode == GridViewMode::Data, |this| {
-                let col_count = filter_col_names.len();
+                let owner_cols = cx.weak_entity();
+                let owner_ops = cx.weak_entity();
+                let owner_hist = cx.weak_entity();
+                let cols_for_menu = col_meta_snapshot.clone();
+                let history_for_menu = self.where_history.clone();
+                let mono_font = cx.theme().mono_font_family.clone();
+                let suggestions_popup = self.render_where_suggestions(cx);
+
+                let where_prefix = div()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .font_family(mono_font.clone())
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .bg(if where_active {
+                        palette.accent_blue_bg
+                    } else {
+                        palette.control
+                    })
+                    .text_color(if where_active {
+                        palette.accent_blue
+                    } else {
+                        palette.text_muted
+                    })
+                    .child("WHERE");
+
+                let where_clear_btn = (!where_draft.is_empty()).then(|| {
+                    Button::new("clear-where-btn")
+                        .icon(IconName::Close)
+                        .text()
+                        .xsmall()
+                        .tab_stop(false)
+                        .disabled(controls_locked)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_where_filter(window, cx);
+                        }))
+                });
+
+                let quick_clear_btn = (!quick_draft.is_empty()).then(|| {
+                    Button::new("clear-quick-filter-btn")
+                        .icon(IconName::Close)
+                        .text()
+                        .xsmall()
+                        .tab_stop(false)
+                        .disabled(controls_locked)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_quick_filter(window, cx);
+                        }))
+                });
+
+                let mut where_field = Input::new(&self.where_input)
+                    .small()
+                    .prefix(where_prefix);
+                if let Some(btn) = where_clear_btn {
+                    where_field = where_field.suffix(btn);
+                }
+
+                let mut quick_field = Input::new(&self.filter_input)
+                    .small()
+                    .prefix(
+                        div()
+                            .id("run-quick-search-icon")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .child(Icon::new(IconName::Search).xsmall().text_color(
+                                if quick_active {
+                                    palette.accent_blue
+                                } else {
+                                    palette.text_muted
+                                },
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.run_quick_filter(window, cx);
+                                }),
+                            ),
+                    );
+                if let Some(btn) = quick_clear_btn {
+                    quick_field = quick_field.suffix(btn);
+                }
+
                 this.child(
                     v_flex()
                         .w_full()
@@ -3502,70 +4741,277 @@ impl Render for PgDataGridView {
                                 .py_1p5()
                                 .gap_1p5()
                                 .items_center()
+                                // DataGrip-style SQL WHERE bar with floating autocomplete
                                 .child(
                                     div()
-                                        .w(px(230.))
-                                        .child(Input::new(&self.filter_input).small().cleanable(true)),
+                                        .flex_1()
+                                        .min_w(px(240.))
+                                        .relative()
+                                        .font_family(mono_font.clone())
+                                        .child(where_field)
+                                        .children(suggestions_popup),
                                 )
                                 .child(
-                                    Button::new("run-filter")
-                                        .icon(IconName::Search)
-                                        .label(tr!("검색", "Search"))
+                                    Button::new("apply-where-btn")
+                                        .label(tr!("적용", "Apply"))
                                         .small()
+                                        .when(where_has_unapplied_edit, |b| b.primary())
                                         .disabled(controls_locked)
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.run_quick_filter(window, cx);
+                                            this.apply_where_filter(window, cx);
                                         })),
                                 )
-                                // Structured filter builder
-                                .when(col_count > 0, |row| {
+                                .when(!cols_for_menu.is_empty(), |row| {
+                                    let mono_col = mono_font.clone();
+                                    let mono_op = mono_font.clone();
                                     row.child(
-                                        div()
-                                            .h(px(16.))
-                                            .w(px(1.))
-                                            .bg(palette.line),
-                                    )
-                                    .child(
-                                        Button::new("sf-col-cycle")
-                                            .label(current_filter_col)
-                                            .small()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if col_count > 0 {
-                                                    this.filter_col_idx =
-                                                        (this.filter_col_idx + 1) % col_count;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sf-op-cycle")
-                                            .label(current_op_label)
-                                            .small()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.filter_op_idx = (this.filter_op_idx + 1)
-                                                    % filter_operators().len();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(operator_needs_value(current_op), |r| {
-                                        r.child(
-                                            div().w(px(130.)).child(
-                                                Input::new(&self.struct_filter_value_input).small(),
-                                            ),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("sf-add-btn")
-                                            .label(tr!("+ 필터", "+ Filter"))
+                                        Button::new("where-insert-col")
+                                            .label(tr!("열 ▾", "Col ▾"))
                                             .small()
                                             .disabled(controls_locked)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_structured_filter(window, cx);
-                                            })),
+                                            .dropdown_menu_with_anchor(
+                                                Anchor::TopLeft,
+                                                move |mut menu, _, _| {
+                                                    menu = menu
+                                                        .scrollable(true)
+                                                        .max_h(px(320.))
+                                                        .min_w(px(230.))
+                                                        .label(tr!(
+                                                            "열 이름 삽입",
+                                                            "Insert column"
+                                                        ));
+                                                    for col in &cols_for_menu {
+                                                        let name = col.name.clone();
+                                                        let name_disp = col.name.clone();
+                                                        let ty_disp = col.type_name.clone();
+                                                        let is_pk = col.is_primary_key;
+                                                        let is_fk = col.is_foreign_key;
+                                                        let mono = mono_col.clone();
+                                                        let owner = owner_cols.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::element(move |_, cx| {
+                                                                let p = DbGatePalette::for_cx(cx);
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_3()
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .items_center()
+                                                                            .gap_1()
+                                                                            .child(
+                                                                                div()
+                                                                                    .font_family(
+                                                                                        mono.clone(),
+                                                                                    )
+                                                                                    .text_xs()
+                                                                                    .font_weight(
+                                                                                        FontWeight::MEDIUM,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        p.text,
+                                                                                    )
+                                                                                    .child(
+                                                                                        name_disp
+                                                                                            .clone(),
+                                                                                    ),
+                                                                            )
+                                                                            .when(is_pk, |r| {
+                                                                                r.child(
+                                                                                    div()
+                                                                                        .px(px(3.))
+                                                                                        .rounded(
+                                                                                            px(3.),
+                                                                                        )
+                                                                                        .bg(p.dirty_bg)
+                                                                                        .text_color(
+                                                                                            p.pk_fg,
+                                                                                        )
+                                                                                        .text_size(
+                                                                                            px(9.5),
+                                                                                        )
+                                                                                        .font_weight(
+                                                                                            FontWeight::BOLD,
+                                                                                        )
+                                                                                        .child("PK"),
+                                                                                )
+                                                                            })
+                                                                            .when(is_fk, |r| {
+                                                                                r.child(
+                                                                                    div()
+                                                                                        .px(px(3.))
+                                                                                        .rounded(
+                                                                                            px(3.),
+                                                                                        )
+                                                                                        .bg(p.pg_badge_bg)
+                                                                                        .text_color(
+                                                                                            p.fk_fg,
+                                                                                        )
+                                                                                        .text_size(
+                                                                                            px(9.5),
+                                                                                        )
+                                                                                        .font_weight(
+                                                                                            FontWeight::BOLD,
+                                                                                        )
+                                                                                        .child("FK"),
+                                                                                )
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(
+                                                                                p.text_muted,
+                                                                            )
+                                                                            .child(ty_disp.clone()),
+                                                                    )
+                                                            })
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = owner.update(
+                                                                    cx,
+                                                                    |view, cx| {
+                                                                        view.insert_where_column(
+                                                                            &name, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        );
+                                                    }
+                                                    menu
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("where-insert-op")
+                                            .label(tr!("연산자 ▾", "Ops ▾"))
+                                            .small()
+                                            .disabled(controls_locked)
+                                            .dropdown_menu_with_anchor(
+                                                Anchor::TopLeft,
+                                                move |mut menu, _, _| {
+                                                    menu = menu
+                                                        .scrollable(true)
+                                                        .max_h(px(340.))
+                                                        .min_w(px(250.))
+                                                        .label(tr!(
+                                                            "SQL 연산자 삽입",
+                                                            "Insert SQL operator"
+                                                        ));
+                                                    for snip in operator_menu_snippets() {
+                                                        if snip.separator_before {
+                                                            menu = menu.separator();
+                                                        }
+                                                        let label = snip.label;
+                                                        let detail = snip.detail;
+                                                        let insert = snip.insert;
+                                                        let back = snip.cursor_back_chars;
+                                                        let mono = mono_op.clone();
+                                                        let owner = owner_ops.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::element(move |_, cx| {
+                                                                let p = DbGatePalette::for_cx(cx);
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_3()
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(
+                                                                                mono.clone(),
+                                                                            )
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(p.text)
+                                                                            .child(label),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(
+                                                                                p.text_muted,
+                                                                            )
+                                                                            .child(detail),
+                                                                    )
+                                                            })
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = owner.update(
+                                                                    cx,
+                                                                    |view, cx| {
+                                                                        view.insert_where_snippet(
+                                                                            &insert, back, window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        );
+                                                    }
+                                                    menu
+                                                },
+                                            ),
                                     )
                                 })
-                                .child(div().flex_1())
-                                // Pagination & column-order controls
+                                .when(!history_for_menu.is_empty(), |row| {
+                                    let mono_hist = mono_font.clone();
+                                    row.child(
+                                        Button::new("where-history-menu")
+                                            .label(tr!("최근 ▾", "Recent ▾"))
+                                            .small()
+                                            .disabled(controls_locked)
+                                            .dropdown_menu_with_anchor(
+                                                Anchor::TopLeft,
+                                                move |mut menu, _, _| {
+                                                    menu = menu
+                                                        .scrollable(true)
+                                                        .max_h(px(260.))
+                                                        .min_w(px(280.))
+                                                        .max_w(px(460.))
+                                                        .label(tr!(
+                                                            "최근 WHERE 조건",
+                                                            "Recent WHERE clauses"
+                                                        ));
+                                                    for entry in &history_for_menu {
+                                                        let clause = entry.clone();
+                                                        let preview =
+                                                            truncate_menu_preview(entry, 56);
+                                                        let mono = mono_hist.clone();
+                                                        let owner = owner_hist.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::element(move |_, cx| {
+                                                                let p = DbGatePalette::for_cx(cx);
+                                                                div()
+                                                                    .font_family(mono.clone())
+                                                                    .text_xs()
+                                                                    .text_color(p.text)
+                                                                    .truncate()
+                                                                    .child(preview.clone())
+                                                            })
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = owner.update(
+                                                                    cx,
+                                                                    |view, cx| {
+                                                                        view.set_where_text_and_apply(
+                                                                            clause.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                        );
+                                                    }
+                                                    menu
+                                                },
+                                            ),
+                                    )
+                                })
+                                .child(div().h(px(16.)).w(px(1.)).bg(palette.line))
+                                .child(div().w(px(175.)).child(quick_field))
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -3626,10 +5072,9 @@ impl Render for PgDataGridView {
                                         ),
                                 ),
                         )
-                        // Active sort + structured filter chips + status notice row
                         .when(
                             !self.active_sort.is_empty()
-                                || !self.active_filters.is_empty()
+                                || has_any_active_filter
                                 || self.status_notice.is_some(),
                             |bar| {
                                 bar.child(
@@ -3639,6 +5084,37 @@ impl Render for PgDataGridView {
                                         .gap_1p5()
                                         .flex_wrap()
                                         .items_center()
+                                        .when(has_any_active_filter, |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .gap_1()
+                                                    .rounded(px(4.))
+                                                    .bg(palette.accent_blue_bg)
+                                                    .text_color(palette.accent_blue)
+                                                    .text_size(px(11.))
+                                                    .child(tr!("필터 적용 중", "Filter active"))
+                                                    .child(
+                                                        div()
+                                                            .id("clear-all-filters")
+                                                            .cursor_pointer()
+                                                            .px(px(2.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(tr!("초기화 ×", "Reset ×"))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.clear_all_filters(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    ),
+                                            )
+                                        })
                                         .children(self.active_sort.iter().enumerate().map(
                                             |(ix, s)| {
                                                 let col_clear = s.column.clone();
@@ -3654,7 +5130,11 @@ impl Render for PgDataGridView {
                                                     .bg(palette.accent_blue_bg)
                                                     .text_color(palette.accent_blue)
                                                     .text_size(px(11.))
-                                                    .child(tr_fmt!("정렬: {} {arrow}", "Sort by {} {arrow}", s.column))
+                                                    .child(tr_fmt!(
+                                                        "정렬: {} {arrow}",
+                                                        "Sort by {} {arrow}",
+                                                        s.column
+                                                    ))
                                                     .child(
                                                         div()
                                                             .id(("clear-sort", ix))
@@ -3674,59 +5154,17 @@ impl Render for PgDataGridView {
                                                     )
                                             },
                                         ))
-                                        .children(self.active_filters.iter().enumerate().map(
-                                            |(ix, flt)| {
-                                                let label = match &flt.value {
-                                                    Some(v) => format!(
-                                                        "{} {} '{}'",
-                                                        flt.column,
-                                                        operator_label(flt.operator),
-                                                        v
-                                                    ),
-                                                    None => format!(
-                                                        "{} {}",
-                                                        flt.column,
-                                                        operator_label(flt.operator)
-                                                    ),
-                                                };
-                                                h_flex()
-                                                    .px_2()
-                                                    .py(px(2.))
-                                                    .gap_1()
-                                                    .rounded(px(4.))
-                                                    .bg(palette.control)
-                                                    .border_1()
-                                                    .border_color(palette.line)
-                                                    .text_color(palette.text_secondary)
-                                                    .text_size(px(11.))
-                                                    .child(label)
-                                                    .child(
-                                                        div()
-                                                            .id(("rm-flt", ix))
-                                                            .cursor_pointer()
-                                                            .px(px(2.))
-                                                            .child("×")
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        this.remove_structured_filter(
-                                                                            ix, window, cx,
-                                                                        );
-                                                                    },
-                                                                ),
-                                                            ),
-                                                    )
+                                        .when_some(
+                                            self.status_notice.as_ref().map(|n| n.text().to_owned()),
+                                            |row, msg| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.success_fg)
+                                                        .child(msg),
+                                                )
                                             },
-                                        ))
-                                        .when_some(self.status_notice.as_ref().map(|n| n.text().to_owned()), |row, msg| {
-                                            row.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.success_fg)
-                                                    .child(msg),
-                                            )
-                                        }),
+                                        ),
                                 )
                             },
                         ),
@@ -3767,7 +5205,6 @@ impl Render for PgDataGridView {
                         .child(err),
                 )
             })
-            // Main body: Virtualized Table or SQL DDL Editor
             .child(div().flex_1().min_h_0().w_full().child(match self.view_mode {
                 GridViewMode::Data => DataTable::new(&self.table_state)
                     .header_row_height(px(header_row_h))
@@ -3797,7 +5234,7 @@ impl Render for PgDataGridView {
                         .border_color(palette.line)
                         .text_size(px(11.5))
                         .text_color(palette.text_muted)
-                        .child(tr!("클릭 선택 · 더블클릭/Enter 편집 · 방향키 이동 · 헤더 드래그 열 순서 변경 · ⌘↓ 관련 테이블 · ⌘⌫ 행 삭제 · ⌘↵ 저장", "Click to select · Double-click/Enter to edit · Arrows to move · Drag headers to reorder · ⌘↓ Related table · ⌘⌫ Delete row · ⌘↵ Save")),
+                        .child(tr!("⌘F WHERE · ⇧⌘F 검색 · ⌘N 행 추가 · 셀 우클릭/⌥⌘F 필터 · ⌘클릭/⌘↓ PK·FK 이동 · ⌘⌫ 삭제 · ⌘↵ 저장", "⌘F WHERE · ⇧⌘F Search · ⌘N Add row · Right-click/⌥⌘F Filter · ⌘Click/⌘↓ PK·FK jump · ⌘⌫ Delete · ⌘↵ Save")),
                 )
             })
             .when_some(self.render_dialog(cx), |root, dialog| root.child(dialog))
@@ -3814,4 +5251,123 @@ fn format_count(n: usize) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PgDataGridView;
+    use crate::backend::mock::MockBackend;
+    use crate::backend::{DbGateBackend, PgSortDirection};
+    use crate::tokio_bridge::TokioBridge;
+    use gpui::EntityInputHandler as _;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[gpui::test]
+    fn multi_column_sort_caps_at_three_and_escape_preserves_editor_during_ime_preedit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            TokioBridge::init(cx);
+        });
+
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (grid, vcx) = cx.add_window_view(|window, cx| {
+            PgDataGridView::new(
+                backend,
+                "conn-prof-shop-pg".into(),
+                "public".into(),
+                "orders".into(),
+                "table".into(),
+                false,
+                window,
+                cx,
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        for col in ["id", "order_no", "status", "amount_krw"] {
+            vcx.update(|window, cx| {
+                grid.update(cx, |g, cx| {
+                    g.apply_column_sort(col.into(), Some(PgSortDirection::Asc), window, cx);
+                });
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+                vcx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let active_cols: Vec<String> = vcx.update(|_, cx| {
+            grid.read(cx)
+                .active_sort
+                .iter()
+                .map(|s| s.column.clone())
+                .collect()
+        });
+        assert_eq!(active_cols, vec!["amount_krw", "status", "order_no"]);
+
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.begin_edit_cell(0, 1, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| {
+                grid.read(cx)
+                    .table_state()
+                    .read(cx)
+                    .delegate()
+                    .editing_cell
+                    .is_some()
+            }),
+            "editing_cell must be active before IME preedit"
+        );
+        vcx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.inline_input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| {
+                grid.read(cx)
+                    .table_state()
+                    .read(cx)
+                    .delegate()
+                    .editing_cell
+                    .is_some()
+            }),
+            "first Escape during IME preedit must keep inline editor open"
+        );
+        assert!(vcx.update(|window, cx| {
+            let input = grid.read(cx).inline_input.clone();
+            input.update(cx, |input, cx| input.marked_text_range(window, cx).is_none())
+        }));
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| {
+            grid.read(cx)
+                .table_state()
+                .read(cx)
+                .delegate()
+                .editing_cell
+                .is_none()
+        }));
+        assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+    }
 }

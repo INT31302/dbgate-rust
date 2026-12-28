@@ -6,6 +6,8 @@ pub mod redis_browser;
 pub mod sidebar;
 pub mod workbench;
 
-pub use connect_modal::{ConnectFormData, ConnectModal, ConnectModalEvent};
+pub use connect_modal::{
+    ConnectFormData, ConnectModal, ConnectModalEvent, ConnectedSessionBannerInfo,
+};
 pub use workbench::{DemoScene, WorkbenchApp};
 mod transfer;

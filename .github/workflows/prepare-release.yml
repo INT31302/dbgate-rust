@@ -1,0 +1,102 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump mode (auto analyzes Conventional Commits since main)
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      version:
+        description: Optional explicit version override (e.g. 0.3.0; overrides bump mode)
+        type: string
+        default: ''
+      source_branch:
+        description: Source branch to cut the release PR from
+        type: string
+        default: develop
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Fetch main and verify unreleased commits
+        run: |
+          git fetch origin main --tags
+          ahead=$(git rev-list --count origin/main..HEAD)
+          if [[ "$ahead" -eq 0 ]]; then
+            echo "No commits ahead of origin/main on ${{ inputs.source_branch }}."
+            exit 1
+          fi
+
+      - name: Bump workspace version
+        id: bump
+        env:
+          BUMP_MODE: ${{ inputs.bump }}
+          EXPLICIT_VERSION: ${{ inputs.version }}
+        run: |
+          main_version=$(git show origin/main:package.json | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.version);")
+          args=(scripts/bump-version.mjs "$BUMP_MODE" --since origin/main --base-version "$main_version" --notes-out /tmp/release-pr-body.md --json)
+          if [[ -n "$EXPLICIT_VERSION" ]]; then
+            args+=(--version "$EXPLICIT_VERSION")
+          fi
+          result=$(node "${args[@]}")
+          echo "$result"
+          next_version=$(echo "$result" | jq -r '.nextVersion')
+          current_version=$(echo "$result" | jq -r '.currentVersion')
+          bump_kind=$(echo "$result" | jq -r '.bumpKind')
+          if git ls-remote --exit-code --tags origin "refs/tags/v${next_version}" >/dev/null 2>&1; then
+            echo "Tag v${next_version} already exists on origin."
+            exit 1
+          fi
+          echo "next_version=${next_version}" >> "$GITHUB_OUTPUT"
+          echo "current_version=${current_version}" >> "$GITHUB_OUTPUT"
+          echo "bump_kind=${bump_kind}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify updated package and lockfile consistency
+        run: |
+          npm ci
+          npm run test:tools
+
+      - name: Push release branch and open PR to main
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          NEXT_VERSION: ${{ steps.bump.outputs.next_version }}
+        run: |
+          branch="release/v${NEXT_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add Cargo.toml Cargo.lock package.json package-lock.json
+          git commit -m "chore(release): bump version to ${NEXT_VERSION}"
+          git push --force-with-lease origin "HEAD:refs/heads/${branch}"
+
+          title="chore(release): prepare v${NEXT_VERSION}"
+          existing=$(gh pr list --base main --head "$branch" --state open --json number --jq '.[0].number // empty')
+          if [[ -n "$existing" ]]; then
+            gh pr edit "$existing" --title "$title" --body-file /tmp/release-pr-body.md
+            echo "Updated existing release PR #${existing}"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body-file /tmp/release-pr-body.md
+          fi

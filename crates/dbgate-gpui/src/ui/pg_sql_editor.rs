@@ -68,8 +68,6 @@ const COUNT_50K_PRESET: &str = r#"-- 50,000건 주문 테이블 전체 건수 �
 SELECT COUNT(*) AS total_orders
 FROM public.orders;"#;
 
-/// Returns the selected text when it contains non-whitespace characters, or falls back to
-/// the full editor buffer.
 pub fn resolve_execution_text(full_text: &str, selected_text: &str) -> String {
     if !selected_text.trim().is_empty() {
         selected_text.to_owned()
@@ -277,8 +275,6 @@ pub struct KoreanImeProbeResult {
     pub summary: String,
 }
 
-/// Runs a macOS 2-set Korean IME preedit/commit sequence (`ㅎ -> 하 -> 한 -> commit 한 -> 글`)
-/// directly against `EditorState`'s `EntityInputHandler` implementation.
 pub fn run_korean_ime_sequence(
     input: &mut EditorState,
     window: &mut Window,
@@ -467,7 +463,6 @@ impl PgSqlEditorView {
             ime_probe_note: None,
             _subscriptions: vec![observe_sql, observe_table],
         };
-        // Only auto-execute the demo SQL in mock mode when the connection is not switching DBs.
         if is_mock && !initial_db_switching {
             view.execute_sql(window, cx);
         }
@@ -552,8 +547,6 @@ impl PgSqlEditorView {
         &self.available_pg_targets
     }
 
-    /// Updates display metadata (profile name label and production flag) without disturbing
-    /// query results, editor state, or in-flight execution.
     pub fn update_session_metadata(
         &mut self,
         target_label: String,
@@ -643,7 +636,6 @@ impl PgSqlEditorView {
         self.on_database_switched(current_expected, target_label, is_production, next_gen, cx);
     }
 
-    /// Marks the editor disconnected, clears stale query results, and preserves the SQL buffer.
     pub fn mark_disconnected(&mut self, cx: &mut Context<Self>) {
         self.disconnected = true;
         self.db_switching = false;
@@ -653,7 +645,6 @@ impl PgSqlEditorView {
         cx.notify();
     }
 
-    /// Rebinds a preserved SQL editor tab to a connected session without auto-executing.
     #[allow(clippy::too_many_arguments)]
     pub fn reconnect_to_session(
         &mut self,

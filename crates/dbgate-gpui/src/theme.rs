@@ -1,11 +1,6 @@
 use gpui::{App, Hsla, Window, px, rgb};
 use gpui_component::{ActiveTheme, Theme, ThemeMode};
 
-/// DbGate.rs semantic accent and domain palette synchronized with Dark / Light themes.
-///
-/// Colors are tuned directly against the DbGate.rs screenshots (`assets/screenshot-*.png`)
-/// for crisp macOS native density while preserving clear engine, environment, dirty-edit,
-/// and Redis data-type affordances.
 #[derive(Clone, Copy, Debug)]
 pub struct DbGatePalette {
     pub is_dark: bool,
@@ -185,16 +180,10 @@ impl DbGatePalette {
     }
 }
 
-/// Base rem size for `gpui-component` Tailwind spacing & typography tokens (`text_xs = 11.25px`,
-/// `text_sm = 13.125px`, `Button::small` / `Input::small` = `22.5px` height & `13.125px` text).
-/// Kept stable across `A- / A+` data-font adjustments so toolbar chrome never shrinks out of proportion.
 pub const DEFAULT_UI_REM_SIZE_PX: f32 = 15.0;
 
-/// Default data-grid / editor monospace font size (`13px`, matching `--data-font-size` in the web UI).
 pub const DEFAULT_DATA_FONT_SIZE_PX: f32 = 13.0;
 
-/// Applies DbGate.rs colors onto `gpui_component::Theme` so built-in components
-/// (`Table`, `Input`, `Button`, `Resizable`, `Scrollbars`) match the DbGate.rs aesthetic.
 pub fn apply_dbgate_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
     apply_dbgate_theme_with_font_size(mode, DEFAULT_DATA_FONT_SIZE_PX, window, cx);
 }
@@ -261,6 +250,26 @@ pub fn apply_dbgate_theme_with_font_size(
         c.button_secondary_hover = c.secondary_hover;
         c.button_secondary_active = c.secondary_active;
         c.button_secondary_foreground = c.secondary_foreground;
+        c.danger = if palette.is_dark {
+            rgb(0xd94b45).into()
+        } else {
+            rgb(0xcf222e).into()
+        };
+        c.danger_hover = if palette.is_dark {
+            rgb(0xe55d57).into()
+        } else {
+            rgb(0xb61d28).into()
+        };
+        c.danger_active = if palette.is_dark {
+            rgb(0xc03b35).into()
+        } else {
+            rgb(0x9e1822).into()
+        };
+        c.danger_foreground = rgb(0xffffff).into();
+        c.button_danger = c.danger;
+        c.button_danger_hover = c.danger_hover;
+        c.button_danger_active = c.danger_active;
+        c.button_danger_foreground = c.danger_foreground;
         c.sidebar = palette.canvas;
         c.sidebar_foreground = palette.text;
         c.sidebar_border = palette.line;
@@ -359,8 +368,6 @@ mod tests {
             assert_eq!(theme.colors.sidebar_primary, dark.accent_blue);
             assert_eq!(theme.colors.status_bar, dark.panel);
             assert_eq!(theme.colors.link, dark.accent_blue);
-            // DataTable paints `table_active` as an absolute overlay on top of cell content;
-            // opaque overlays hide selected cell text completely.
             assert!(
                 theme.colors.table_active.a > 0.0 && theme.colors.table_active.a < 0.35,
                 "table_active overlay must stay translucent in dark mode, got alpha={}",

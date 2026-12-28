@@ -1,5 +1,3 @@
-// GPUI dispatches a window's events and rendering on the main thread. Keep the
-// locale out of database values, SQL, command history and serialized profiles.
 thread_local! {
     static ENGLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -22,8 +20,6 @@ macro_rules! tr_fmt {
     };
 }
 
-/// Keep the original values in both translations so a visible notice can
-/// follow the UI language without repeating the operation that created it.
 pub(crate) struct Notice {
     ko: std::borrow::Cow<'static, str>,
     en: std::borrow::Cow<'static, str>,

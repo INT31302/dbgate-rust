@@ -17,7 +17,6 @@ impl Instance {
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                // The first launch may still be binding its socket.
                 for _ in 0..10 {
                     if UnixStream::connect(&socket).is_ok() {
                         break;
@@ -28,7 +27,6 @@ impl Instance {
             }
             Err(TryLockError::Error(err)) => return Err(err),
         }
-        // Only the lock owner can replace a socket left by an earlier run.
         match fs::remove_file(&socket) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}

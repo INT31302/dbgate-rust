@@ -176,7 +176,10 @@ pub mod test_env {
         pub fn remove(key: &'static str) -> Self {
             let lock = SSL_CERT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let previous = std::env::var(key).ok();
-            std::env::remove_var(key);
+            // SAFETY: Test-only env mutations are serialized via `SSL_CERT_LOCK`.
+            unsafe {
+                std::env::remove_var(key);
+            }
             Self {
                 key,
                 previous,
@@ -187,7 +190,10 @@ pub mod test_env {
         pub fn set(key: &'static str, value: &str) -> Self {
             let lock = SSL_CERT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let previous = std::env::var(key).ok();
-            std::env::set_var(key, value);
+            // SAFETY: Test-only env mutations are serialized via `SSL_CERT_LOCK`.
+            unsafe {
+                std::env::set_var(key, value);
+            }
             Self {
                 key,
                 previous,
@@ -198,10 +204,13 @@ pub mod test_env {
 
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
-            if let Some(ref val) = self.previous {
-                std::env::set_var(self.key, val);
-            } else {
-                std::env::remove_var(self.key);
+            // SAFETY: `self._lock` is still held while `drop` executes.
+            unsafe {
+                if let Some(ref val) = self.previous {
+                    std::env::set_var(self.key, val);
+                } else {
+                    std::env::remove_var(self.key);
+                }
             }
         }
     }

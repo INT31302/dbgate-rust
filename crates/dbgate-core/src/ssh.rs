@@ -227,7 +227,6 @@ fn known_hosts_entry_matches(host_port: &str, hosts_field: &str) -> bool {
             continue;
         }
         if pattern.starts_with("|1|") {
-            // Delegate hashed known_hosts matching via russh if needed, or match plain entries.
             if match_hashed_known_host(host_port, pattern) {
                 return true;
             }
@@ -239,7 +238,6 @@ fn known_hosts_entry_matches(host_port: &str, hosts_field: &str) -> bool {
 }
 
 fn match_hashed_known_host(host_port: &str, pattern: &str) -> bool {
-    // Format: |1|<base64-salt>|<base64-hmac-sha1>
     let mut parts = pattern.split('|').skip(2);
     let (Some(salt_b64), Some(hash_b64)) = (parts.next(), parts.next()) else {
         return false;
@@ -567,7 +565,6 @@ async fn authenticate_password_or_kbd(
         return Ok(());
     }
 
-    // Fallback to keyboard-interactive (common on macOS/Linux PAM sshd and test SSH servers).
     let kbd_start = timeout_at(
         deadline,
         session.authenticate_keyboard_interactive_start(user, None::<String>),
@@ -904,10 +901,8 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
-        // Without .ssh -> falls back to home directory
         assert_eq!(resolve_ssh_key_dir(Some(&base)), Some(base.clone()));
 
-        // With .ssh directory -> prefers ~/.ssh
         let dot_ssh = base.join(".ssh");
         std::fs::create_dir_all(&dot_ssh).unwrap();
         assert_eq!(resolve_ssh_key_dir(Some(&base)), Some(dot_ssh));
@@ -935,22 +930,18 @@ pub(crate) mod tests {
             writeln!(f, "[127.0.0.1]:52222 {}", key_a.to_openssh().unwrap()).unwrap();
         }
 
-        // Exact match -> Accept
         assert_eq!(
             verify_host_key("127.0.0.1", 52222, &key_a, Some(&tmp_path), false),
             HostKeyVerdict::Accept
         );
-        // Mismatch against recorded key -> Mismatch even when strict=false!
         assert_eq!(
             verify_host_key("127.0.0.1", 52222, &key_b, Some(&tmp_path), false),
             HostKeyVerdict::Mismatch { line: 1 }
         );
-        // Unknown host when strict=false -> Accept
         assert_eq!(
             verify_host_key("127.0.0.1", 59999, &key_b, Some(&tmp_path), false),
             HostKeyVerdict::Accept
         );
-        // Unknown host when strict=true -> UnknownStrict
         assert_eq!(
             verify_host_key("127.0.0.1", 59999, &key_b, Some(&tmp_path), true),
             HostKeyVerdict::UnknownStrict
@@ -977,7 +968,6 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-            // Start an echo TCP service behind the SSH tunnel
             let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let echo_port = echo_listener.local_addr().unwrap().port();
             let echo_task = tokio::spawn(async move {
@@ -999,7 +989,6 @@ pub(crate) mod tests {
             })
             .await;
 
-            // 1. Wrong password -> ssh_auth without leaking password
             let bad_pw_err = SshTunnel::open_with_known_hosts(
                 &SshTunnelConfig {
                     host: "127.0.0.1".into(),
@@ -1023,7 +1012,6 @@ pub(crate) mod tests {
             assert!(bad_pw_err.disconnected);
             assert!(!bad_pw_err.message.contains("WrongSshSecret!"));
 
-            // 2. Host key mismatch -> ssh_host_key
             let wrong_host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
                 .unwrap()
                 .public_key()
@@ -1063,7 +1051,6 @@ pub(crate) mod tests {
             assert_eq!(hk_err.kind, ErrorKind::SshHostKey);
             assert!(hk_err.disconnected);
 
-            // 3. KeyFile auth succeeds, forwards bytes to echo service, and drops cleanly
             let tunnel = SshTunnel::open_with_known_hosts(
                 &SshTunnelConfig {
                     host: "127.0.0.1".into(),
@@ -1093,7 +1080,6 @@ pub(crate) mod tests {
                 assert_eq!(&reply, b"ping");
             }
 
-            // Dropping the tunnel stops the local listener promptly
             drop(tunnel);
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert!(
@@ -1106,5 +1092,56 @@ pub(crate) mod tests {
             let _ = std::fs::remove_file(&key_path);
             let _ = std::fs::remove_file(&kh_path);
         });
+    }
+
+    #[test]
+    fn hashed_known_hosts_entries_match_target_host_and_reject_mismatches() {
+        let key_a = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone();
+        let key_b = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone();
+
+        let salt = b"0123456789abcdef0123";
+        let host_entry = "[db.internal.example]:2222";
+        let pkey = openssl::pkey::PKey::hmac(salt).unwrap();
+        let mut signer =
+            openssl::sign::Signer::new(openssl::hash::MessageDigest::sha1(), &pkey).unwrap();
+        signer.update(host_entry.as_bytes()).unwrap();
+        let digest = signer.sign_to_vec().unwrap();
+        let hashed_host = format!(
+            "|1|{}|{}",
+            openssl::base64::encode_block(salt),
+            openssl::base64::encode_block(&digest)
+        );
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dbgate-hashed-known-hosts-test-{}.txt",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&tmp_path).unwrap();
+            writeln!(f, "{hashed_host} {}", key_a.to_openssh().unwrap()).unwrap();
+            writeln!(f, "|1|bad-base64|!!! {}", key_a.to_openssh().unwrap()).unwrap();
+        }
+
+        assert_eq!(
+            verify_host_key("db.internal.example", 2222, &key_a, Some(&tmp_path), true),
+            HostKeyVerdict::Accept
+        );
+        assert_eq!(
+            verify_host_key("db.internal.example", 2222, &key_b, Some(&tmp_path), false),
+            HostKeyVerdict::Mismatch { line: 1 }
+        );
+        assert_eq!(
+            verify_host_key("other.internal.example", 2222, &key_a, Some(&tmp_path), true),
+            HostKeyVerdict::UnknownStrict
+        );
+        assert!(!match_hashed_known_host(host_entry, "|1|only-salt"));
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

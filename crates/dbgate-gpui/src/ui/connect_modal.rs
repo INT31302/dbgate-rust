@@ -3,7 +3,7 @@ use crate::backend::{
     APPEARANCE_COLORS, CommandError, ConnectInput, ConnectSecretsOverride, ConnectSession,
     DbGateBackend, EngineKind, PostgresConnectInput, ProfileAppearance, RedisConnectInput,
     SaveConnectionInput, SavedFolder, SavedProfile, SshAuthMode, SshTunnelConfig, SslCertConfig,
-    TestConnectionResponse, default_accent_for_engine,
+    TestConnectionResponse, default_accent_for_engine, format_server_version,
 };
 use crate::export_flow::pick_file_with_dialog;
 use crate::theme::DbGatePalette;
@@ -13,7 +13,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
-use gpui_component::{Disableable, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -32,7 +32,6 @@ pub enum ConnectModalEvent {
     },
 }
 
-/// Plain snapshot of the connection modal form fields used for pure validation and DTO construction.
 #[derive(Clone, Debug)]
 pub struct ConnectFormData {
     pub uri: Option<String>,
@@ -77,7 +76,6 @@ fn non_empty_opt(raw: &str) -> Option<String> {
     }
 }
 
-/// Preserves leading and trailing whitespace verbatim in secret inputs (passwords, passphrases).
 pub fn non_empty_secret(raw: &str) -> Option<String> {
     if raw.is_empty() {
         None
@@ -86,11 +84,6 @@ pub fn non_empty_secret(raw: &str) -> Option<String> {
     }
 }
 
-/// Computes the initial value for the PostgreSQL database field.
-///
-/// Editing an existing profile preserves `database: None` as an empty string (`""`) so saving
-/// does not silently overwrite an unset database with `"postgres"`. Brand-new profiles prefill
-/// `"postgres"` as a convenient default.
 pub fn initial_database_input_value(editing: Option<&SavedProfile>) -> String {
     match editing {
         Some(profile) => profile.profile.database.clone().unwrap_or_default(),
@@ -162,7 +155,6 @@ fn build_ssh_tunnel(form: &ConnectFormData) -> Result<Option<SshTunnelConfig>, S
     }))
 }
 
-/// Validates and constructs a [`ConnectInput`] from form fields.
 pub fn build_connect_input(form: &ConnectFormData) -> Result<ConnectInput, String> {
     if let Some(uri) = &form.uri {
         let uri = uri.trim().to_owned();
@@ -273,8 +265,6 @@ pub fn build_connect_input(form: &ConnectFormData) -> Result<ConnectInput, Strin
     }
 }
 
-/// Extracts non-empty ephemeral secrets from the form so `connect_saved_connection`
-/// works even when `save_secrets == false` (keychain persistence disabled).
 pub fn build_connect_secrets_override(form: &ConnectFormData) -> Option<ConnectSecretsOverride> {
     let password = non_empty_secret(&form.password);
     let ssh_password = if form.ssh_enabled {
@@ -304,7 +294,6 @@ pub fn build_connect_secrets_override(form: &ConnectFormData) -> Option<ConnectS
     }
 }
 
-/// Validates and constructs a [`SaveConnectionInput`] from form fields.
 pub fn build_save_connection_input(form: &ConnectFormData) -> Result<SaveConnectionInput, String> {
     let connect_input = build_connect_input(form)?;
     let keep_existing_secrets = form.editing_profile_id.is_some();
@@ -318,10 +307,34 @@ pub fn build_save_connection_input(form: &ConnectFormData) -> Result<SaveConnect
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedSessionBannerInfo {
+    pub engine: EngineKind,
+    pub server_version: String,
+    pub database_label: String,
+    pub tls_active: bool,
+    pub ssh_active: bool,
+    pub reconnect_required: bool,
+}
+
+impl ConnectedSessionBannerInfo {
+    pub fn from_session(session: &ConnectSession) -> Self {
+        Self {
+            engine: session.engine(),
+            server_version: session.server_version().to_owned(),
+            database_label: session.db_label(),
+            tls_active: session.tls_active(),
+            ssh_active: session.ssh_tunnel(),
+            reconnect_required: session.reconnect_required(),
+        }
+    }
+}
+
 pub struct ConnectModal {
     backend: Arc<dyn DbGateBackend>,
     folders: Vec<SavedFolder>,
     editing_profile_id: Option<String>,
+    connected_session: Option<ConnectedSessionBannerInfo>,
     has_saved_password: bool,
     engine: EngineKind,
     folder_id: Option<String>,
@@ -332,7 +345,6 @@ pub struct ConnectModal {
 
     uri_mode: bool,
     uri_input: Entity<InputState>,
-    // Basic inputs
     name_input: Entity<InputState>,
     host_input: Entity<InputState>,
     port_input: Entity<InputState>,
@@ -342,7 +354,6 @@ pub struct ConnectModal {
     redis_username_input: Entity<InputState>,
     password_input: Entity<InputState>,
 
-    // SSL / TLS state
     ssl_expanded: bool,
     ssl_mode: String,
     redis_tls: bool,
@@ -352,7 +363,6 @@ pub struct ConnectModal {
     client_key_input: Entity<InputState>,
     client_key_pass_input: Entity<InputState>,
 
-    // SSH tunnel state
     ssh_enabled: bool,
     ssh_host_input: Entity<InputState>,
     ssh_port_input: Entity<InputState>,
@@ -363,7 +373,6 @@ pub struct ConnectModal {
     ssh_passphrase_input: Entity<InputState>,
     ssh_strict_host_key: bool,
 
-    // Async operation status
     busy: bool,
     test_result: Option<Result<TestConnectionResponse, String>>,
     error_message: Option<String>,
@@ -591,6 +600,7 @@ impl ConnectModal {
             backend,
             folders,
             editing_profile_id,
+            connected_session: None,
             has_saved_password,
             engine,
             folder_id,
@@ -641,6 +651,26 @@ impl ConnectModal {
 
     pub fn editing_profile_id(&self) -> Option<&str> {
         self.editing_profile_id.as_deref()
+    }
+
+    pub fn with_connected_session(mut self, session: Option<ConnectedSessionBannerInfo>) -> Self {
+        self.connected_session = session;
+        self
+    }
+
+    pub fn set_connected_session(
+        &mut self,
+        session: Option<ConnectedSessionBannerInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connected_session != session {
+            self.connected_session = session;
+            cx.notify();
+        }
+    }
+
+    pub fn connected_session(&self) -> Option<&ConnectedSessionBannerInfo> {
+        self.connected_session.as_ref()
     }
 
     pub(super) fn prompt_credentials(
@@ -745,8 +775,6 @@ impl ConnectModal {
         cx.notify();
     }
 
-    /// Returns `true` if any text input inside the modal currently has an active IME preedit
-    /// composition (so `Escape` cancels composition rather than closing the modal).
     pub fn has_active_ime_composition(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let inputs = [
             &self.name_input,
@@ -1093,8 +1121,6 @@ impl ConnectModal {
                             cx.emit(ConnectModalEvent::ProfilePersisted { profile_id });
                         }
                         Ok(SaveConnectOutcome::SavedButConnectFailed { profile_id, error }) => {
-                            // Record the persisted profile ID so retrying tr!("연결", "Connect") updates it
-                            // instead of creating duplicate profiles on disk.
                             modal.editing_profile_id = Some(profile_id.clone());
                             if saved_pw_flag {
                                 modal.has_saved_password = true;
@@ -1198,7 +1224,6 @@ impl Render for ConnectModal {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    // Header
                     .child(
                         h_flex()
                             .px_4()
@@ -1239,7 +1264,127 @@ impl Render for ConnectModal {
                                     })),
                             ),
                     )
-                    // Scrollable Form Body
+                    .when_some(self.connected_session.clone(), |modal, info| {
+                        let version_text = format_server_version(info.engine, &info.server_version)
+                            .unwrap_or_else(|| {
+                                tr!("버전 확인 불가", "Version unavailable").to_owned()
+                            });
+                        let (bg, fg, border, status_label) = if info.reconnect_required {
+                            (
+                                palette.dirty_bg,
+                                palette.dirty_fg,
+                                palette.dirty_border,
+                                tr!(
+                                    "이전 세션 연결 중 (재연결 필요)",
+                                    "Previous session (reconnect required)"
+                                ),
+                            )
+                        } else {
+                            (
+                                palette.success_bg,
+                                palette.success_fg,
+                                palette.line,
+                                tr!("현재 연결됨", "Connected"),
+                            )
+                        };
+                        modal.child(
+                            h_flex()
+                                .id("connect-modal-connected-version")
+                                .w_full()
+                                .px_4()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .bg(bg)
+                                .border_b_1()
+                                .border_color(border)
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w(px(7.))
+                                                .h(px(7.))
+                                                .flex_shrink_0()
+                                                .rounded(px(999.))
+                                                .bg(fg),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .flex_shrink_0()
+                                                .child(status_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(fg.opacity(0.65))
+                                                .flex_shrink_0()
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(version_text),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(palette.panel.opacity(0.65))
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_size(px(10.5))
+                                                .text_color(fg)
+                                                .child(info.database_label),
+                                        )
+                                        .when(info.tls_active, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(palette.panel.opacity(0.65))
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg)
+                                                    .child("TLS"),
+                                            )
+                                        })
+                                        .when(info.ssh_active, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(palette.ssh_bg)
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(palette.ssh_fg)
+                                                    .child("SSH"),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .id("connect-modal-body")
@@ -1250,7 +1395,6 @@ impl Render for ConnectModal {
                             .child(
                                 v_flex()
                                     .gap_3()
-                                    // Engine switcher + Name
                                     .child(
                                         h_flex()
                                             .gap_2()
@@ -1376,7 +1520,6 @@ impl Render for ConnectModal {
                                             .on_click(cx.listener(|s,_,w,cx|{s.uri_mode=true;s.error_message=None;s.uri_input.update(cx,|i,cx|i.focus(w,cx));cx.notify();}))))
                                     .when(self.uri_mode,|body|body.child(Input::new(&self.uri_input).small().mask_toggle()))
                                     .when(!self.uri_mode,|body|body
-                                    // Host + Port
                                     .child(
                                         h_flex()
                                             .gap_2()
@@ -1395,7 +1538,6 @@ impl Render for ConnectModal {
                                                     .child(Input::new(&self.port_input).small()),
                                             ),
                                     )
-                                    // Engine-specific credentials
                                     .when(is_pg, |body| {
                                         body.child(
                                             h_flex()
@@ -1439,7 +1581,6 @@ impl Render for ConnectModal {
                                                 ),
                                         )
                                     })
-                                    // Password + Keychain toggle
                                     .child(
                                         v_flex()
                                             .gap_1()
@@ -1464,7 +1605,6 @@ impl Render for ConnectModal {
                                             ),
                                     )
                                     )
-                                    // Folder selector
                                     .child(
                                         v_flex()
                                             .gap_1()
@@ -1505,7 +1645,6 @@ impl Render for ConnectModal {
                                                     })),
                                             ),
                                     )
-                                    // Appearance: accent color + production badge + keychain save
                                     .child(
                                         h_flex()
                                             .p_2()
@@ -1587,7 +1726,6 @@ impl Render for ConnectModal {
                                                     ),
                                             ),
                                     )
-                                    // SSL / TLS Section
                                     .child(
                                         v_flex()
                                             .rounded(px(6.))
@@ -1747,7 +1885,6 @@ impl Render for ConnectModal {
                                                                     }),
                                                             )
                                                         })
-                                                        // CA cert picker
                                                         .child(
                                                             h_flex()
                                                                 .gap_1p5()
@@ -1777,7 +1914,6 @@ impl Render for ConnectModal {
                                                                         )),
                                                                 ),
                                                         )
-                                                        // Client cert picker
                                                         .child(
                                                             h_flex()
                                                                 .gap_1p5()
@@ -1809,7 +1945,6 @@ impl Render for ConnectModal {
                                                                         )),
                                                                 ),
                                                         )
-                                                        // Client key picker + key passphrase
                                                         .child(
                                                             h_flex()
                                                                 .gap_1p5()
@@ -1849,7 +1984,6 @@ impl Render for ConnectModal {
                                                 )
                                             }),
                                     )
-                                    // SSH Tunnel Section
                                     .child(
                                         v_flex()
                                             .rounded(px(6.))
@@ -2075,26 +2209,38 @@ impl Render for ConnectModal {
                                                 )
                                             }),
                                     )
-                                    // Test Connection Feedback / Validation Error
                                     .when_some(self.test_result.clone(), |body, res| match res {
-                                        Ok(ok) => body.child(
-                                            h_flex()
-                                                .px_3()
-                                                .py_2()
-                                                .rounded(px(6.))
-                                                .bg(palette.success_bg)
-                                                .text_color(palette.success_fg)
-                                                .text_xs()
-                                                .justify_between()
-                                                .child(tr_fmt!("연결 성공 · {} ({} ms)", "Connected · {} ({} ms)",
-                                                    ok.server_version, ok.elapsed_ms
-                                                ))
-                                                .child(format!(
-                                                    "{}{}",
-                                                    if ok.tls_active { "TLS " } else { "" },
-                                                    if ok.ssh_active { "SSH" } else { "" }
-                                                )),
-                                        ),
+                                        Ok(ok) => {
+                                            let version_text = format_server_version(
+                                                ok.engine,
+                                                &ok.server_version,
+                                            )
+                                            .unwrap_or_else(|| {
+                                                tr!("버전 확인 불가", "Version unavailable")
+                                                    .to_owned()
+                                            });
+                                            body.child(
+                                                h_flex()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(6.))
+                                                    .bg(palette.success_bg)
+                                                    .text_color(palette.success_fg)
+                                                    .text_xs()
+                                                    .justify_between()
+                                                    .child(tr_fmt!(
+                                                        "연결 성공 · {} ({} ms)",
+                                                        "Connected · {} ({} ms)",
+                                                        version_text,
+                                                        ok.elapsed_ms
+                                                    ))
+                                                    .child(format!(
+                                                        "{}{}",
+                                                        if ok.tls_active { "TLS " } else { "" },
+                                                        if ok.ssh_active { "SSH" } else { "" }
+                                                    )),
+                                            )
+                                        }
                                         Err(msg) => body.child(
                                             div()
                                                 .px_3()
@@ -2120,7 +2266,6 @@ impl Render for ConnectModal {
                                     }),
                             ),
                     )
-                    // Footer buttons
                     .child(
                         h_flex()
                             .px_4()
@@ -2203,5 +2348,41 @@ impl Render for ConnectModal {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectModal;
+    use crate::backend::DbGateBackend;
+    use crate::backend::mock::MockBackend;
+    use gpui::EntityInputHandler as _;
+    use std::sync::Arc;
+
+    #[gpui::test]
+    fn has_active_ime_composition_detects_preedit_on_modal_inputs(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+        let (modal, vcx) = cx.add_window_view(|window, cx| {
+            ConnectModal::new(backend, Vec::new(), None, window, cx)
+        });
+
+        assert!(!vcx.update(|window, cx| modal.update(cx, |m, cx| m.has_active_ime_composition(window, cx))));
+
+        vcx.update(|window, cx| {
+            let input = modal.read(cx).name_input.clone();
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+            });
+        });
+        assert!(vcx.update(|window, cx| modal.update(cx, |m, cx| m.has_active_ime_composition(window, cx))));
+
+        vcx.update(|window, cx| {
+            let input = modal.read(cx).name_input.clone();
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "한", window, cx);
+            });
+        });
+        assert!(!vcx.update(|window, cx| modal.update(cx, |m, cx| m.has_active_ime_composition(window, cx))));
     }
 }

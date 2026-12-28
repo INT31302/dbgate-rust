@@ -1,8 +1,3 @@
-//! Pure-Rust tabular export formatting (CSV, TSV, JSON, SQL INSERT, Markdown) and filename helpers.
-//!
-//! Disambiguates duplicate or empty column names in `INSERT INTO` column lists (e.g. from
-//! ad-hoc `JOIN` queries returning multiple `"id"` columns).
-
 use crate::error::CommandError;
 use crate::postgres::{PgTableDataResponse, QueryResult};
 use crate::service::write_utf8_text_file;
@@ -11,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-/// Supported tabular export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
@@ -44,7 +38,6 @@ impl ExportFormat {
     }
 }
 
-/// Target metadata and column type hints for SQL `INSERT` generation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlInsertOptions {
@@ -60,9 +53,6 @@ pub struct SqlInsertOptions {
     pub identity_columns: Vec<String>,
 }
 
-/// Tri-state cell representation for tabular exports that must distinguish an explicit
-/// string value, SQL `NULL`, and SQL `DEFAULT` (for example, staged table inserts or
-/// `GENERATED ALWAYS AS IDENTITY` columns).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SqlExportCell {
     Value(String),
@@ -80,9 +70,6 @@ fn sql_insert_column_indices(table: &PgTableDataResponse) -> Vec<usize> {
 }
 
 impl SqlInsertOptions {
-    /// Builds `SqlInsertOptions` directly from a `PgTableDataResponse` (schema, table,
-    /// non-generated PG type names, non-generated identity column names, and
-    /// `OVERRIDING SYSTEM VALUE` when any non-generated identity column is included).
     pub fn from_pg_table(table: &PgTableDataResponse) -> Self {
         let kept = sql_insert_column_indices(table);
         let column_types = kept
@@ -105,7 +92,6 @@ impl SqlInsertOptions {
     }
 }
 
-/// Quotes a PostgreSQL SQL identifier with double quotes, doubling embedded `"` characters.
 pub fn quote_sql_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
@@ -180,7 +166,6 @@ fn is_pg_boolean_base_type(base: &str) -> bool {
     matches!(base, "bool" | "boolean")
 }
 
-/// Matches JS `NUMERIC_LITERAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/`.
 fn is_valid_sql_numeric_literal(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -194,7 +179,6 @@ fn is_valid_sql_numeric_literal(s: &str) -> bool {
         }
     }
 
-    // Integer part: `0` or `[1-9]\d*`
     match bytes[i] {
         b'0' => {
             i += 1;
@@ -208,7 +192,6 @@ fn is_valid_sql_numeric_literal(s: &str) -> bool {
         _ => return false,
     }
 
-    // Optional fractional part: `\.\d+`
     if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
         let frac_start = i;
@@ -220,7 +203,6 @@ fn is_valid_sql_numeric_literal(s: &str) -> bool {
         }
     }
 
-    // Optional exponent part: `[eE][+-]?\d+`
     if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
         i += 1;
         if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
@@ -238,8 +220,6 @@ fn is_valid_sql_numeric_literal(s: &str) -> bool {
     i == bytes.len()
 }
 
-/// Disambiguates duplicate and empty column names (`["id", "id"]` -> `["id", "id_2"]`,
-/// `[""]` -> `["col_1"]`), avoiding collisions with already-present names.
 pub fn disambiguate_columns(columns: &[String]) -> Vec<String> {
     let mut used = HashSet::with_capacity(columns.len());
     let mut counts: HashMap<String, usize> = HashMap::with_capacity(columns.len());
@@ -289,7 +269,6 @@ fn push_escaped_csv_cell(out: &mut String, value: Option<&str>) {
     }
 }
 
-/// Formats tabular string/NULL rows as RFC 4180 CSV (`\r\n` line endings).
 pub fn format_csv(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
     if columns.is_empty() && rows.is_empty() {
         return String::new();
@@ -341,7 +320,6 @@ fn json_value_to_opt_string(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Formats tabular `serde_json::Value` rows as RFC 4180 CSV (`\r\n` line endings).
 pub fn format_csv_values(columns: &[String], rows: &[Vec<serde_json::Value>]) -> String {
     let string_rows: Vec<Vec<Option<String>>> = rows
         .iter()
@@ -369,7 +347,6 @@ fn push_escaped_tsv_cell(out: &mut String, value: Option<&str>) {
     }
 }
 
-/// Formats a single row as TSV, flattening tabs and CR/LF newlines to spaces.
 pub fn format_row_tsv(row: &[Option<String>]) -> String {
     let mut out = String::new();
     for (idx, cell) in row.iter().enumerate() {
@@ -381,7 +358,6 @@ pub fn format_row_tsv(row: &[Option<String>]) -> String {
     out
 }
 
-/// Formats tabular rows as TSV (`\n` line endings), flattening tabs and newlines to spaces.
 pub fn format_tsv(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
     if columns.is_empty() && rows.is_empty() {
         return String::new();
@@ -453,8 +429,6 @@ impl Serialize for OrderedJsonValueRow<'_> {
     }
 }
 
-/// Formats a single row as a pretty-printed JSON object, disambiguating duplicate columns
-/// and preserving original column order and `NULL` vs `""`.
 pub fn format_row_json(columns: &[String], row: &[Option<String>]) -> String {
     let keys = disambiguate_columns(columns);
     let obj = OrderedOptionRow {
@@ -464,8 +438,6 @@ pub fn format_row_json(columns: &[String], row: &[Option<String>]) -> String {
     serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_owned())
 }
 
-/// Formats tabular rows as a pretty-printed JSON array of objects, disambiguating duplicate
-/// columns and preserving exact column order and `NULL` vs `""`.
 pub fn format_json(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
     let keys = disambiguate_columns(columns);
     let objects: Vec<OrderedOptionRow<'_>> = rows
@@ -478,8 +450,6 @@ pub fn format_json(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
     serde_json::to_string_pretty(&objects).unwrap_or_else(|_| "[]".to_owned())
 }
 
-/// Formats tabular `serde_json::Value` rows as a pretty-printed JSON array of objects,
-/// disambiguating duplicate columns and preserving exact column order and native JSON value types.
 pub fn format_json_values(columns: &[String], rows: &[Vec<serde_json::Value>]) -> String {
     let keys = disambiguate_columns(columns);
     let objects: Vec<OrderedJsonValueRow<'_>> = rows
@@ -620,10 +590,6 @@ fn parse_pg_radix_prefix(rest: &str) -> Option<(u64, &str)> {
     }
 }
 
-/// Parses the unsigned body after a PostgreSQL 16 radix prefix (`0x`/`0o`/`0b`).
-///
-/// Allows a single `_` right after the prefix (`0x_1`) or between digits (`0x1_a_f`),
-/// and rejects empty bodies, trailing `_`, adjacent `__`, out-of-radix digits, and `u64` overflow.
 fn parse_pg_radix_magnitude(body: &str, radix: u64) -> Option<u64> {
     let bytes = body.as_bytes();
     if bytes.is_empty() {
@@ -659,10 +625,6 @@ fn parse_pg_radix_magnitude(body: &str, radix: u64) -> Option<u64> {
     Some(mag)
 }
 
-/// Validates a PostgreSQL 16 decimal digit group with optional `_` separators and strips `_`.
-///
-/// Allows ASCII digits `0-9` with single `_` separators strictly between digits (never leading,
-/// trailing, or adjacent `__`).
 fn strip_pg_decimal_underscores(part: &str) -> Option<Vec<u8>> {
     let bytes = part.as_bytes();
     if bytes.is_empty() {
@@ -689,11 +651,6 @@ fn strip_pg_decimal_underscores(part: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Parses an exact SQL integer (including PostgreSQL 16 `0x`/`0o`/`0b` radix literals and `_`
-/// digit separators), zero-fraction decimal, or scientific-notation numeric literal (e.g. `"1"`,
-/// `"-2"`, `"+5"`, `"0x_1_a"`, `"0o7_7"`, `"0b1_010"`, `"1_000"`, `"1.0"`, `"-2.00"`, `"1."`,
-/// `"1e0"`, `"1.5e2"`, `"100e-2"`) into an `i64`. Rejects non-integer fractions, malformed
-/// literals, misplaced underscores, and out-of-`i64` overflow.
 fn parse_sql_integer_literal(raw: &str) -> Option<i64> {
     let s = trim_pg_ascii_whitespace(raw);
     let bytes = s.as_bytes();
@@ -878,14 +835,6 @@ fn matching_identity_columns<'a>(
         .collect()
 }
 
-/// Formats tabular rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements.
-///
-/// Duplicate and empty column names (e.g. from JOIN queries) are disambiguated via
-/// [`disambiguate_columns`] so emitted SQL never repeats a column name.
-/// When `options.identity_columns` contains included identity columns with explicit values, emits
-/// a direction-aware, bounds-safe trailing `SELECT setval(...)` statement per identity column so
-/// subsequent auto-generated inserts advance past restored explicit values without collisions or
-/// out-of-bounds sequence errors.
 pub fn format_sql_insert(
     columns: &[String],
     rows: &[Vec<Option<String>>],
@@ -939,15 +888,6 @@ pub fn format_sql_insert(
     stmts.join("\n")
 }
 
-/// Formats tri-state [`SqlExportCell`] rows as PostgreSQL `INSERT INTO ... VALUES (...);`
-/// statements, preserving the distinction between literal values, `NULL`, and unquoted `DEFAULT`.
-///
-/// When `options.identity_columns` matches included columns and at least one row supplies an
-/// explicit identity value, emits rows with no identity `DEFAULT` first (in relative order)
-/// followed by rows with one or more identity `DEFAULT` cells (in relative order), synchronizing
-/// each identity sequence that has explicit values before every `DEFAULT` cell and once after all
-/// rows (including later explicit values on cross-mixed multi-identity rows) so generated keys
-/// never collide with restored explicit IDs.
 pub fn format_sql_insert_cells(
     columns: &[String],
     rows: &[Vec<SqlExportCell>],
@@ -1054,8 +994,6 @@ pub fn format_sql_insert_cells(
     stmts.join("\n")
 }
 
-/// Formats tabular `serde_json::Value` rows as PostgreSQL `INSERT INTO ... VALUES (...);` statements,
-/// with duplicate column disambiguation.
 pub fn format_sql_insert_values(
     columns: &[String],
     rows: &[Vec<serde_json::Value>],
@@ -1130,8 +1068,6 @@ fn push_escaped_markdown_cell(out: &mut String, value: Option<&str>) {
     }
 }
 
-/// Formats tabular rows as a GitHub-Flavored Markdown table, escaping `|`, converting
-/// newlines to `<br>`, and rendering `None` as `NULL`.
 pub fn format_markdown(columns: &[String], rows: &[Vec<Option<String>>]) -> String {
     if columns.is_empty() {
         return String::new();
@@ -1167,8 +1103,6 @@ pub fn format_markdown(columns: &[String], rows: &[Vec<Option<String>>]) -> Stri
     lines.join("\n")
 }
 
-/// Builds a filesystem-safe export filename from `base_name` and `extension`, preserving
-/// Unicode/Korean characters while collapsing invalid path/punctuation runs into `_`.
 pub fn build_export_filename(base_name: &str, extension: &str) -> String {
     let trimmed = base_name.trim();
     let mut collapsed = String::with_capacity(trimmed.len());
@@ -1204,7 +1138,6 @@ pub fn build_export_filename(base_name: &str, extension: &str) -> String {
     format!("{stem}.{ext}")
 }
 
-/// Formats tabular rows according to `ExportFormat`.
 pub fn export_rows(
     columns: &[String],
     rows: &[Vec<Option<String>>],
@@ -1223,7 +1156,6 @@ pub fn export_rows(
     }
 }
 
-/// Exports a [`QueryResult`] into the requested [`ExportFormat`].
 pub fn export_query_result(
     result: &QueryResult,
     format: ExportFormat,
@@ -1232,14 +1164,6 @@ pub fn export_query_result(
     export_rows(&result.columns, &result.rows, format, sql_options)
 }
 
-/// Exports a [`PgTableDataResponse`] into the requested [`ExportFormat`].
-///
-/// For [`ExportFormat::SqlInsert`], excludes PostgreSQL `GENERATED` columns (while preserving exact
-/// alignment across column names, PostgreSQL type hints, and row cells) and emits
-/// `OVERRIDING SYSTEM VALUE` when identity columns are present so exported statements restore
-/// cleanly into an identical empty table. When every column is generated and rows exist, emits one
-/// `INSERT INTO ... DEFAULT VALUES;` statement per row so row count is preserved on restore.
-/// Display formats (CSV, TSV, JSON, Markdown) retain all columns.
 pub fn export_pg_table_data(table: &PgTableDataResponse, format: ExportFormat) -> String {
     if format == ExportFormat::SqlInsert {
         let kept = sql_insert_column_indices(table);
@@ -1273,17 +1197,6 @@ pub fn export_pg_table_data(table: &PgTableDataResponse, format: ExportFormat) -
     export_rows(&columns, &rows, format, None)
 }
 
-/// Exports tri-state [`SqlExportCell`] rows against a [`PgTableDataResponse`] schema into the
-/// requested [`ExportFormat`].
-///
-/// For [`ExportFormat::SqlInsert`], excludes PostgreSQL `GENERATED` columns (projecting column
-/// names, type hints, and row cells by the same kept indices), emits `OVERRIDING SYSTEM VALUE`
-/// when kept columns include an identity column, and renders [`SqlExportCell::Default`] as
-/// unquoted `DEFAULT`. For all-generated tables with non-empty rows, emits one
-/// `INSERT INTO ... DEFAULT VALUES;` statement per row.
-///
-/// Display formats (CSV, TSV, JSON, Markdown) retain all columns and map `Value(s) -> Some(s)`
-/// and `Null` / `Default` -> `None`.
 pub fn export_pg_table_cells(
     table: &PgTableDataResponse,
     rows: &[Vec<SqlExportCell>],
@@ -1330,7 +1243,6 @@ pub fn export_pg_table_cells(
     export_rows(&columns, &opt_rows, format, None)
 }
 
-/// Formats tabular rows and writes UTF-8 text to `path` via [`write_utf8_text_file`].
 pub async fn export_rows_to_file(
     path: PathBuf,
     columns: &[String],
@@ -1342,7 +1254,6 @@ pub async fn export_rows_to_file(
     write_utf8_text_file(path, content).await
 }
 
-/// Formats a [`QueryResult`] and writes UTF-8 text to `path` via [`write_utf8_text_file`].
 pub async fn export_query_result_to_file(
     path: PathBuf,
     result: &QueryResult,
@@ -1353,7 +1264,6 @@ pub async fn export_query_result_to_file(
     write_utf8_text_file(path, content).await
 }
 
-/// Formats a [`PgTableDataResponse`] and writes UTF-8 text to `path` via [`write_utf8_text_file`].
 pub async fn export_pg_table_data_to_file(
     path: PathBuf,
     table: &PgTableDataResponse,
@@ -1416,7 +1326,6 @@ mod tests {
             .join("\r\n")
         );
 
-        // CR-only cells are also RFC 4180 quoted
         let cr_csv = format_csv(&cols(&["note"]), &[row(&[Some("a\rb")])]);
         assert_eq!(cr_csv, "note\r\n\"a\rb\"");
     }
@@ -1458,7 +1367,6 @@ mod tests {
             &cols(&["id", "id", "이름"]),
             &row(&[Some("1"), Some("2"), Some("홍길동")]),
         );
-        // Verify key order is preserved (not sorted alphabetically)
         let id_pos = row_json.find("\"id\"").unwrap();
         let id2_pos = row_json.find("\"id_2\"").unwrap();
         let kr_pos = row_json.find("\"이름\"").unwrap();
@@ -1487,7 +1395,6 @@ mod tests {
         );
         assert_eq!(format_json(&cols(&["a"]), &[]), "[]");
 
-        // Native serde_json::Value rows
         let typed = format_json_values(
             &cols(&["id", "id", "flag"]),
             &[vec![
@@ -1573,7 +1480,6 @@ mod tests {
             "INSERT INTO \"public\".\"order items\" (\"id\", \"big_id\", \"price\", \"active\", \"tags\", \"label\") VALUES (1, 42, 'Infinity', TRUE, NULL, '''; DROP TABLE users; --');"
         );
 
-        // Non-integer numeric column still quotes leading-zero non-canonical strings safely
         assert_eq!(
             format_sql_insert(
                 &cols(&["price"]),
@@ -1589,7 +1495,6 @@ mod tests {
             "INSERT INTO \"public\".\"prices\" (\"price\") VALUES ('01');"
         );
 
-        // Default target table & double-quote identifier escaping
         assert_eq!(
             format_sql_insert(
                 &cols(&["x"]),
@@ -1613,7 +1518,6 @@ mod tests {
             "INSERT INTO \"my\"\"tbl\" (\"x\") VALUES ('1');"
         );
 
-        // F-06 FIX: duplicate JOIN columns & empty column names are disambiguated in SQL INSERT
         let join_sql = format_sql_insert(
             &cols(&["id", "name", "id", ""]),
             &[row(&[Some("1"), Some("홍길동"), Some("99"), Some("note")])],
@@ -1630,7 +1534,6 @@ mod tests {
             "INSERT INTO \"query_result\" (\"id\", \"name\", \"id_2\", \"col_4\") VALUES (1, '홍길동', 99, 'note');"
         );
 
-        // Value-typed SQL INSERT also disambiguates duplicate columns
         let val_sql = format_sql_insert_values(
             &cols(&["id", "id", "ok"]),
             &[vec![
@@ -1673,7 +1576,6 @@ mod tests {
         assert_eq!(build_export_filename("   ...   ", ""), "export.txt");
         assert_eq!(build_export_filename("report", "..SQL"), "report.sql");
 
-        // Built filenames pass service::sanitize_export_file_name cleanly without modification
         let built = build_export_filename("주문/내역:*?\"<>|", "csv");
         assert_eq!(sanitize_export_file_name(&built), built);
     }
@@ -1797,7 +1699,6 @@ mod tests {
                 editable: !is_generated && !is_identity,
             };
 
-        // Mix generated columns in the middle and end alongside an identity column and typed cols
         let table = PgTableDataResponse {
             schema: "public".into(),
             name: "order items".into(),
@@ -1855,8 +1756,6 @@ mod tests {
         assert!(opts.overriding_system_value);
         assert_eq!(opts.identity_columns, cols(&["id"]));
 
-        // SQL INSERT excludes generated columns, keeps type/cell alignment, adds OVERRIDING SYSTEM VALUE,
-        // and appends sequence synchronization after explicit identity inserts.
         let sql = export_pg_table_data(&table, ExportFormat::SqlInsert);
         assert_eq!(
             sql,
@@ -1870,7 +1769,6 @@ mod tests {
         assert!(!sql.contains("upper_sku"));
         assert!(!sql.contains("summary"));
 
-        // Value-based SQL INSERT honors overriding_system_value too
         let val_sql = format_sql_insert_values(
             &cols(&["id", "sku"]),
             &[vec![serde_json::json!(10), serde_json::json!("sku-1")]],
@@ -1887,7 +1785,6 @@ mod tests {
             "INSERT INTO \"public\".\"items\" (\"id\", \"sku\") OVERRIDING SYSTEM VALUE VALUES (10, 'sku-1');"
         );
 
-        // Non-SQL display formats keep all generated columns intact
         let csv = export_pg_table_data(&table, ExportFormat::Csv);
         assert!(csv.starts_with("id,sku,upper_sku,amount,active,summary\r\n"));
         assert!(csv.contains("SKU-1"));
@@ -1902,14 +1799,12 @@ mod tests {
         let md = export_pg_table_data(&table, ExportFormat::Markdown);
         assert!(md.contains("| id | sku | upper_sku | amount | active | summary |"));
 
-        // Table without identity columns omits OVERRIDING SYSTEM VALUE
         let mut no_identity_table = table.clone();
         no_identity_table.columns[0].is_identity = false;
         let sql_no_identity = export_pg_table_data(&no_identity_table, ExportFormat::SqlInsert);
         assert!(!sql_no_identity.contains("OVERRIDING SYSTEM VALUE"));
         assert!(!sql_no_identity.contains("upper_sku"));
 
-        // Table where every column is generated emits one DEFAULT VALUES statement per row
         let mut all_generated = table.clone();
         for col in &mut all_generated.columns {
             col.is_generated = true;
@@ -1923,11 +1818,9 @@ mod tests {
             .join("\n")
         );
 
-        // All-generated table with zero rows returns empty SQL cleanly
         all_generated.rows.clear();
         assert_eq!(export_pg_table_data(&all_generated, ExportFormat::SqlInsert), "");
 
-        // Deserializing SqlInsertOptions without overridingSystemValue/identityColumns defaults safely
         let deserialized: SqlInsertOptions = serde_json::from_value(serde_json::json!({
             "schema": "public",
             "table": "items",
@@ -1966,7 +1859,6 @@ mod tests {
                     SqlExportCell::Value("42".into()),
                     SqlExportCell::Value("DEFAULT".into()),
                     SqlExportCell::Value("O'Hara 한글".into()),
-                    // Short row pads missing trailing cell as NULL
                 ],
             ],
             &SqlInsertOptions {
@@ -2056,7 +1948,6 @@ mod tests {
         );
         assert!(!sql.contains("upper_sku"));
 
-        // Non-SQL formats keep all columns and map Null/Default to empty/null
         let csv = export_pg_table_cells(&table, &tri_rows, ExportFormat::Csv);
         assert_eq!(
             csv,
@@ -2102,7 +1993,6 @@ mod tests {
             .join("\n")
         );
 
-        // All-generated table emits one DEFAULT VALUES statement per row
         let mut all_gen = table.clone();
         for col in &mut all_gen.columns {
             col.is_generated = true;
@@ -2133,7 +2023,6 @@ mod tests {
         let expected_setval = format_identity_setval_sql("\"public\".\"items\"", "id", &[]);
         let expected_setval = expected_setval.as_str();
 
-        // 1. Explicit id=1 followed by DEFAULT row -> explicit insert, pre-DEFAULT setval, DEFAULT insert, trailing setval
         let explicit_then_default = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2153,8 +2042,6 @@ mod tests {
             .join("\n")
         );
 
-        // 2. Mixed order: DEFAULT before explicit rows -> explicit rows emitted first in relative order,
-        //    followed by per-DEFAULT setval before each DEFAULT row and a trailing setval
         let mixed_order = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2179,7 +2066,6 @@ mod tests {
             .join("\n")
         );
 
-        // 3. Explicit-only rows -> trailing setval so subsequent auto-generated INSERTs do not collide
         let explicit_only_cells = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[vec![
@@ -2203,7 +2089,6 @@ mod tests {
         );
         assert_eq!(explicit_only_plain, explicit_only_cells);
 
-        // 4. All-DEFAULT rows -> no unnecessary setval emitted
         let all_default = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2222,7 +2107,6 @@ mod tests {
         );
         assert!(!all_default.contains("setval"));
 
-        // 5. Non-identity table -> row order preserved and no setval emitted
         let non_identity = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2247,7 +2131,6 @@ mod tests {
         );
         assert!(!non_identity.contains("setval"));
 
-        // 6. Special single and double quotes in schema, table, and identity column name
         let quoted_sql = format_sql_insert_cells(
             &cols(&["id'col\"1", "sku"]),
             &[
@@ -2277,7 +2160,6 @@ mod tests {
         assert!(quoted_setval.contains("pg_get_serial_sequence('\"o''brien\".\"a\"\"b''c\"', 'id''col\"1')"));
         assert!(quoted_setval.contains("FROM \"o'brien\".\"a\"\"b'c\" AS __dbgate_tbl"));
 
-        // 7. Table literally named "s" uses explicit non-colliding CTE/table aliases (__dbgate_seq / __dbgate_tbl)
         let table_s_sql = format_sql_insert_cells(
             &cols(&["id", "label"]),
             &[
@@ -2309,7 +2191,6 @@ mod tests {
             identity_columns: cols(&["id"]),
         };
 
-        // 1. Explicit id=0 + DEFAULT emits direction-aware lattice-filtered CTE setval before DEFAULT and at end
         let asc_zero = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2335,7 +2216,6 @@ mod tests {
         assert!(!asc_zero.contains("LEAST("));
         assert!(!asc_zero.contains("GREATEST("));
 
-        // 2. Descending explicit -1, -2 + DEFAULT uses MIN tail branch and negative ordering
         let desc_rows = format_sql_insert_cells(
             &cols(&["id", "sku"]),
             &[
@@ -2359,7 +2239,6 @@ mod tests {
         assert!(desc_rows.contains("CASE WHEN __dbgate_seq.seqincrement > 0 THEN MAX(__dbgate_occ.x) ELSE MIN(__dbgate_occ.x) END AS tail_val"));
         assert!(desc_rows.contains("__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqstart"));
 
-        // 3. Multi-identity (a, b): (1, 1) + (DEFAULT, 2) -> sync a before row 2, trailing sync a and b
         let multi_opts = SqlInsertOptions {
             schema: Some("public".into()),
             table: Some("dual".into()),
@@ -2395,8 +2274,6 @@ mod tests {
             .join("\n")
         );
 
-        // 4. Cross-mixed multi-identity (a, b): (DEFAULT, 1) + (1, DEFAULT)
-        //    -> pre-sync a with later explicit values &[1], insert (DEFAULT, 1), sync b, insert (1, DEFAULT), trailing sync a and b
         let cross_mixed = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
             &[
@@ -2435,15 +2312,12 @@ mod tests {
             "__dbgate_seq.seqcycle AND __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) = 0"
         ));
 
-        // 5. Table-rename string replacement updates both FROM target and pg_get_serial_sequence target
         let renamed = cross_mixed.replace("\"public\".\"dual\"", "\"public\".\"dual_dst\"");
         assert!(!renamed.contains("\"public\".\"dual\""));
         assert!(renamed.contains("FROM \"public\".\"dual_dst\" AS __dbgate_tbl"));
         assert!(renamed.contains("pg_get_serial_sequence('\"public\".\"dual_dst\"', 'a')"));
         assert!(renamed.contains("pg_get_serial_sequence('\"public\".\"dual_dst\"', 'b')"));
 
-        // 6. Multi-identity where column `a` has ONLY DEFAULTs while `b` has explicit values:
-        //    no spurious setval is emitted for `a`; only `b` is synchronized.
         let one_col_default_only = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
             &[
@@ -2504,7 +2378,6 @@ mod tests {
         assert_eq!(parse_sql_integer_literal("-9223372036854775808.0e0"), Some(i64::MIN));
         assert_eq!(parse_sql_integer_literal("1e18"), Some(1_000_000_000_000_000_000));
 
-        // PostgreSQL 16 non-decimal radix literals (0x/0o/0b) and underscore digit separators
         assert_eq!(parse_sql_integer_literal("0x1"), Some(1));
         assert_eq!(parse_sql_integer_literal("+0X_1_a"), Some(26));
         assert_eq!(parse_sql_integer_literal("0x1_a_f"), Some(431));
@@ -2582,7 +2455,6 @@ mod tests {
         assert_eq!(parse_sql_integer_literal("\t0x1\n"), Some(1));
         assert_eq!(parse_sql_integer_literal("\x0b0o7\x0c"), Some(7));
 
-        // Rejects non-integer fractions, malformed literals, misplaced underscores, and i64 overflow
         for bad in [
             "",
             "   ",
@@ -2608,7 +2480,6 @@ mod tests {
             "1e19",
             "1e999999999999999999999",
             "1e-999999999999999999999",
-            // Malformed radix literals and radix overflow
             "0x",
             "0X",
             "0x_",
@@ -2637,7 +2508,6 @@ mod tests {
             "0x1_0000_0000_0000_0000",
             "0o1000000000000000000000",
             "0b1000000000000000000000000000000000000000000000000000000000000000",
-            // Misplaced decimal / scientific underscores and non-ASCII whitespace
             "_",
             "_1",
             "+_1",
@@ -2679,7 +2549,6 @@ mod tests {
             identity_columns: cols(&["id"]),
         };
 
-        // 1. Bounded ascending (1..10): explicit 11 only, and explicit 3 + 11, emit in-range BETWEEN filter without clamping
         let asc_oob_only = format_sql_insert_cells(
             &cols(&["id", "label"]),
             &[
@@ -2720,7 +2589,6 @@ mod tests {
             .join("\n")
         );
 
-        // 2. Bounded descending (-10..-1): explicit -11 only, and explicit -2 + -11, emit in-range filter
         let desc_oob_only = format_sql_insert_cells(
             &cols(&["id", "label"]),
             &[
@@ -2740,7 +2608,6 @@ mod tests {
             .join("\n")
         );
 
-        // 3. Cross-mixed multi-identity with out-of-range + in-range later explicit values passes sorted, deduped VALUES
         let multi_opts = SqlInsertOptions {
             schema: Some("public".into()),
             table: Some("dual".into()),
@@ -2803,8 +2670,6 @@ mod tests {
             "UNION ALL SELECT __dbgate_b.x FROM (VALUES ((-11)::bigint), ((-2)::bigint)) AS __dbgate_b(x) WHERE ((__dbgate_seq.seqincrement > 0 AND ((__dbgate_b.x BETWEEN __dbgate_seq.seqstart AND __dbgate_seq.seqmax"
         ));
 
-        // 4. Exact integral numeric and PG 16 radix/underscore literals canonicalize consistently
-        //    in INSERT VALUES and later_explicit_values
         for (literal, expected_val) in [
             ("1.0", 1i64),
             ("1.", 1i64),
@@ -2855,7 +2720,6 @@ mod tests {
             );
         }
 
-        // Malformed PG 16 radix/underscore literals are quoted and omitted from later_explicit_values
         for bad in ["0x1_", "1__0", "0o8", "0b2", "_1", "0x_"] {
             let sql = format_sql_insert_cells(
                 &cols(&["a", "b", "label"]),
@@ -2890,8 +2754,6 @@ mod tests {
             );
         }
 
-        // 5. Integral numeric literal canonicalization applies to integer types (all PG integer aliases),
-        //    identity columns even without column_types, and format_sql_insert, while keeping text columns quoted
         let typed_int_sql = format_sql_insert(
             &cols(&["c_int2", "c_int4", "c_int8", "c_serial", "c_text"]),
             &[row(&[
@@ -2937,8 +2799,6 @@ mod tests {
             .join("\n")
         );
 
-        // 6. PG 16 radix and underscore literals in format_sql_insert and format_sql_insert_values
-        //    canonicalize on integer/identity columns while staying quoted on text columns
         let pg16_typed_sql = format_sql_insert(
             &cols(&["c_hex", "c_oct", "c_bin", "c_dec", "c_bad", "c_text"]),
             &[row(&[
@@ -2987,8 +2847,6 @@ mod tests {
             .join("\n")
         );
 
-        // 7. Multi-row cross-mixed batch with mixed PG 16 radix/underscore literals reserves every
-        //    later explicit value and emits canonical decimal values in INSERT statements
         let multi_radix_batch = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
             &[
@@ -3058,10 +2916,6 @@ mod tests {
 
     #[test]
     fn format_sql_quotes_non_integer_numeric_literals_on_integer_and_identity_columns() {
-        // String values on integer and identity columns: fractional values like "1.2" must be quoted
-        // so PostgreSQL rejects them with 22P02 instead of silently rounding to integer 1,
-        // while exact integer-valued literals ("1.0", "1.", ".5e1", "+1.0") canonicalize to integers
-        // and numeric/float8 columns keep unquoted "1.2".
         let typed_sql = format_sql_insert(
             &cols(&[
                 "c_int",
@@ -3105,7 +2959,6 @@ mod tests {
             "INSERT INTO \"public\".\"typed_nums\" (\"c_int\", \"c_big\", \"c_exact_dec\", \"c_trailing_dot\", \"c_sci\", \"c_signed\", \"c_numeric\", \"c_float8\") VALUES ('1.2', '-2.5', 1, 1, 5, 1, 1.2, 1.2);"
         );
 
-        // Untyped identity column also quotes "1.2" while canonicalizing exact integers
         let identity_cells_sql = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
             &[
@@ -3141,8 +2994,6 @@ mod tests {
             .join("\n")
         );
 
-        // JSON numeric values on integer/identity columns quote fractional numbers (e.g. 1.2 -> '1.2')
-        // while keeping exact integer numbers unquoted and keeping numeric/float8 columns unquoted
         let json_sql = format_sql_insert_values(
             &cols(&["id", "c_int", "c_int_whole", "c_numeric", "c_float8"]),
             &[vec![
@@ -3179,24 +3030,17 @@ mod tests {
         assert!(sql_single.contains("__dbgate_tail AS ("));
         assert!(sql_single.contains("__dbgate_cands AS ("));
         assert!(sql_single.contains("__dbgate_pick AS ("));
-        // Ascending exact pre-wrap and post-wrap CYCLE lattice split (without dropping boundary values)
         assert!(sql_single.contains(
             "__dbgate_seq.seqincrement > 0 AND ((__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqstart AND __dbgate_seq.seqmax AND MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0) OR (__dbgate_seq.seqcycle AND __dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax AND MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqmin::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
         ));
-        // Descending exact pre-wrap and post-wrap CYCLE lattice split (without dropping boundary values)
         assert!(sql_single.contains(
             "__dbgate_seq.seqincrement < 0 AND ((__dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqstart AND MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0) OR (__dbgate_seq.seqcycle AND __dbgate_tbl.\"id\"::bigint BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax AND MOD(__dbgate_tbl.\"id\"::numeric - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
         ));
-        // Terminal values are retained in __dbgate_occ (never dropped by val + inc <= seqmax filter)
         assert!(!sql_single.contains("__dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric <= __dbgate_seq.seqmax::numeric"));
         assert!(!sql_single.contains("__dbgate_tbl.\"id\"::numeric + __dbgate_seq.seqincrement::numeric >= __dbgate_seq.seqmin::numeric"));
-        // Candidate priorities: prio 1 = tail + inc, prio 2 = seqstart (driven from __dbgate_seq),
-        // prio 3 = cycle wrap / occ + inc
         assert!(sql_single.contains(
             "SELECT 1 AS prio, (__dbgate_tail.tail_val::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE UNION ALL SELECT 2 AS prio, __dbgate_seq.seqstart::numeric AS g FROM __dbgate_seq UNION ALL SELECT 3 AS prio, (CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqmax END)::numeric AS g FROM __dbgate_seq WHERE __dbgate_seq.seqcycle UNION ALL SELECT 3 AS prio, (__dbgate_occ.x::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq CROSS JOIN __dbgate_occ"
         ));
-        // Exact single-slot selection (no multi-slot window scan), driven from __dbgate_seq so empty __dbgate_occ
-        // resets exhausted sequences to seqstart while exhausted tables fall back to tail_val with is_called = true
         assert!(sql_single.contains(
             "WHERE NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_eq WHERE __dbgate_eq.x::numeric = __dbgate_cands.g) ORDER BY __dbgate_cands.prio ASC, CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_cands.g ELSE -__dbgate_cands.g END ASC LIMIT 1"
         ));
@@ -3205,7 +3049,6 @@ mod tests {
         ));
         assert!(!sql_single.contains("DIV("));
 
-        // Batch VALUES branch preserves the exact lattice split predicate
         let sql_batch = format_identity_setval_sql("\"public\".\"stepped\"", "id", &[3, 10]);
         assert!(sql_batch.contains("FROM (VALUES (3::bigint), (10::bigint)) AS __dbgate_b(x) WHERE "));
         assert!(sql_batch.contains(
@@ -3215,7 +3058,6 @@ mod tests {
             "__dbgate_seq.seqincrement < 0 AND ((__dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqstart AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqstart::numeric, __dbgate_seq.seqincrement::numeric) = 0) OR (__dbgate_seq.seqcycle AND __dbgate_b.x BETWEEN __dbgate_seq.seqmin AND __dbgate_seq.seqmax AND MOD(__dbgate_b.x::numeric - __dbgate_seq.seqmax::numeric, __dbgate_seq.seqincrement::numeric) = 0))"
         ));
 
-        // format_sql_insert_cells emits setval before EVERY DEFAULT row AND a trailing setval
         let two_defaults_sql = format_sql_insert_cells(
             &cols(&["id", "label"]),
             &[
@@ -3244,8 +3086,6 @@ mod tests {
             .join("\n")
         );
 
-        // Multi-identity consecutive DEFAULT run before later explicit value emits setval before EACH DEFAULT
-        // with the remaining later explicit values, plus trailing setval for both identity columns
         let multi_run_sql = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
             &[
@@ -3287,5 +3127,18 @@ mod tests {
             ]
             .join("\n")
         );
+    }
+
+    #[test]
+    fn sql_numeric_literal_rejects_leading_zeros_plus_sign_and_incomplete_forms() {
+        for valid in ["0", "-0", "42", "-123.45", "0.5", "1e10", "-2.5E-3", "9e+0"] {
+            assert!(is_valid_sql_numeric_literal(valid), "{valid}");
+        }
+        for invalid in [
+            "", "+", "-", "+1", "01", "-01", "1.", ".5", "1e", "1e+", "1e-", "1.2.3", "NaN",
+            "Infinity", "1_000", " 1", "1 ",
+        ] {
+            assert!(!is_valid_sql_numeric_literal(invalid), "{invalid}");
+        }
     }
 }

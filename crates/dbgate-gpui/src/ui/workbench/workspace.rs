@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Deliberately exclude SQL, editor text, endpoints and credentials.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Workspace {
@@ -135,5 +134,14 @@ fn workspace_roundtrip_contains_only_saved_references() {
     state.write(&p).unwrap();
     let data = std::fs::read(&p).unwrap();
     std::fs::remove_file(&p).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["active", "connections", "english", "font_delta", "recent"]);
     assert_eq!(serde_json::from_slice::<Workspace>(&data).unwrap(), state);
 }

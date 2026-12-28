@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use zeroize::{Zeroize, Zeroizing};
 
-// Stable storage identifier. Changing it would orphan existing credentials and vault keys.
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "org.dbgate.tauri";
 pub const VAULT_FILE_NAME: &str = "secrets.enc";
 const MASTER_KEY_ACCOUNT_DEFAULT: &str = "master-key-v1";
@@ -26,11 +25,11 @@ const VAULT_MAGIC: [u8; 8] = *b"DBGVLT1\0";
 const VAULT_FORMAT_VERSION: u16 = 1;
 const VAULT_ALG_AES_256_GCM: u8 = 1;
 const VAULT_PAYLOAD_VERSION: u32 = 1;
-const VAULT_AAD_LEN: usize = 64; // magic(8) + ver(2) + alg(1) + rsv(1) + vault_id(16) + key_id(16) + gen(8) + nonce(12)
+const VAULT_AAD_LEN: usize = 64;
 const VAULT_TAG_LEN: usize = 16;
-const VAULT_HEADER_LEN: usize = VAULT_AAD_LEN + VAULT_TAG_LEN; // 80 bytes
+const VAULT_HEADER_LEN: usize = VAULT_AAD_LEN + VAULT_TAG_LEN;
 const MAX_VAULT_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_GENERATIONS_PER_KEY: u64 = 1u64 << 32; // NIST SP 800-38D limit for random 96-bit nonces
+const MAX_GENERATIONS_PER_KEY: u64 = 1u64 << 32;
 
 const STORE_LOCK_FILE: &str = ".store.lock";
 const COMMIT_TX_FILE: &str = ".commit-tx.json";
@@ -227,8 +226,6 @@ pub trait KeychainBackend: Send + Sync {
         account: &str,
     ) -> Result<Zeroizing<Vec<u8>>, KeychainError>;
 
-    /// Create-only Keychain insert. MUST fail with `DuplicateItem` if an entry already exists
-    /// and MUST NEVER silently overwrite an existing secret.
     fn create_secret_only(
         &self,
         service: &str,
@@ -236,8 +233,6 @@ pub trait KeychainBackend: Send + Sync {
         secret: &[u8],
     ) -> Result<(), KeychainError>;
 
-    /// Delete a Keychain entry and verify that deletion actually succeeded.
-    /// Returns `Ok(())` if deleted or already absent (`NoEntry`).
     fn delete_secret(&self, service: &str, account: &str) -> Result<(), KeychainError>;
 }
 
@@ -371,7 +366,6 @@ mod macos_keychain {
             if status != ERR_SEC_SUCCESS && status != ERR_SEC_ITEM_NOT_FOUND {
                 return Err(map_os_status(status));
             }
-            // Verify deletion actually removed the item rather than silently succeeding.
             match find_generic_item_ref(&kc, service, account) {
                 Err(KeychainError::NoEntry) => Ok(()),
                 Ok(_) => Err(KeychainError::Other(
@@ -629,8 +623,6 @@ fn sync_dir(dir: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// Cross-process exclusive file lock guarding read-modify-write and commit recovery
-/// on `connections.json` and `secrets.enc`.
 pub struct ProcessFileLock {
     #[cfg(unix)]
     file: File,
@@ -765,13 +757,10 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), CommandError> 
     })
 }
 
-/// Checks if a 2-file commit marker exists without taking the lock (fast path for pure reads).
 pub fn has_pending_commit(dir: &Path) -> bool {
     fs::symlink_metadata(dir.join(COMMIT_TX_FILE)).is_ok()
 }
 
-/// Replays a committed 2-file transaction after crash, or cleans up uncommitted staged files.
-/// Caller MUST hold `ProcessFileLock` for `dir`.
 pub fn recover_pending_commit(dir: &Path, profiles_file_name: &str) -> Result<(), CommandError> {
     let tx_path = dir.join(COMMIT_TX_FILE);
     let next_secrets = dir.join(NEXT_SECRETS_FILE);
@@ -825,7 +814,6 @@ pub fn recover_pending_commit(dir: &Path, profiles_file_name: &str) -> Result<()
             let _ = sync_dir(dir);
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Crash happened before commit point: discard any uncommitted staged files.
             let _ = fs::remove_file(&next_secrets);
             let _ = fs::remove_file(&next_profiles);
         }
@@ -839,10 +827,6 @@ pub fn recover_pending_commit(dir: &Path, profiles_file_name: &str) -> Result<()
     Ok(())
 }
 
-/// Atomically commits `connections.json` and/or `secrets.enc` using a redo-log marker.
-/// When `secrets_bytes` is provided, reads back the staged `.secrets.enc.next` file and verifies
-/// authenticated decryption against `verify_secrets` BEFORE creating the commit marker.
-/// Caller MUST hold `ProcessFileLock` for `dir`.
 pub fn commit_two_files(
     dir: &Path,
     profiles_file_name: &str,
@@ -936,7 +920,6 @@ pub fn commit_two_files(
         ));
     }
 
-    // Single atomic commit point passed; replay renames live files and deletes commit marker.
     recover_pending_commit(dir, profiles_file_name)
 }
 
@@ -1026,7 +1009,7 @@ pub fn encrypt_vault_bytes(
     aad[0..8].copy_from_slice(&VAULT_MAGIC);
     aad[8..10].copy_from_slice(&VAULT_FORMAT_VERSION.to_be_bytes());
     aad[10] = VAULT_ALG_AES_256_GCM;
-    aad[11] = 0; // reserved
+    aad[11] = 0;
     aad[12..28].copy_from_slice(&vault_id);
     aad[28..44].copy_from_slice(&key_id);
     aad[44..52].copy_from_slice(&generation.to_be_bytes());
@@ -1124,11 +1107,7 @@ pub fn decrypt_vault_bytes(
 pub struct VaultManager {
     backend: Arc<dyn KeychainBackend>,
     legacy_service_override: Option<String>,
-    /// Serializes Keychain IPC so concurrent workspace restores after an app update never stack
-    /// multiple simultaneous Keychain dialogs for the same master key before ACL approval lands.
     keychain_lock: Arc<StdMutex<Option<KeychainError>>>,
-    /// Bumped whenever a master-key lookup is canceled or denied; callers already queued behind
-    /// `keychain_lock` fail fast without re-prompting, while subsequent manual retries prompt normally.
     master_key_abort_epoch: Arc<AtomicU64>,
 }
 
@@ -1180,8 +1159,6 @@ impl VaultManager {
         format!("{}.vault", self.legacy_service_name())
     }
 
-    /// Prevents collisions when `DBGATE_TAURI_CONFIG_DIR` points to an alternate config directory
-    /// without overriding `DBGATE_TAURI_KEYCHAIN_SERVICE`.
     pub fn master_key_account(&self, config_dir: &Path) -> String {
         let has_service_override = self.legacy_service_override.is_some()
             || std::env::var("DBGATE_TAURI_KEYCHAIN_SERVICE")
@@ -1208,9 +1185,6 @@ impl VaultManager {
         parse_master_key(&raw)
     }
 
-    /// Reads the existing master key from Keychain, serialized across threads so concurrent
-    /// workspace restores only trigger a single Keychain approval prompt after app updates.
-    /// NEVER creates or overwrites a key.
     pub fn load_master_key(&self, config_dir: &Path) -> Result<Zeroizing<[u8; 32]>, VaultError> {
         let observed_epoch = self.master_key_abort_epoch.load(Ordering::SeqCst);
         let mut last_abort = self.keychain_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1235,12 +1209,6 @@ impl VaultManager {
         }
     }
 
-    /// Loads the existing master key, or creates one ONLY when safe:
-    /// - Keychain returned exact `NoEntry`, AND
-    /// - `secrets.enc` does NOT exist on disk, AND
-    /// - no profiles in `connections.json` claim to be migrated.
-    ///
-    /// Never overwrites an existing master key; verifies read-back after creation.
     pub fn ensure_master_key_for_write(
         &self,
         config_dir: &Path,
@@ -1281,7 +1249,6 @@ impl VaultManager {
                         Ok(verified)
                     }
                     Err(KeychainError::DuplicateItem) => {
-                        // Another process won the creation race: read back the winning key.
                         let existing = self.load_master_key_unlocked(config_dir)?;
                         *last_abort = None;
                         Ok(existing)
@@ -1338,5 +1305,98 @@ impl VaultManager {
         self.backend
             .delete_secret(&svc, &account)
             .map_err(VaultError::Keychain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct RaceCreateKeychain {
+        winning_encoded: Vec<u8>,
+        get_calls: AtomicUsize,
+    }
+
+    impl KeychainBackend for RaceCreateKeychain {
+        fn get_secret(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<Zeroizing<Vec<u8>>, KeychainError> {
+            let n = self.get_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(KeychainError::NoEntry)
+            } else {
+                Ok(Zeroizing::new(self.winning_encoded.clone()))
+            }
+        }
+
+        fn create_secret_only(
+            &self,
+            _service: &str,
+            _account: &str,
+            _secret: &[u8],
+        ) -> Result<(), KeychainError> {
+            Err(KeychainError::DuplicateItem)
+        }
+
+        fn delete_secret(&self, _service: &str, _account: &str) -> Result<(), KeychainError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vault_constants_preserve_keychain_service_and_header_layout() {
+        assert_eq!(DEFAULT_KEYCHAIN_SERVICE, "org.dbgate.tauri");
+        assert_eq!(VAULT_AAD_LEN, 64);
+        assert_eq!(VAULT_HEADER_LEN, 80);
+        assert_eq!(MAX_GENERATIONS_PER_KEY, 1u64 << 32);
+    }
+
+    #[test]
+    fn ensure_master_key_for_write_reads_existing_key_on_duplicate_item_race() {
+        let winning_key = [0x42u8; 32];
+        let encoded = encode_master_key(&winning_key);
+        let backend = Arc::new(RaceCreateKeychain {
+            winning_encoded: encoded.to_vec(),
+            get_calls: AtomicUsize::new(0),
+        });
+        let manager = VaultManager::with_backend(backend.clone(), "test.vault.race");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dbgate-vault-race-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let key = manager.ensure_master_key_for_write(&dir, false).unwrap();
+        assert_eq!(&key[..], &winning_key);
+        assert_eq!(backend.get_calls.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_pending_commit_and_recover_discard_uncommitted_staged_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dbgate-vault-recover-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let staged_secrets = dir.join(NEXT_SECRETS_FILE);
+        let staged_profiles = dir.join(".connections.json.next");
+        fs::write(&staged_secrets, b"partial-secrets").unwrap();
+        fs::write(&staged_profiles, b"partial-profiles").unwrap();
+
+        assert!(!has_pending_commit(&dir));
+        let _lock = ProcessFileLock::acquire(&dir).unwrap();
+        recover_pending_commit(&dir, "connections.json").unwrap();
+        assert!(!staged_secrets.exists());
+        assert!(!staged_profiles.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

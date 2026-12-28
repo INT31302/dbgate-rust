@@ -1,6 +1,3 @@
-//! Rust core for DbGate.rs (PostgreSQL, Redis, SSH tunneling, TLS/SSL,
-//! connection profiles + OS Keychain secrets, and the shared async session/service layer).
-
 pub mod error;
 pub mod export;
 pub mod pg_type_editor;
@@ -26,20 +23,21 @@ pub use export::{
 };
 pub use pg_type_editor::{
     apply_picker_value_to_pg_string, classify_pg_type, detect_pg_editor_kind, format_byte_size,
-    format_cell_display, format_pg_datetime_parts, format_tz_offset_minutes, get_utf8_byte_length,
-    is_long_or_multiline_text, is_pg_array_type, is_pg_temporal_kind, is_pg_text_column_type,
-    is_pg_time_with_tz, normalize_pg_boolean, normalize_pg_type_name, parse_pg_datetime_for_picker,
-    validate_and_format_json, validate_and_normalize_cell_str, validate_and_normalize_pg_cell,
-    validate_and_normalize_table_changes, validate_json, validate_pg_cell_value, CellDisplay,
-    CellValidationError, JsonValidationResult, PgEditorKind, PgTypeClass,
-    DEFAULT_CELL_DISPLAY_MAX_CHARS, DEFAULT_LONG_TEXT_THRESHOLD,
+    format_cell_display, format_pg_datetime_parts, format_tz_offset_minutes, generate_uuid_v7,
+    get_utf8_byte_length, is_long_or_multiline_text, is_pg_array_type, is_pg_temporal_kind,
+    is_pg_text_column_type, is_pg_time_with_tz, normalize_pg_boolean, normalize_pg_type_name,
+    parse_pg_datetime_for_picker, validate_and_format_json, validate_and_normalize_cell_str,
+    validate_and_normalize_pg_cell, validate_and_normalize_table_changes, validate_json,
+    validate_pg_cell_value, CellDisplay, CellValidationError, JsonValidationResult, PgEditorKind,
+    PgTypeClass, DEFAULT_CELL_DISPLAY_MAX_CHARS, DEFAULT_LONG_TEXT_THRESHOLD,
 };
 pub use postgres::{
-    ConnectionInfo, Database, PgApplyChangesResult, PgCellValue, PgColumnMeta, PgDataRow,
-    PgDdlResponse, PgDeleteRowInput, PgFilterOperator, PgForeignKeyDirection, PgForeignKeyLink,
-    PgIdentityMode, PgInsertRowInput, PgRowIdentity, PgSortDirection, PgTableChangesInput,
-    PgTableDataQueryOptions, PgTableDataResponse, PgTableFilterInput, PgTableSortInput,
-    PgUpdateRowInput, PostgresConnectInput, QueryResult, Relation, TlsPolicy,
+    normalize_custom_where_clause, ConnectionInfo, Database, PgApplyChangesResult, PgCellValue,
+    PgColumnMeta, PgDataRow, PgDdlResponse, PgDeleteRowInput, PgFilterOperator,
+    PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode, PgInsertRowInput, PgRowIdentity,
+    PgSortDirection, PgTableChangesInput, PgTableDataQueryOptions, PgTableDataResponse,
+    PgTableFilterInput, PgTableSortInput, PgUpdateRowInput, PostgresConnectInput, QueryResult,
+    Relation, TlsPolicy,
 };
 pub use profiles::{
     default_app_data_dir, resolve_default_profiles_file_path,
@@ -67,7 +65,6 @@ pub use ssl::{
 };
 pub use vault::{VaultManager, VAULT_FILE_NAME};
 
-/// Ensures the process-wide rustls CryptoProvider is installed before any TLS connection.
 pub fn init_crypto_provider() {
     redis_db::ensure_rustls_crypto_provider();
 }
@@ -83,4 +80,16 @@ pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
             .expect("failed to initialize tokio test runtime")
     });
     rt.block_on(fut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::init_crypto_provider;
+
+    #[test]
+    fn init_crypto_provider_is_idempotent_and_installs_rustls_default() {
+        init_crypto_provider();
+        init_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
 }

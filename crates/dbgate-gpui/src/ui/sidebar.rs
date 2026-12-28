@@ -524,49 +524,85 @@ impl ConnectionSidebar {
                             ),
                     )
                     .when(show_actions, |hdr| {
+                        let session_version = session.server_version_display();
                         hdr.child(
-                            h_flex()
+                            v_flex()
                                 .pl(px(16.))
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
+                                .gap(px(4.))
+                                .pt(px(2.))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(0x8a97a4))
-                                        .child(endpoint_sub),
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(0x8a97a4))
+                                                .child(endpoint_sub),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap(px(4.))
+                                                .when(is_pg, |row| {
+                                                    row.child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "adhoc-ref-{cid_refresh}"
+                                                        )))
+                                                        .label("↻")
+                                                        .xsmall()
+                                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                                            cx.emit(SidebarEvent::RefreshSession(
+                                                                cid_refresh.clone(),
+                                                            ));
+                                                        })),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "adhoc-disc-{cid_disc}"
+                                                    )))
+                                                    .label(tr!("연결 해제", "Disconnect"))
+                                                    .xsmall()
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(SidebarEvent::DisconnectSession(
+                                                            cid_disc.clone(),
+                                                        ));
+                                                    })),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
-                                        .gap(px(4.))
-                                        .when(is_pg, |row| {
-                                            row.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "adhoc-ref-{cid_refresh}"
-                                                )))
-                                                .label("↻")
-                                                .xsmall()
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    cx.emit(SidebarEvent::RefreshSession(
-                                                        cid_refresh.clone(),
-                                                    ));
-                                                })),
-                                            )
-                                        })
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .min_w_0()
                                         .child(
-                                            Button::new(SharedString::from(format!(
-                                                "adhoc-disc-{cid_disc}"
-                                            )))
-                                            .label(tr!("연결 해제", "Disconnect"))
-                                            .xsmall()
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.emit(SidebarEvent::DisconnectSession(
-                                                    cid_disc.clone(),
-                                                ));
-                                            })),
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(palette.control)
+                                                .border_1()
+                                                .border_color(palette.line)
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_muted)
+                                                .flex_shrink_0()
+                                                .child(tr!("버전", "Version")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_secondary)
+                                                .child(session_version),
                                         ),
                                 ),
                         )
@@ -879,6 +915,7 @@ impl ConnectionSidebar {
                     .when(show_actions, |hdr| {
                         let pid_ref = pid.to_string();
                         let session_ref = session.map(|s| s.connection_id().to_string());
+                        let session_version = session.map(ConnectSession::server_version_display);
                         hdr.child(
                             v_flex()
                                 .gap(px(4.))
@@ -913,6 +950,40 @@ impl ConnectionSidebar {
                                             )
                                         }),
                                 )
+                                .when_some(session_version, |col, version| {
+                                    col.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(palette.control)
+                                                    .border_1()
+                                                    .border_color(palette.line)
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_muted)
+                                                    .flex_shrink_0()
+                                                    .child(tr!("버전", "Version")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_secondary)
+                                                    .child(version),
+                                            ),
+                                    )
+                                })
                                 .child(match session_ref {
                                     Some(cid) => {
                                         let cid_r = cid.clone();
@@ -1293,7 +1364,6 @@ impl ConnectionSidebar {
                     }),
                 ),
             )
-            // Schema groups + tables/views
             .children(by_schema.into_iter().map(|(schema, rels)| {
                 let schema_key = format!("{conn_rel}::{schema}");
                 let collapsed = self.collapsed_schemas.contains(&schema_key) && query.is_empty();
@@ -1620,7 +1690,6 @@ impl ConnectionSidebar {
                         ),
                 )
             })
-            // Type tabs: 전체 | STR | HASH | LIST | SET | ZSET
             .child(
                 h_flex().w_full().gap(px(2.)).children(
                     [
@@ -1685,7 +1754,6 @@ impl ConnectionSidebar {
                         )
                     }),
             )
-            // Key rows
             .children(filtered.into_iter().map(|entry| {
                 let (fg, bg) = palette.redis_type_colors(entry.key_type.as_str());
                 let key_name = entry.key.clone();
@@ -1757,7 +1825,6 @@ impl ConnectionSidebar {
 
 impl Render for ConnectionSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Lazily prepare per-connection Redis pattern input states
         let redis_cids: Vec<String> = self
             .sessions
             .iter()
@@ -1860,7 +1927,6 @@ impl Render for ConnectionSidebar {
                             ),
                     ),
             )
-            // Inline folder creation bar
             .when(self.creating_folder, |sb| {
                 sb.child(
                     h_flex()
@@ -2131,8 +2197,6 @@ pub fn format_redis_sidebar_summary(
     }
 }
 
-/// Splits saved profiles into root-level profiles (`folder_id: None` or referencing a
-/// non-existent folder) and folder-grouped profiles preserving `folders` order.
 pub fn partition_profiles_by_folder<'a>(
     folders: &'a [SavedFolder],
     profiles: &'a [SavedProfile],

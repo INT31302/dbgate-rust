@@ -6,6 +6,11 @@ members = [
     "crates/dbgate-gpui",
 ]
 
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+publish = false
+
 [profile.dev]
 debug = 0
 
