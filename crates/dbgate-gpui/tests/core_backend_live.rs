@@ -377,6 +377,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 limit: Some(2),
                 offset: 0,
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![PgTableFilterInput {
                     column: "active".into(),
                     operator: PgFilterOperator::Equals,
@@ -420,6 +421,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 limit: Some(2),
                 offset: 2,
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![PgTableFilterInput {
                     column: "active".into(),
                     operator: PgFilterOperator::Equals,
@@ -451,6 +453,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 limit: Some(10),
                 offset: 0,
                 quick_filter: Some("경비실".into()),
+                where_clause: None,
                 filters: vec![],
                 sort: vec![],
             },
@@ -482,6 +485,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 limit: Some(20),
                 offset: 0,
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "id".into(),
@@ -554,6 +558,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 limit: Some(20),
                 offset: 0,
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "id".into(),
@@ -580,6 +585,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 limit: Some(20),
                 offset: 0,
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "id".into(),
@@ -613,6 +619,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 limit: Some(20),
                 offset: 0,
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "id".into(),
@@ -660,6 +667,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 limit: Some(20),
                 offset: 0,
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "id".into(),

@@ -811,6 +811,7 @@ fn build_order_items_table() -> MockTableStore {
 fn build_payments_table() -> MockTableStore {
     let columns = vec![
         make_col("id", "bigint", false, true, true, false, false),
+        make_col("tx_uuid", "uuid", false, false, false, false, true),
         make_col("order_id", "bigint", false, false, false, true, true),
         make_col("pg_provider", "varchar", false, false, false, false, true),
         make_col("approved_krw", "integer", false, false, false, false, true),
@@ -820,10 +821,17 @@ fn build_payments_table() -> MockTableStore {
     let rows = (0..1_200)
         .map(|i| {
             let id = 810_000 - i as i64;
+            let uuid = format!(
+                "019b4a10-{:04x}-7{:03x}-8a1b-{:012x}",
+                (0x1000 + i) & 0xFFFF,
+                i & 0x0FFF,
+                0x0010_0000_0000u64 + i as u64
+            );
             make_pk_row(
                 id.to_string(),
                 vec![
                     Some(id.to_string()),
+                    Some(uuid),
                     Some((90421 - i as i64).to_string()),
                     Some(providers[i % providers.len()].into()),
                     Some((35_000 + (i as i64 % 30) * 12_000).to_string()),
@@ -840,7 +848,7 @@ fn build_payments_table() -> MockTableStore {
         read_only_reason: None,
         columns,
         rows,
-        ddl: "CREATE TABLE public.payments (\n    id bigint PRIMARY KEY,\n    order_id bigint NOT NULL REFERENCES public.orders(id),\n    pg_provider varchar(32) NOT NULL,\n    approved_krw integer NOT NULL,\n    captured boolean NOT NULL DEFAULT true\n);".into(),
+        ddl: "CREATE TABLE public.payments (\n    id bigint PRIMARY KEY,\n    tx_uuid uuid NOT NULL,\n    order_id bigint NOT NULL REFERENCES public.orders(id),\n    pg_provider varchar(32) NOT NULL,\n    approved_krw integer NOT NULL,\n    captured boolean NOT NULL DEFAULT true\n);".into(),
     }
 }
 
@@ -1245,6 +1253,101 @@ fn row_matches_expected(
         }
     }
     true
+}
+
+fn mock_foreign_keys(schema: &str, table: &str) -> Vec<PgForeignKeyLink> {
+    if schema != "public" {
+        return Vec::new();
+    }
+    let link = |name: &str,
+                direction: PgForeignKeyDirection,
+                local: &str,
+                target_table: &str,
+                target_col: &str| PgForeignKeyLink {
+        constraint_name: name.into(),
+        direction,
+        local_columns: vec![local.into()],
+        target_schema: "public".into(),
+        target_table: target_table.into(),
+        target_columns: vec![target_col.into()],
+    };
+    match table {
+        "orders" => vec![
+            link(
+                "orders_customer_id_fkey",
+                PgForeignKeyDirection::Outgoing,
+                "customer_id",
+                "customers",
+                "id",
+            ),
+            link(
+                "order_items_order_id_fkey",
+                PgForeignKeyDirection::Incoming,
+                "id",
+                "order_items",
+                "order_id",
+            ),
+            link(
+                "payments_order_id_fkey",
+                PgForeignKeyDirection::Incoming,
+                "id",
+                "payments",
+                "order_id",
+            ),
+            link(
+                "shipments_order_id_fkey",
+                PgForeignKeyDirection::Incoming,
+                "id",
+                "shipments",
+                "order_id",
+            ),
+        ],
+        "customers" => vec![link(
+            "orders_customer_id_fkey",
+            PgForeignKeyDirection::Incoming,
+            "id",
+            "orders",
+            "customer_id",
+        )],
+        "order_items" => vec![
+            link(
+                "order_items_order_id_fkey",
+                PgForeignKeyDirection::Outgoing,
+                "order_id",
+                "orders",
+                "id",
+            ),
+            link(
+                "order_items_sku_fkey",
+                PgForeignKeyDirection::Outgoing,
+                "sku",
+                "products",
+                "sku",
+            ),
+        ],
+        "products" => vec![link(
+            "order_items_sku_fkey",
+            PgForeignKeyDirection::Incoming,
+            "sku",
+            "order_items",
+            "sku",
+        )],
+        "payments" => vec![link(
+            "payments_order_id_fkey",
+            PgForeignKeyDirection::Outgoing,
+            "order_id",
+            "orders",
+            "id",
+        )],
+        "shipments" => vec![link(
+            "shipments_order_id_fkey",
+            PgForeignKeyDirection::Outgoing,
+            "order_id",
+            "orders",
+            "id",
+        )],
+        _ => Vec::new(),
+    }
 }
 
 fn payload_len(payload: &RedisValuePayload) -> u64 {
@@ -2478,6 +2581,11 @@ impl DbGateBackend for MockBackend {
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
 
+        let compiled_where = match options.where_clause.as_deref() {
+            Some(raw) => super::mock_where::CompiledMockWhere::parse(raw, &store.columns)?,
+            None => None,
+        };
+
         let mut rows: Vec<PgDataRow> = store
             .rows
             .iter()
@@ -2491,6 +2599,11 @@ impl DbGateBackend for MockBackend {
                     if !matched {
                         return false;
                     }
+                }
+                if let Some(ref expr) = compiled_where
+                    && !expr.matches(r)
+                {
+                    return false;
                 }
                 for flt in &options.filters {
                     let Some((col_ix, col_meta)) = store
@@ -2572,20 +2685,7 @@ impl DbGateBackend for MockBackend {
             primary_key_columns: store.primary_key_columns.clone(),
             read_only_reason: store.read_only_reason.clone(),
             columns: store.columns.clone(),
-            foreign_keys: match (schema,table) {
-                ("public","orders") | ("public","customers")=>{
-                    let incoming=table=="customers";
-                    vec![PgForeignKeyLink {
-                        constraint_name:"orders_customer_id_fkey".into(),
-                        direction:if incoming {PgForeignKeyDirection::Incoming} else {PgForeignKeyDirection::Outgoing},
-                        local_columns:vec![if incoming {"id"} else {"customer_id"}.into()],
-                        target_schema:"public".into(),
-                        target_table:if incoming {"orders"} else {"customers"}.into(),
-                        target_columns:vec![if incoming {"customer_id"} else {"id"}.into()],
-                    }]
-                }
-                _=>Vec::new()
-            },
+            foreign_keys: mock_foreign_keys(schema, table),
             rows: paged_rows,
             limit: effective_limit,
             offset,

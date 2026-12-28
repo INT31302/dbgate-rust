@@ -273,6 +273,12 @@ mod tests {
         vcx.simulate_keystrokes("cmd-down");
         vcx.run_until_parked();
         assert_eq!(vcx.update(|_, cx| wb.read(cx).pg_grids().len()), 2);
+        let related_grid = vcx.update(|_, cx| wb.read(cx).pg_grids()[1].clone());
+        assert_eq!(
+            vcx.update(|_, cx| related_grid.read(cx).where_text(cx)),
+            "id = 1042",
+            "⌘↓ FK jump must pre-populate the destination SQL WHERE bar with typed SQL"
+        );
         let related = vcx.update(|_, cx| wb.read(cx).active_tab_id().unwrap().to_owned());
         assert_ne!(related, id);
         vcx.simulate_keystrokes("ctrl-tab");

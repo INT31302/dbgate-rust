@@ -35,10 +35,11 @@ mod preview;
 #[path = "pg_table.rs"]
 mod table;
 pub use table::{
-    PgApplyChangesResult, PgCellValue, PgColumnMeta, PgDataRow, PgDdlResponse, PgDeleteRowInput,
-    PgFilterOperator, PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode, PgInsertRowInput,
-    PgRowIdentity, PgSortDirection, PgTableChangesInput, PgTableDataQueryOptions,
-    PgTableDataResponse, PgTableFilterInput, PgTableSortInput, PgUpdateRowInput,
+    normalize_custom_where_clause, PgApplyChangesResult, PgCellValue, PgColumnMeta, PgDataRow,
+    PgDdlResponse, PgDeleteRowInput, PgFilterOperator, PgForeignKeyDirection, PgForeignKeyLink,
+    PgIdentityMode, PgInsertRowInput, PgRowIdentity, PgSortDirection, PgTableChangesInput,
+    PgTableDataQueryOptions, PgTableDataResponse, PgTableFilterInput, PgTableSortInput,
+    PgUpdateRowInput,
 };
 
 const CANCEL_TIMEOUT_SECS: u64 = 2;

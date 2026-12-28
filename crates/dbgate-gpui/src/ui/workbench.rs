@@ -3203,6 +3203,7 @@ impl WorkbenchApp {
             kind,
             demo_dirty_on_load,
             vec![],
+            None,
             window,
             cx,
         )
@@ -3217,12 +3218,21 @@ impl WorkbenchApp {
         kind: &str,
         demo_dirty_on_load: bool,
         filters: Vec<crate::backend::PgTableFilterInput>,
+        initial_where: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
+        let resolved_where = initial_where
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (!filters.is_empty()).then(|| {
+                    crate::ui::pg_data_grid::format_filters_to_where(&filters)
+                })
+            });
         let mut target = format!("pg:{connection_id}:{schema}.{table}");
-        if !filters.is_empty() {
-            target.push_str(&format!(":relation:{}", self.next_tab_seq));
+        if let Some(ref where_sql) = resolved_where {
+            target.push_str(&format!(":where:{where_sql}"));
         }
         if let Some(existing) = self
             .tabs
@@ -3232,35 +3242,47 @@ impl WorkbenchApp {
             return existing.id.clone();
         }
         let id = self.next_id("pg-data");
-        let (profile_id, expected_database, is_production, accent_hex, reconnect_required) = self
-            .sessions
-            .iter()
-            .find(|s| s.connection_id() == connection_id)
-            .map(|s| {
-                let db = match s {
-                    ConnectSession::Postgres { info, .. } => Some(info.database.clone()),
-                    ConnectSession::Redis { .. } => None,
-                };
-                (
-                    s.profile_id().map(str::to_owned),
-                    db,
-                    s.is_production(),
-                    s.accent_hex(),
-                    s.reconnect_required(),
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    None,
-                    None,
-                    false,
-                    default_accent_for_engine(EngineKind::Postgres, false),
-                    false,
-                )
-            });
+        let (profile_id, expected_database, is_production, accent_hex, reconnect_required, resolved_kind) =
+            self.sessions
+                .iter()
+                .find(|s| s.connection_id() == connection_id)
+                .map(|s| {
+                    let (db, rel_kind) = match s {
+                        ConnectSession::Postgres {
+                            info, relations, ..
+                        } => {
+                            let found_kind = relations
+                                .iter()
+                                .find(|r| r.schema == schema && r.name == table)
+                                .map(|r| r.kind.clone());
+                            (Some(info.database.clone()), found_kind)
+                        }
+                        ConnectSession::Redis { .. } => (None, None),
+                    };
+                    (
+                        s.profile_id().map(str::to_owned),
+                        db,
+                        s.is_production(),
+                        s.accent_hex(),
+                        s.reconnect_required(),
+                        rel_kind.unwrap_or_else(|| kind.to_string()),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    (
+                        None,
+                        None,
+                        false,
+                        default_accent_for_engine(EngineKind::Postgres, false),
+                        false,
+                        kind.to_string(),
+                    )
+                });
         let backend = self.backend.clone();
         let switching = self.switching_connections.contains(connection_id);
         let session_gen = self.current_session_generation(connection_id);
+        let where_for_grid = resolved_where.clone();
+        let kind_for_grid = resolved_kind.clone();
         let view = cx.new(|cx| {
             let mut grid = PgDataGridView::new_with_session_state(
                 backend,
@@ -3270,11 +3292,12 @@ impl WorkbenchApp {
                 accent_hex,
                 schema.to_string(),
                 table.to_string(),
-                kind.to_string(),
+                kind_for_grid,
                 demo_dirty_on_load,
                 switching,
                 session_gen,
                 filters,
+                where_for_grid,
                 window,
                 cx,
             );
@@ -3298,6 +3321,7 @@ impl WorkbenchApp {
                     schema,
                     table,
                     filters,
+                    where_clause,
                 } => {
                     let id = this.open_pg_target(
                         &connection_id,
@@ -3306,6 +3330,7 @@ impl WorkbenchApp {
                         "table",
                         false,
                         filters,
+                        where_clause,
                         window,
                         cx,
                     );
@@ -3326,14 +3351,25 @@ impl WorkbenchApp {
                 }
             },
         ));
-        let badge = if kind == "view" { "V" } else { "T" };
+        let badge = if resolved_kind == "view" { "V" } else { "T" };
+        let title = match resolved_where {
+            Some(ref w) => {
+                let compact = if w.chars().count() > 24 {
+                    format!("{}…", w.chars().take(23).collect::<String>())
+                } else {
+                    w.clone()
+                };
+                format!("{table} ({compact})")
+            }
+            None => table.to_string(),
+        };
         self.tabs.push(WorkTab {
             id: id.clone(),
             connection_id: connection_id.to_string(),
             profile_id,
             engine: EngineKind::Postgres,
             badge,
-            title: table.to_string(),
+            title,
             sidebar_target: Some(target),
             content: WorkTabContent::PgData(view),
         });

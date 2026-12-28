@@ -1,5 +1,6 @@
 pub mod live;
 pub mod mock;
+mod mock_where;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -442,6 +443,7 @@ pub struct PgTableQueryOptions {
     pub limit: Option<usize>,
     pub offset: usize,
     pub quick_filter: Option<String>,
+    pub where_clause: Option<String>,
     pub filters: Vec<PgTableFilterInput>,
     pub sort: Vec<PgTableSortInput>,
 }

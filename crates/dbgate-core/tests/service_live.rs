@@ -462,6 +462,7 @@ async fn live_service_postgres_end_to_end() {
             &PgTableDataQueryOptions {
                 limit: Some(2),
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![
                     PgTableFilterInput {
                         column: "active".into(),
@@ -583,6 +584,7 @@ async fn live_service_postgres_end_to_end() {
             &PgTableDataQueryOptions {
                 limit: Some(20),
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "id".into(),
@@ -1340,6 +1342,7 @@ async fn live_service_pg_sql_insert_export_restores_generated_and_identity_table
             &PgTableDataQueryOptions {
                 limit: Some(100),
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "id".into(),
@@ -1382,6 +1385,7 @@ async fn live_service_pg_sql_insert_export_restores_generated_and_identity_table
             &PgTableDataQueryOptions {
                 limit: Some(100),
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "id".into(),

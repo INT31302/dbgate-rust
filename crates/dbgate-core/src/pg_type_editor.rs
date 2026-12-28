@@ -5,6 +5,8 @@ use crate::postgres::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_CELL_DISPLAY_MAX_CHARS: usize = 320;
 pub const DEFAULT_LONG_TEXT_THRESHOLD: usize = 200;
@@ -868,6 +870,55 @@ fn validate_pg_array_literal(s: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+pub fn generate_uuid_v7() -> String {
+    static STATE: OnceLock<Mutex<(u64, u16)>> = OnceLock::new();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        & 0x0000_FFFF_FFFF_FFFF;
+
+    let mut rand_buf = [0u8; 10];
+    if openssl::rand::rand_bytes(&mut rand_buf).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let fallback = nanos.to_be_bytes();
+        rand_buf.copy_from_slice(&fallback[6..16]);
+    }
+
+    let seed_seq = u16::from_be_bytes([rand_buf[0], rand_buf[1]]) & 0x07FF;
+    let state = STATE.get_or_init(|| Mutex::new((0, 0)));
+    let (ts_ms, seq) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if now_ms > guard.0 {
+            guard.0 = now_ms;
+            guard.1 = seed_seq;
+        } else {
+            guard.1 = guard.1.wrapping_add(1);
+            if guard.1 > 0x0FFF {
+                guard.0 = (guard.0 + 1) & 0x0000_FFFF_FFFF_FFFF;
+                guard.1 = seed_seq;
+            }
+        }
+        *guard
+    };
+
+    let ts_bytes = ts_ms.to_be_bytes();
+    let mut b = [0u8; 16];
+    b[0..6].copy_from_slice(&ts_bytes[2..8]);
+    b[6] = 0x70 | (((seq >> 8) as u8) & 0x0F);
+    b[7] = (seq & 0xFF) as u8;
+    b[8] = 0x80 | (rand_buf[2] & 0x3F);
+    b[9..16].copy_from_slice(&rand_buf[3..10]);
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
 fn normalize_pg_uuid(raw: &str) -> Result<String, &'static str> {
     let mut s = raw.trim();
     if let Some(stripped) = s
@@ -1806,6 +1857,21 @@ mod tests {
         );
         assert!(validate_and_normalize_cell_str("uuid", "not-a-uuid").is_err());
 
+        let mut prev = String::new();
+        for _ in 0..64 {
+            let id = generate_uuid_v7();
+            assert_eq!(id.len(), 36);
+            assert_eq!(&id[14..15], "7", "UUIDv7 must have version nibble 7: {id}");
+            assert!(
+                matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+                "UUIDv7 must have RFC 9562 variant nibble: {id}"
+            );
+            assert_eq!(validate_and_normalize_cell_str("uuid", &id).unwrap(), id);
+            if !prev.is_empty() {
+                assert!(id > prev, "UUIDv7 must be strictly monotonic: {prev} -> {id}");
+            }
+            prev = id;
+        }
         assert_eq!(
             validate_and_normalize_cell_str("text", "  프리미엄 원두 \n ").unwrap(),
             "  프리미엄 원두 \n "
