@@ -1812,3 +1812,502 @@ fn pg_data_grid_clean_export_and_sql_editor_metadata_update_preserve_state(
         cols_before
     );
 }
+
+#[gpui::test]
+fn pg_data_grid_datagrip_where_bar_shortcuts_cell_filter_and_quick_clear(
+    cx: &mut gpui::TestAppContext,
+) {
+    use dbgate_gpui::tokio_bridge::TokioBridge;
+    use dbgate_gpui::ui::pg_data_grid::PgDataGridView;
+    use gpui::Focusable as _;
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        TokioBridge::init(cx);
+    });
+
+    let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+    let (grid, vcx) = cx.add_window_view(|window, cx| {
+        PgDataGridView::new(
+            backend,
+            "conn-prof-shop-pg".into(),
+            "public".into(),
+            "orders".into(),
+            "table".into(),
+            false,
+            window,
+            cx,
+        )
+    });
+
+    let wait_load = |vcx: &mut gpui::VisualTestContext, prev: u64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vcx.update(|_, cx| grid.read(cx).settled_load_count() <= prev)
+            && Instant::now() < deadline
+        {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| grid.read(cx).settled_load_count() > prev),
+            "expected PgDataGridView reload to settle"
+        );
+    };
+
+    wait_load(vcx, 0);
+    let initial_rows = vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).3);
+    assert!(
+        initial_rows > 10,
+        "expected seeded orders rows, got {initial_rows}"
+    );
+
+    vcx.update(|window, cx| {
+        let focus = grid.read(cx).table_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.simulate_keystrokes("cmd-f");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|window, cx| grid.read(cx).is_where_focused(window, cx)),
+        "⌘F must focus the SQL WHERE input bar"
+    );
+
+    vcx.simulate_keystrokes("s t");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).where_text(cx)),
+        "status ",
+        "Tab must complete column name with trailing space"
+    );
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).where_text(cx)),
+        "status = ''",
+        "second Tab after column must insert type-appropriate operator snippet"
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|window, cx| grid.read(cx).is_where_focused(window, cx)),
+        "Escape in WHERE bar must return focus to the grid"
+    );
+
+    vcx.simulate_keystrokes("cmd-shift-f");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|window, cx| grid.read(cx).is_quick_search_focused(window, cx)),
+        "⇧⌘F must focus quick search"
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    let prev = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+    vcx.update(|window, cx| {
+        grid.update(cx, |v, cx| {
+            v.set_where_text_and_apply(
+                "WHERE (status = 'paid' OR status = 'delivered') AND amount_krw >= 300000 AND metadata->>'channel' = 'ios'",
+                window,
+                cx,
+            );
+        });
+    });
+    wait_load(vcx, prev);
+    let filtered_data = vcx.update(|_, cx| {
+        grid.read(cx)
+            .build_effective_export_table_data(cx)
+            .expect("filtered data loaded")
+    });
+    assert!(
+        !filtered_data.rows.is_empty() && filtered_data.rows.len() < initial_rows,
+        "SQL WHERE must narrow rows (got {})",
+        filtered_data.rows.len()
+    );
+    for row in &filtered_data.rows {
+        let status = row.cells[3].as_deref().unwrap_or("");
+        let amount: i64 = row.cells[4].as_deref().unwrap().parse().unwrap();
+        assert!(status == "paid" || status == "delivered");
+        assert!(amount >= 300_000);
+    }
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).applied_where_clause().to_owned()),
+        "(status = 'paid' OR status = 'delivered') AND amount_krw >= 300000 AND metadata->>'channel' = 'ios'"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).where_history().len()),
+        1,
+        "successful WHERE must be recorded in history"
+    );
+
+    let prev = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+    vcx.update(|window, cx| {
+        grid.update(cx, |v, cx| {
+            v.set_where_text_and_apply("nonexistent_col = 1", window, cx);
+        });
+    });
+    wait_load(vcx, prev);
+    assert!(
+        vcx.update(|_, cx| grid.read(cx).error_message().is_some()),
+        "unknown column in WHERE must display an error"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).where_history().len()),
+        1,
+        "failed WHERE must not pollute history"
+    );
+
+    let prev = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+    vcx.update(|window, cx| {
+        grid.update(cx, |v, cx| v.clear_where_filter(window, cx));
+    });
+    wait_load(vcx, prev);
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).applied_where_clause().to_owned()),
+        ""
+    );
+    assert!(vcx.update(|_, cx| grid.read(cx).error_message().is_none()));
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).3),
+        initial_rows
+    );
+
+    let prev = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+    vcx.update(|_, cx| {
+        let ts = grid.read(cx).table_state();
+        ts.update(cx, |tbl, cx| tbl.set_selected_cell(0, 4, cx));
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-alt-f");
+    wait_load(vcx, prev);
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).applied_where_clause().to_owned()),
+        "status = 'paid'"
+    );
+    let prev = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+    vcx.update(|_, cx| {
+        let ts = grid.read(cx).table_state();
+        ts.update(cx, |tbl, cx| tbl.set_selected_cell(0, 5, cx));
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-alt-shift-f");
+    wait_load(vcx, prev);
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).applied_where_clause().to_owned()),
+        "status = 'paid' AND amount_krw = 128000"
+    );
+
+    let prev = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+    vcx.update(|window, cx| {
+        grid.update(cx, |v, cx| v.clear_all_filters(window, cx));
+    });
+    wait_load(vcx, prev);
+    let prev = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+    vcx.update(|window, cx| {
+        grid.update(cx, |v, cx| {
+            v.set_quick_filter_text_and_apply("경비실", window, cx);
+        });
+    });
+    wait_load(vcx, prev);
+    let quick_count = vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).3);
+    assert!(quick_count > 0 && quick_count < initial_rows);
+
+    let prev = vcx.update(|_, cx| grid.read(cx).settled_load_count());
+    vcx.update(|window, cx| {
+        grid.update(cx, |v, cx| v.clear_quick_filter(window, cx));
+    });
+    wait_load(vcx, prev);
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).applied_quick_filter().to_owned()),
+        ""
+    );
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).table_selection_config(cx).3),
+        initial_rows,
+        "clearing quick search via × must immediately reload unfiltered rows"
+    );
+}
+
+#[gpui::test]
+fn pg_data_grid_cmd_n_adds_row_uuid_v7_and_pk_fk_relation_navigation(
+    cx: &mut gpui::TestAppContext,
+) {
+    use dbgate_gpui::tokio_bridge::TokioBridge;
+    use gpui::Focusable as _;
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        TokioBridge::init(cx);
+    });
+
+    let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+    let (wb, vcx) = cx.add_window_view(|window, cx| {
+        WorkbenchApp::new(backend, DemoScene::DefaultData, window, cx)
+    });
+
+    let wait_until = |vcx: &mut gpui::VisualTestContext, pred: &dyn Fn(&mut gpui::App) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !vcx.update(|_, cx| pred(cx)) && Instant::now() < deadline {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| pred(cx)),
+            "timed out waiting for workbench state"
+        );
+    };
+
+    wait_until(vcx, &|cx| {
+        wb.read(cx)
+            .first_pg_grid()
+            .is_some_and(|g| !g.read(cx).is_loading() && g.read(cx).table_selection_config(cx).3 > 0)
+    });
+
+    let orders_grid = vcx.update(|_, cx| wb.read(cx).first_pg_grid().unwrap());
+    let orders_tab_id = vcx.update(|_, cx| wb.read(cx).active_tab_id().unwrap().to_owned());
+
+    vcx.simulate_keystrokes("cmd-n");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| wb.read(cx).connect_modal().is_none()),
+        "⌘N in PG Data grid must NOT open New Connection modal"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| orders_grid.read(cx).dirty_count(cx)),
+        1,
+        "⌘N in PG Data grid must stage a new insert row"
+    );
+    vcx.update(|window, cx| {
+        orders_grid.update(cx, |g, cx| g.discard_changes(cx));
+        let focus = orders_grid.read(cx).table_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let ts = orders_grid.read(cx).table_state();
+        ts.update(cx, |tbl, cx| tbl.set_selected_cell(0, 1, cx));
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-down");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| orders_grid.read(cx).open_relation_picker_count()),
+        3,
+        "orders.id PK must list all 3 incoming referencing tables (order_items, payments, shipments)"
+    );
+    vcx.simulate_keystrokes("down enter");
+    wait_until(vcx, &|cx| {
+        wb.read(cx).pg_grids().len() == 2 && !wb.read(cx).pg_grids()[1].read(cx).is_loading()
+    });
+    let payments_grid = vcx.update(|_, cx| wb.read(cx).pg_grids()[1].clone());
+    assert_eq!(
+        vcx.update(|_, cx| payments_grid.read(cx).where_text(cx)),
+        "order_id = 90421",
+        "selecting payments from PK relation picker must jump with typed WHERE order_id = 90421"
+    );
+
+    vcx.simulate_keystrokes("cmd-n");
+    vcx.run_until_parked();
+    let preview = vcx.update(|_, cx| payments_grid.read(cx).build_pending_changes_preview(cx));
+    assert_eq!(preview.inserts.len(), 1);
+    let generated_1 = match preview.inserts[0].values.get("tx_uuid") {
+        Some(PgCellValue::Value { value }) => value.clone(),
+        other => panic!("expected auto-generated UUIDv7 for tx_uuid, got {other:?}"),
+    };
+    assert_eq!(generated_1.len(), 36);
+    assert_eq!(
+        &generated_1[14..15],
+        "7",
+        "auto-generated UUID must be v7: {generated_1}"
+    );
+
+    vcx.update(|window, cx| {
+        payments_grid.update(cx, |g, cx| {
+            g.generate_uuid_v7_for_cell(0, 1, window, cx);
+        });
+    });
+    let preview2 = vcx.update(|_, cx| payments_grid.read(cx).build_pending_changes_preview(cx));
+    let generated_2 = match preview2.inserts[0].values.get("tx_uuid") {
+        Some(PgCellValue::Value { value }) => value.clone(),
+        other => panic!("expected regenerated UUIDv7, got {other:?}"),
+    };
+    assert_eq!(&generated_2[14..15], "7");
+    assert!(
+        generated_2 > generated_1,
+        "regenerated UUIDv7 must advance monotonically"
+    );
+
+    vcx.update(|window, cx| {
+        wb.update(cx, |app, cx| {
+            app.select_tab(&orders_tab_id, cx);
+        });
+        let focus = orders_grid.read(cx).table_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let ts = orders_grid.read(cx).table_state();
+        ts.update(cx, |tbl, cx| tbl.set_selected_cell(0, 4, cx));
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-down");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| orders_grid.read(cx).open_relation_picker_count()),
+        4,
+        "pressing ⌘↓ on a non-key column must fall back to all 4 row-level PK/FK relations"
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| orders_grid.read(cx).open_relation_picker_count()),
+        0
+    );
+
+    vcx.update(|_, cx| {
+        let ts = orders_grid.read(cx).table_state();
+        ts.update(cx, |tbl, cx| tbl.set_selected_cell(0, 3, cx));
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-down");
+    vcx.run_until_parked();
+    assert_eq!(vcx.update(|_, cx| wb.read(cx).pg_grids().len()), 3);
+    let cust_tab = vcx.update(|_, cx| wb.read(cx).active_tab_id().unwrap().to_owned());
+
+    vcx.update(|window, cx| {
+        wb.update(cx, |app, cx| {
+            app.select_tab(&orders_tab_id, cx);
+        });
+        let focus = orders_grid.read(cx).table_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("cmd-down");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| wb.read(cx).pg_grids().len()),
+        3,
+        "re-jumping to identical relation target must reuse the existing tab"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| wb.read(cx).active_tab_id().map(str::to_owned)),
+        Some(cust_tab)
+    );
+}
+
+#[gpui::test]
+fn pg_data_grid_escape_cancels_untouched_insert_and_confirms_when_modified(
+    cx: &mut gpui::TestAppContext,
+) {
+    use dbgate_gpui::tokio_bridge::TokioBridge;
+    use dbgate_gpui::ui::pg_data_grid::PgDataGridView;
+    use gpui::Focusable as _;
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        TokioBridge::init(cx);
+    });
+
+    let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+    let (grid, vcx) = cx.add_window_view(|window, cx| {
+        PgDataGridView::new(
+            backend,
+            "conn-prof-shop-pg".into(),
+            "public".into(),
+            "payments".into(),
+            "table".into(),
+            false,
+            window,
+            cx,
+        )
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| grid.read(cx).is_loading() || grid.read(cx).settled_load_count() == 0)
+        && Instant::now() < deadline
+    {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let focus = grid.read(cx).table_state().read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.simulate_keystrokes("cmd-n");
+    vcx.run_until_parked();
+    assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| grid.read(cx).is_cancel_insert_dialog_open()));
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).dirty_count(cx)),
+        0,
+        "Esc on an untouched new row (even with auto-generated UUIDv7) must cancel immediately"
+    );
+
+    vcx.simulate_keystrokes("cmd-n");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        grid.update(cx, |g, cx| {
+            g.set_inline_edit_text("019b4a10-0000-7000-8000-000000000001", window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| grid.read(cx).is_cancel_insert_dialog_open()),
+        "Esc on a modified new row must open the confirmation dialog"
+    );
+    assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| grid.read(cx).is_cancel_insert_dialog_open()));
+    assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 1);
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| grid.read(cx).is_cancel_insert_dialog_open()));
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| grid.read(cx).is_cancel_insert_dialog_open()));
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).dirty_count(cx)),
+        0,
+        "Confirming discard dialog with Enter must remove the staged insert row"
+    );
+
+    vcx.simulate_keystrokes("cmd-n");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        grid.update(cx, |g, cx| {
+            g.begin_edit_cell(0, 2, window, cx);
+            g.set_inline_edit_text("90421", window, cx);
+            assert!(g.commit_inline_edit(window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| grid.read(cx).is_cancel_insert_dialog_open()),
+        "Esc while a modified new row is selected must open the confirmation dialog"
+    );
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+}

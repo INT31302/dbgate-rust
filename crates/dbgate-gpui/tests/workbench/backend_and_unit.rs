@@ -55,6 +55,7 @@ async fn mock_backend_serves_50k_rows_filter_sort_and_apply_changes() {
                 limit: Some(50),
                 offset: 0,
                 quick_filter: None,
+                where_clause: None,
                 filters: vec![],
                 sort: vec![PgTableSortInput {
                     column: "amount_krw".into(),
@@ -117,6 +118,7 @@ async fn mock_backend_serves_50k_rows_filter_sort_and_apply_changes() {
                 limit: Some(10),
                 offset: 0,
                 quick_filter: Some("한글 메모 저장".into()),
+                where_clause: None,
                 filters: vec![],
                 sort: vec![],
             },

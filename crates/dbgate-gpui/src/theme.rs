@@ -250,6 +250,26 @@ pub fn apply_dbgate_theme_with_font_size(
         c.button_secondary_hover = c.secondary_hover;
         c.button_secondary_active = c.secondary_active;
         c.button_secondary_foreground = c.secondary_foreground;
+        c.danger = if palette.is_dark {
+            rgb(0xd94b45).into()
+        } else {
+            rgb(0xcf222e).into()
+        };
+        c.danger_hover = if palette.is_dark {
+            rgb(0xe55d57).into()
+        } else {
+            rgb(0xb61d28).into()
+        };
+        c.danger_active = if palette.is_dark {
+            rgb(0xc03b35).into()
+        } else {
+            rgb(0x9e1822).into()
+        };
+        c.danger_foreground = rgb(0xffffff).into();
+        c.button_danger = c.danger;
+        c.button_danger_hover = c.danger_hover;
+        c.button_danger_active = c.danger_active;
+        c.button_danger_foreground = c.danger_foreground;
         c.sidebar = palette.canvas;
         c.sidebar_foreground = palette.text;
         c.sidebar_border = palette.line;

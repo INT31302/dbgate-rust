@@ -922,6 +922,7 @@ impl DbGateBackend for CoreBackend {
         let core_opts = PgTableDataQueryOptions {
             limit: Some(fetch_limit),
             quick_filter: options.quick_filter,
+            where_clause: options.where_clause,
             filters: options.filters,
             sort: options.sort,
         };

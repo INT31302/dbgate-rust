@@ -60,7 +60,7 @@ impl PgRowIdentity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PgForeignKeyDirection {
     Outgoing,
@@ -121,6 +121,7 @@ pub struct PgTableSortInput {
 pub struct PgTableDataQueryOptions {
     pub limit: Option<usize>,
     pub quick_filter: Option<String>,
+    pub where_clause: Option<String>,
     pub filters: Vec<PgTableFilterInput>,
     pub sort: Vec<PgTableSortInput>,
 }
@@ -315,9 +316,191 @@ fn text_match_expr(col: &PgColumnMeta) -> String {
     }
 }
 
+/// Normalizes and validates a user-supplied SQL `WHERE` expression for table data filtering.
+///
+/// - Trims whitespace and strips an optional leading `WHERE` keyword (when followed by whitespace
+///   or `(`).
+/// - Strips a single trailing `;` (optionally followed only by whitespace/comments), while
+///   rejecting multi-statement semicolons outside quotes and comments.
+/// - Rejects unquoted positional parameters (`$1`, `$2`, ...) so user expressions cannot collide
+///   with internal bind parameters used by `quick_filter` / structured filters.
+pub fn normalize_custom_where_clause(raw: &str) -> Result<Option<String>, CommandError> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+
+    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("where") {
+        let rest = &s[5..];
+        let is_keyword_boundary = rest
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_ascii_whitespace() || c == '(' || c == ';');
+        if is_keyword_boundary {
+            s = rest.trim_start();
+            if s.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut first_semicolon: Option<usize> = None;
+
+    while i < len {
+        let b = bytes[i];
+        // Line comment: -- ... \n
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment: /* ... */
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single-quoted string (supports '' and E'...' backslash escapes)
+        if b == b'\'' {
+            let is_escape_str = i > 0
+                && matches!(bytes[i - 1], b'e' | b'E')
+                && (i == 1
+                    || !(bytes[i - 2].is_ascii_alphanumeric()
+                        || bytes[i - 2] == b'_'
+                        || bytes[i - 2] == b'$'));
+            i += 1;
+            while i < len {
+                if is_escape_str && bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Double-quoted identifier (supports "")
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Dollar-quoted string ($tag$...$tag$) or positional parameter ($1)
+        if b == b'$' {
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                if i + 1 < len && bytes[i + 1].is_ascii_digit() {
+                    return Err(CommandError::validation(
+                        "WHERE 조건에는 위치 매개변수($1 등) 대신 리터럴 값을 직접 입력하세요.",
+                        false,
+                    ));
+                }
+                if let Some(tag_end) = parse_dollar_quote_tag(bytes, i) {
+                    let tag = &s[i..tag_end];
+                    i = tag_end;
+                    if let Some(rel_end) = s[i..].find(tag) {
+                        i += rel_end + tag.len();
+                    } else {
+                        // Unclosed dollar quote — let PostgreSQL report exact syntax error.
+                        i = len;
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            if first_semicolon.is_none() {
+                first_semicolon = Some(i);
+                i += 1;
+                continue;
+            }
+            return Err(CommandError::validation(
+                "WHERE 조건에는 하나의 조건식만 입력할 수 있습니다 (세미콜론 이후 추가 구문 불가).",
+                false,
+            ));
+        }
+        if first_semicolon.is_some() && !b.is_ascii_whitespace() {
+            return Err(CommandError::validation(
+                "WHERE 조건에는 하나의 조건식만 입력할 수 있습니다 (세미콜론 이후 추가 구문 불가).",
+                false,
+            ));
+        }
+        i += 1;
+    }
+
+    let cleaned = match first_semicolon {
+        Some(pos) => s[..pos].trim(),
+        None => s.trim(),
+    };
+    if cleaned.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(cleaned.to_owned()))
+    }
+}
+
+fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start + 1 >= len || bytes[start] != b'$' {
+        return None;
+    }
+    if bytes[start + 1] == b'$' {
+        return Some(start + 2);
+    }
+    if !(bytes[start + 1].is_ascii_alphabetic() || bytes[start + 1] == b'_') {
+        return None;
+    }
+    let mut j = start + 2;
+    while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+        j += 1;
+    }
+    if j < len && bytes[j] == b'$' {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
 fn build_table_data_where_clause(
     columns: &[PgColumnMeta],
     quick_filter: Option<&str>,
+    custom_where: Option<&str>,
     filters: &[PgTableFilterInput],
 ) -> Result<(String, Vec<String>), CommandError> {
     let col_map: HashMap<&str, &PgColumnMeta> = columns
@@ -328,16 +511,22 @@ fn build_table_data_where_clause(
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
 
-    if let Some(quick) = quick_filter.map(str::trim).filter(|q| !q.is_empty()) {
-        if !columns.is_empty() {
-            params.push(format!("%{}%", escape_like_pattern(quick)));
-            let idx = params.len();
-            let or_parts: Vec<String> = columns
-                .iter()
-                .map(|c| format!("{} ILIKE ${idx} ESCAPE '\\'", text_match_expr(c)))
-                .collect();
-            clauses.push(format!("({})", or_parts.join(" OR ")));
-        }
+    if let Some(quick) = quick_filter.map(str::trim).filter(|q| !q.is_empty())
+        && !columns.is_empty()
+    {
+        params.push(format!("%{}%", escape_like_pattern(quick)));
+        let idx = params.len();
+        let or_parts: Vec<String> = columns
+            .iter()
+            .map(|c| format!("{} ILIKE ${idx} ESCAPE '\\'", text_match_expr(c)))
+            .collect();
+        clauses.push(format!("({})", or_parts.join(" OR ")));
+    }
+
+    if let Some(raw_where) = custom_where
+        && let Some(cleaned) = normalize_custom_where_clause(raw_where)?
+    {
+        clauses.push(format!("({cleaned}\n)"));
     }
 
     for filter in filters {
@@ -980,7 +1169,6 @@ impl Database {
                          JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
                          WHERE con.conrelid = $1
                            AND con.contype = 'f'
-                           AND con.conparentid = 0
                          ORDER BY con.conname, tn.nspname, tc.relname",
                         &[(&rel_oid, Type::OID)],
                     ),
@@ -1501,6 +1689,7 @@ impl Database {
         let (where_clause, filter_params) = build_table_data_where_clause(
             &meta.columns,
             options.quick_filter.as_deref(),
+            options.where_clause.as_deref(),
             &options.filters,
         )?;
         let order_clause =
@@ -2158,6 +2347,7 @@ mod tests {
         let (where_sql, params) = build_table_data_where_clause(
             &pk_meta.columns,
             Some(sqli),
+            None,
             &[
                 PgTableFilterInput {
                     column: "id".into(),
@@ -2202,6 +2392,7 @@ mod tests {
         let (json_where, json_params) = build_table_data_where_clause(
             &ctid_meta.columns,
             None,
+            None,
             &[
                 PgTableFilterInput {
                     column: "payload".into(),
@@ -2222,8 +2413,52 @@ mod tests {
         );
         assert_eq!(json_params, vec!["{\"a\":1}"]);
 
+        assert_eq!(normalize_custom_where_clause("   ").unwrap(), None);
+        assert_eq!(normalize_custom_where_clause("WHERE   ").unwrap(), None);
+        assert_eq!(
+            normalize_custom_where_clause("WHERE status = 'paid';").unwrap(),
+            Some("status = 'paid'".into())
+        );
+        assert_eq!(
+            normalize_custom_where_clause("where(id > 1 OR id < 0)").unwrap(),
+            Some("(id > 1 OR id < 0)".into())
+        );
+        assert_eq!(
+            normalize_custom_where_clause("warehouse = 'A'").unwrap(),
+            Some("warehouse = 'A'".into())
+        );
+        assert_eq!(
+            normalize_custom_where_clause("memo = 'it''s; $1' AND note = $$a; $2$$").unwrap(),
+            Some("memo = 'it''s; $1' AND note = $$a; $2$$".into())
+        );
+        assert_eq!(
+            normalize_custom_where_clause("status = 'paid'; -- trailing comment").unwrap(),
+            Some("status = 'paid'".into())
+        );
+        assert_eq!(
+            normalize_custom_where_clause("status = 'paid'; DROP TABLE orders")
+                .unwrap_err()
+                .kind,
+            ErrorKind::Validation
+        );
+        assert_eq!(
+            normalize_custom_where_clause("id = $1").unwrap_err().kind,
+            ErrorKind::Validation
+        );
+
+        let (custom_where, custom_params) = build_table_data_where_clause(
+            &pk_meta.columns,
+            Some("abc"),
+            Some("WHERE id >= 10 OR label = 'x' -- keep comment safe"),
+            &[],
+        )
+        .unwrap();
+        assert!(custom_where.contains("ILIKE $1"));
+        assert!(custom_where.contains("AND (id >= 10 OR label = 'x' -- keep comment safe\n)"));
+        assert_eq!(custom_params, vec!["%abc%"]);
         let bad_col = build_table_data_where_clause(
             &pk_meta.columns,
+            None,
             None,
             &[PgTableFilterInput {
                 column: "nonexistent".into(),
@@ -2237,6 +2472,7 @@ mod tests {
 
         let missing_val = build_table_data_where_clause(
             &pk_meta.columns,
+            None,
             None,
             &[PgTableFilterInput {
                 column: "id".into(),
@@ -2919,6 +3155,7 @@ mod tests {
                     &PgTableDataQueryOptions {
                         limit: Some(1500),
                         quick_filter: Some("DROP TABLE".into()),
+                        where_clause: None,
                         filters: vec![
                             PgTableFilterInput {
                                 column: "id".into(),
@@ -2950,6 +3187,7 @@ mod tests {
                     &PgTableDataQueryOptions {
                         limit: Some(2),
                         quick_filter: None,
+                        where_clause: None,
                         filters: vec![],
                         sort: vec![PgTableSortInput {
                             column: "id".into(),
