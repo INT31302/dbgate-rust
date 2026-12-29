@@ -1383,7 +1383,12 @@ fn pg_sql_editor_review_regressions_shortcuts_undo_confirm_and_stale_errors(
             other => panic!("expected CurrentStatement #2 after format, got {other:?}"),
         }
     });
-    vcx.simulate_keystrokes("cmd-z");
+    let undo_keystroke = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    vcx.simulate_keystrokes(undo_keystroke);
     vcx.run_until_parked();
     vcx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -1391,7 +1396,7 @@ fn pg_sql_editor_review_regressions_shortcuts_undo_confirm_and_stale_errors(
             view.read(cx)
                 .sql_text(cx)
                 .starts_with("delete from public.orders"),
-            "cmd-z must undo full-buffer SQL formatting"
+            "{undo_keystroke} must undo full-buffer SQL formatting"
         );
     });
 
