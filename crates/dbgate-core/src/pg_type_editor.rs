@@ -587,13 +587,123 @@ pub fn validate_json(raw: &str) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
+/// Formats an already-validated JSON document while preserving raw numeric tokens
+/// (preventing f64 precision loss) and duplicate object keys.
+fn format_json_preserving_tokens(raw: &str, pretty: bool) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(raw.len() + if pretty { raw.len() / 2 } else { 0 });
+    let mut depth = 0usize;
+
+    let push_indent = |buf: &mut String, level: usize| {
+        for _ in 0..level {
+            buf.push_str("  ");
+        }
+    };
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && matches!(bytes[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+
+    while i < len {
+        skip_ws(&mut i);
+        if i >= len {
+            break;
+        }
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&raw[start..i]);
+            }
+            b'{' | b'[' => {
+                let open = bytes[i] as char;
+                let close_byte = if bytes[i] == b'{' { b'}' } else { b']' };
+                i += 1;
+                out.push(open);
+                let mut peek = i;
+                skip_ws(&mut peek);
+                if peek < len && bytes[peek] == close_byte {
+                    i = peek + 1;
+                    out.push(close_byte as char);
+                } else {
+                    depth += 1;
+                    if pretty {
+                        out.push('\n');
+                        push_indent(&mut out, depth);
+                    }
+                }
+            }
+            b'}' | b']' => {
+                let close = bytes[i] as char;
+                i += 1;
+                depth = depth.saturating_sub(1);
+                if pretty {
+                    out.push('\n');
+                    push_indent(&mut out, depth);
+                }
+                out.push(close);
+            }
+            b':' => {
+                i += 1;
+                if pretty {
+                    out.push_str(": ");
+                } else {
+                    out.push(':');
+                }
+            }
+            b',' => {
+                i += 1;
+                if pretty {
+                    out.push_str(",\n");
+                    push_indent(&mut out, depth);
+                } else {
+                    out.push(',');
+                }
+            }
+            _ => {
+                let start = i;
+                while i < len
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t' | b'\r' | b'\n' | b',' | b':' | b'}' | b']' | b'{' | b'['
+                    )
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                out.push_str(&raw[start..i]);
+            }
+        }
+    }
+
+    Some(out)
+}
+
 pub fn validate_and_format_json(raw: &str) -> JsonValidationResult {
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(parsed) => JsonValidationResult {
             valid: true,
             error: None,
-            pretty: serde_json::to_string_pretty(&parsed).ok(),
-            minify: serde_json::to_string(&parsed).ok(),
+            pretty: format_json_preserving_tokens(raw, true)
+                .or_else(|| serde_json::to_string_pretty(&parsed).ok()),
+            minify: format_json_preserving_tokens(raw, false)
+                .or_else(|| serde_json::to_string(&parsed).ok()),
         },
         Err(err) => JsonValidationResult {
             valid: false,
@@ -1160,9 +1270,37 @@ pub fn validate_and_normalize_cell_str(
                     "PostgreSQL 텍스트 값에는 NUL(\\0) 문자를 포함할 수 없습니다.",
                 ));
             }
+            if let Some(max_len) = parse_pg_char_max_len(type_name) {
+                let char_len = raw.chars().count();
+                if char_len > max_len {
+                    return Err(CellValidationError::new(
+                        class,
+                        format!(
+                            "최대 {max_len}자까지 입력할 수 있습니다 (현재 {char_len}자)."
+                        ),
+                    ));
+                }
+            }
             Ok(raw.to_owned())
         }
     }
+}
+
+fn parse_pg_char_max_len(type_name: &str) -> Option<usize> {
+    let trimmed = type_name.trim();
+    if trimmed.ends_with("[]") {
+        return None;
+    }
+    let (base, rest) = trimmed.split_once('(')?;
+    let len_str = rest.strip_suffix(')')?.trim();
+    let is_char_type = matches!(
+        base.trim().to_ascii_lowercase().as_str(),
+        "character varying" | "varchar" | "character" | "char" | "bpchar"
+    );
+    if !is_char_type {
+        return None;
+    }
+    len_str.parse::<usize>().ok()
 }
 
 pub fn validate_pg_cell_value(
@@ -1284,6 +1422,7 @@ pub fn validate_and_normalize_table_changes(
         schema: input.schema.clone(),
         name: input.name.clone(),
         identity_mode: input.identity_mode,
+        primary_key_columns: input.primary_key_columns.clone(),
         inserts: normalized_inserts,
         updates: normalized_updates,
         deletes: input.deletes.clone(),
@@ -1938,6 +2077,7 @@ mod tests {
             schema: "public".into(),
             name: "order items".into(),
             identity_mode: PgIdentityMode::PrimaryKey,
+            primary_key_columns: vec![],
             inserts: vec![PgInsertRowInput { values: ins_vals }],
             updates: vec![PgUpdateRowInput {
                 identity: PgRowIdentity::PrimaryKey {
@@ -1974,6 +2114,7 @@ mod tests {
             schema: "public".into(),
             name: "order items".into(),
             identity_mode: PgIdentityMode::PrimaryKey,
+            primary_key_columns: vec![],
             inserts: vec![PgInsertRowInput { values: bad_vals }],
             updates: vec![],
             deletes: vec![],
@@ -2014,5 +2155,34 @@ mod tests {
         assert!(validate_and_normalize_cell_str("bytea", r"\400").is_err());
         assert!(validate_and_normalize_cell_str("bytea", r"\77").is_err());
         assert!(validate_and_normalize_cell_str("bytea", r"abc\").is_err());
+    }
+
+    #[test]
+    fn bounded_char_and_varchar_enforce_character_length_limit() {
+        assert_eq!(
+            validate_and_normalize_cell_str("character varying(3)", "가나다").unwrap(),
+            "가나다"
+        );
+        assert!(validate_and_normalize_cell_str("character varying(3)", "abcd").is_err());
+        assert!(validate_and_normalize_cell_str("varchar(3)", "가나다라").is_err());
+        assert!(validate_and_normalize_cell_str("character(2)", "abc").is_err());
+        assert_eq!(
+            validate_and_normalize_cell_str("character varying(3)[]", "{abcd}").unwrap(),
+            "{abcd}"
+        );
+    }
+
+    #[test]
+    fn json_formatting_preserves_high_precision_numbers_and_duplicate_keys() {
+        let raw = r#"{"big":90071992547409931234567890,"dec":1.200,"dup":1,"dup":2}"#;
+        let res = validate_and_format_json(raw);
+        assert!(res.valid, "valid JSON must pass validation: {:?}", res.error);
+        let pretty = res.pretty.expect("pretty output expected");
+        assert!(pretty.contains("90071992547409931234567890"));
+        assert!(pretty.contains("1.200"));
+        assert_eq!(pretty.matches("\"dup\"").count(), 2);
+
+        let compact = res.minify.expect("minify output expected");
+        assert_eq!(compact, raw);
     }
 }

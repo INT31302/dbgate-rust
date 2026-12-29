@@ -12,7 +12,7 @@ use openssl::error::ErrorStack;
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use postgres_openssl::MakeTlsConnector;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::future::Future;
 use std::io;
@@ -148,6 +148,161 @@ pub struct Relation {
     pub kind: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgCatalogColumn {
+    pub name: String,
+    pub type_name: String,
+    pub nullable: bool,
+    pub is_primary_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgCatalogRelation {
+    pub schema: String,
+    pub name: String,
+    pub kind: String,
+    pub columns: Vec<PgCatalogColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgCatalogFunction {
+    pub schema: String,
+    pub name: String,
+    pub args: String,
+    pub return_type: String,
+    pub is_aggregate: bool,
+    pub is_window: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgCatalogKeyword {
+    pub word: String,
+    /// PostgreSQL `pg_get_keywords().catcode`: `"U"`, `"C"`, `"T"`, or `"R"`.
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgSchemaCatalog {
+    /// Raw PostgreSQL `server_version` string (e.g. `"16.4 (Debian ...)"`), if known.
+    pub server_version: Option<String>,
+    /// Numeric PostgreSQL `server_version_num` (e.g. `160004` for 16.4, `140012` for 14.12).
+    pub server_version_num: Option<u32>,
+    pub schemas: Vec<String>,
+    pub relations: Vec<PgCatalogRelation>,
+    /// Server-supported SQL keywords fetched from `pg_catalog.pg_get_keywords()`.
+    pub keywords: Vec<PgCatalogKeyword>,
+    /// Callable functions (including installed extensions) fetched from `pg_catalog.pg_proc`.
+    pub functions: Vec<PgCatalogFunction>,
+}
+
+/// Parses a PostgreSQL version string (e.g. `"16.4"`, `"PostgreSQL 15.8 (Ubuntu)"`, `"18beta1"`,
+/// `"9.6.24"`) into PostgreSQL's `server_version_num` integer representation.
+pub fn parse_pg_version_num(raw: &str) -> Option<u32> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("PostgreSQL").or_else(|| s.strip_prefix("postgresql")) {
+        s = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/' || c == '-');
+    } else if s.len() >= 10 && s[..10].eq_ignore_ascii_case("postgresql") {
+        s = s[10..].trim_start_matches(|c: char| c.is_whitespace() || c == '/' || c == '-');
+    }
+
+    let major_digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if major_digits.is_empty() {
+        return None;
+    }
+    let major: u32 = major_digits.parse().ok()?;
+    let rest = &s[major_digits.len()..];
+
+    if major >= 10 {
+        let minor = rest
+            .strip_prefix('.')
+            .map(|after_dot| {
+                let d: String = after_dot
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                d.parse::<u32>().unwrap_or(0)
+            })
+            .unwrap_or(0);
+        Some(major.saturating_mul(10_000).saturating_add(minor.min(9_999)))
+    } else {
+        let (minor, patch) = if let Some(after_dot) = rest.strip_prefix('.') {
+            let minor_digits: String = after_dot
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let minor = minor_digits.parse::<u32>().unwrap_or(0);
+            let after_minor = &after_dot[minor_digits.len()..];
+            let patch = after_minor
+                .strip_prefix('.')
+                .map(|after_dot2| {
+                    let p: String = after_dot2
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    p.parse::<u32>().unwrap_or(0)
+                })
+                .unwrap_or(0);
+            (minor, patch)
+        } else {
+            (0, 0)
+        };
+        Some(
+            major
+                .saturating_mul(10_000)
+                .saturating_add(minor.min(99).saturating_mul(100))
+                .saturating_add(patch.min(99)),
+        )
+    }
+}
+
+/// Extracts the PostgreSQL major version number (e.g. `16`, `14`, `9`) from a version string.
+pub fn parse_pg_major_version(raw: &str) -> Option<u32> {
+    parse_pg_version_num(raw).map(|num| num / 10_000)
+}
+
+impl PgSchemaCatalog {
+    /// Returns the PostgreSQL major version (e.g. `16` for `160004`, `14` for `"14.12"`).
+    pub fn pg_major_version(&self) -> Option<u32> {
+        self.server_version_num
+            .or_else(|| self.server_version.as_deref().and_then(parse_pg_version_num))
+            .map(|num| num / 10_000)
+    }
+
+    /// Returns a compact display label like `"PG 16.4"` or `"PG 18"`.
+    pub fn version_badge(&self) -> Option<String> {
+        let num = self
+            .server_version_num
+            .or_else(|| self.server_version.as_deref().and_then(parse_pg_version_num))?;
+        let major = num / 10_000;
+        if major >= 10 {
+            let minor = num % 10_000;
+            if minor > 0 {
+                Some(format!("PG {major}.{minor}"))
+            } else {
+                Some(format!("PG {major}"))
+            }
+        } else if major > 0 {
+            let minor = (num / 100) % 100;
+            let patch = num % 100;
+            if patch > 0 {
+                Some(format!("PG {major}.{minor}.{patch}"))
+            } else {
+                Some(format!("PG {major}.{minor}"))
+            }
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResult {
@@ -157,6 +312,65 @@ pub struct QueryResult {
     pub truncated: bool,
     pub truncation_reason: Option<TruncationReason>,
     pub statement_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementExecutionStatus {
+    Success,
+    Error,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementExecutionOutcome {
+    pub index: usize,
+    pub sql: String,
+    pub preview: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub status: StatementExecutionStatus,
+    pub result: Option<QueryResult>,
+    pub error: Option<CommandError>,
+    pub error_position: Option<u32>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptExecutionResult {
+    pub statements: Vec<StatementExecutionOutcome>,
+    pub total_elapsed_ms: u64,
+    pub succeeded_count: usize,
+    pub failed_index: Option<usize>,
+    pub cancelled: bool,
+    pub disconnected: bool,
+}
+
+#[derive(Clone)]
+pub struct PgCancelHandle {
+    token: tokio_postgres::CancelToken,
+    tls: TlsPolicy,
+    tls_connector: Option<MakeTlsConnector>,
+}
+
+impl PgCancelHandle {
+    pub async fn cancel(&self) {
+        let cancel_limit = Duration::from_secs(CANCEL_TIMEOUT_SECS);
+        match self.tls {
+            TlsPolicy::Disable => {
+                let _ = timeout(cancel_limit, self.token.cancel_query(NoTls)).await;
+            }
+            _ => {
+                if let Some(connector) = self.tls_connector.clone() {
+                    let _ = timeout(cancel_limit, self.token.cancel_query(connector)).await;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +383,7 @@ struct ConnectionSpec {
     user: String,
     explicit_database: Option<String>,
     ssl_certs: Option<LoadedSslCerts>,
+    uri_options: BTreeMap<String, String>,
 }
 
 pub struct Database {
@@ -199,6 +414,7 @@ pub(crate) struct ExtractedPostgresProfile {
     pub ssh_tunnel: Option<SshTunnelConfig>,
     pub ssl_certs: Option<SslCertSummary>,
     pub client_key_password: Option<String>,
+    pub pg_options: Option<BTreeMap<String, String>>,
 }
 
 pub(crate) fn extract_profile_parts(
@@ -215,6 +431,7 @@ pub(crate) fn extract_profile_parts(
         Some(norm) => (Some(norm.summary), norm.client_key_password),
         None => (None, None),
     };
+    let pg_options = (!spec.uri_options.is_empty()).then_some(spec.uri_options);
     Ok(ExtractedPostgresProfile {
         host: spec.host,
         port: spec.port,
@@ -225,6 +442,7 @@ pub(crate) fn extract_profile_parts(
         ssh_tunnel,
         ssl_certs,
         client_key_password,
+        pg_options,
     })
 }
 
@@ -398,6 +616,13 @@ fn parse_uri(
             .map(str::to_owned)
     };
 
+    let mut uri_options = BTreeMap::new();
+    for (k, v) in &normalized_pairs {
+        if k != "sslmode" {
+            uri_options.insert(k.clone(), v.clone());
+        }
+    }
+
     Ok(ConnectionSpec {
         config,
         tls,
@@ -407,6 +632,7 @@ fn parse_uri(
         user,
         explicit_database,
         ssl_certs: None,
+        uri_options,
     })
 }
 
@@ -471,6 +697,7 @@ fn build_params(
         user: user.to_owned(),
         explicit_database,
         ssl_certs: None,
+        uri_options: BTreeMap::new(),
     })
 }
 
@@ -1029,6 +1256,203 @@ const DATABASES_QUERY_SQL: &str = "SELECT datname::text
  WHERE NOT datistemplate AND datallowconn
  ORDER BY datname";
 
+const SCHEMA_CATALOG_QUERY_SQL: &str = "SELECT n.nspname::text,
+        c.relname::text,
+        CASE c.relkind
+          WHEN 'v' THEN 'view'
+          WHEN 'm' THEN 'materialized_view'
+          WHEN 'f' THEN 'foreign_table'
+          ELSE 'table'
+        END,
+        a.attname::text,
+        CASE WHEN a.attnum IS NOT NULL
+          THEN pg_catalog.format_type(a.atttypid, a.atttypmod)::text
+        END,
+        CASE WHEN a.attnum IS NOT NULL
+          THEN NOT a.attnotnull
+        END,
+        (pk.attnum IS NOT NULL)
+ FROM pg_catalog.pg_class c
+ JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ LEFT JOIN pg_catalog.pg_attribute a
+   ON a.attrelid = c.oid
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+ LEFT JOIN (
+   SELECT con.conrelid, unnest(con.conkey) AS attnum
+   FROM pg_catalog.pg_constraint con
+   WHERE con.contype = 'p'
+ ) pk ON pk.conrelid = c.oid AND pk.attnum = a.attnum
+ WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+   AND n.nspname !~ '^pg_(toast|temp)'
+ ORDER BY n.nspname, c.relname, a.attnum";
+
+const SERVER_VERSION_NUM_QUERY_SQL: &str = "SELECT current_setting('server_version_num')::int4";
+
+const KEYWORDS_CATALOG_QUERY_SQL: &str = "SELECT word::text, catcode::text
+ FROM pg_catalog.pg_get_keywords()
+ ORDER BY word";
+
+const FUNCTIONS_CATALOG_QUERY_SQL_PG11_PLUS: &str = "SELECT DISTINCT ON ((n.nspname = 'pg_catalog'), n.nspname, p.proname)
+        n.nspname::text,
+        p.proname::text,
+        pg_catalog.pg_get_function_identity_arguments(p.oid)::text,
+        pg_catalog.format_type(p.prorettype, NULL)::text,
+        p.prokind::text
+ FROM pg_catalog.pg_proc p
+ JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+ JOIN pg_catalog.pg_type t ON t.oid = p.prorettype
+ WHERE p.prokind IN ('f', 'a', 'w')
+   AND t.typname NOT IN (
+     'internal', 'trigger', 'event_trigger', 'cstring', 'opaque',
+     'fdw_handler', 'index_am_handler', 'table_am_handler',
+     'tsm_handler', 'language_handler'
+   )
+   AND LEFT(p.proname, 1) <> '_'
+   AND p.proname !~ '^(ri_fkey_|bt[a-z0-9]+cmp|hash[a-z0-9]+|gist|gin|spgist|brin)'
+   AND NOT EXISTS (
+     SELECT 1
+     FROM pg_catalog.pg_type pt
+     WHERE pt.typinput = p.oid
+        OR pt.typoutput = p.oid
+        OR pt.typreceive = p.oid
+        OR pt.typsend = p.oid
+   )
+   AND (
+     n.nspname = 'pg_catalog'
+     OR (
+       n.nspname NOT IN ('information_schema')
+       AND n.nspname !~ '^pg_(toast|temp)'
+     )
+   )
+ ORDER BY (n.nspname = 'pg_catalog'), n.nspname, p.proname, p.pronargs
+ LIMIT 2500";
+
+const FUNCTIONS_CATALOG_QUERY_SQL_LEGACY: &str = "SELECT DISTINCT ON ((n.nspname = 'pg_catalog'), n.nspname, p.proname)
+        n.nspname::text,
+        p.proname::text,
+        pg_catalog.pg_get_function_identity_arguments(p.oid)::text,
+        pg_catalog.format_type(p.prorettype, NULL)::text,
+        CASE WHEN p.proisagg THEN 'a' WHEN p.proiswindow THEN 'w' ELSE 'f' END::text
+ FROM pg_catalog.pg_proc p
+ JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+ JOIN pg_catalog.pg_type t ON t.oid = p.prorettype
+ WHERE t.typname NOT IN (
+     'internal', 'trigger', 'event_trigger', 'cstring', 'opaque',
+     'fdw_handler', 'index_am_handler', 'tsm_handler', 'language_handler'
+   )
+   AND LEFT(p.proname, 1) <> '_'
+   AND p.proname !~ '^(ri_fkey_|bt[a-z0-9]+cmp|hash[a-z0-9]+|gist|gin|spgist|brin)'
+   AND NOT EXISTS (
+     SELECT 1
+     FROM pg_catalog.pg_type pt
+     WHERE pt.typinput = p.oid
+        OR pt.typoutput = p.oid
+        OR pt.typreceive = p.oid
+        OR pt.typsend = p.oid
+   )
+   AND (
+     n.nspname = 'pg_catalog'
+     OR (
+       n.nspname NOT IN ('information_schema')
+       AND n.nspname !~ '^pg_(toast|temp)'
+     )
+   )
+ ORDER BY (n.nspname = 'pg_catalog'), n.nspname, p.proname, p.pronargs
+ LIMIT 2500";
+
+fn rows_to_schema_catalog(
+    rows: &[tokio_postgres::Row],
+    server_version: Option<String>,
+    server_version_num: Option<u32>,
+    keyword_rows: Option<&[tokio_postgres::Row]>,
+    function_rows: Option<&[tokio_postgres::Row]>,
+) -> PgSchemaCatalog {
+    let mut schemas: Vec<String> = Vec::new();
+    let mut relations: Vec<PgCatalogRelation> = Vec::new();
+
+    for row in rows {
+        let schema: String = row.get(0);
+        let name: String = row.get(1);
+        let kind: String = row.get(2);
+        let col_name: Option<String> = row.get(3);
+        let col_type: Option<String> = row.get(4);
+        let col_nullable: Option<bool> = row.get(5);
+        let col_pk: bool = row.get(6);
+
+        if schemas.last().map(String::as_str) != Some(schema.as_str())
+            && !schemas.iter().any(|s| s == &schema)
+        {
+            schemas.push(schema.clone());
+        }
+
+        let needs_new = relations
+            .last()
+            .is_none_or(|rel| rel.schema != schema || rel.name != name);
+        if needs_new {
+            relations.push(PgCatalogRelation {
+                schema,
+                name,
+                kind,
+                columns: Vec::new(),
+            });
+        }
+
+        if let (Some(col_name), Some(type_name)) = (col_name, col_type)
+            && let Some(rel) = relations.last_mut()
+            && !rel.columns.iter().any(|c| c.name == col_name)
+        {
+            rel.columns.push(PgCatalogColumn {
+                name: col_name,
+                type_name,
+                nullable: col_nullable.unwrap_or(true),
+                is_primary_key: col_pk,
+            });
+        }
+    }
+
+    let keywords = keyword_rows
+        .map(|krows| {
+            krows
+                .iter()
+                .map(|r| PgCatalogKeyword {
+                    word: r.get::<_, String>(0),
+                    category: r.get::<_, String>(1),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let functions = function_rows
+        .map(|frows| {
+            frows
+                .iter()
+                .map(|r| {
+                    let kind: String = r.get(4);
+                    PgCatalogFunction {
+                        schema: r.get(0),
+                        name: r.get(1),
+                        args: r.get(2),
+                        return_type: r.get(3),
+                        is_aggregate: kind == "a",
+                        is_window: kind == "w",
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    PgSchemaCatalog {
+        server_version,
+        server_version_num,
+        schemas,
+        relations,
+        keywords,
+        functions,
+    }
+}
+
 fn rows_to_relations(rows: &[tokio_postgres::Row]) -> Vec<Relation> {
     rows.iter()
         .map(|r| Relation {
@@ -1309,6 +1733,10 @@ impl Database {
                 .is_some_and(SshTunnel::is_closed)
     }
 
+    pub(crate) fn abort_connection(&self) {
+        self.driver.abort();
+    }
+
     #[cfg(test)]
     pub async fn databases(&self) -> Vec<String> {
         let query_res = timeout(
@@ -1416,21 +1844,48 @@ impl Database {
         self.query_timeout = duration;
     }
 
+    pub fn cancel_handle(&self) -> PgCancelHandle {
+        let tls_connector = match self.tls {
+            TlsPolicy::Disable => None,
+            policy => self
+                .tls_connector
+                .clone()
+                .or_else(|| make_tls_connector(policy, self.spec.ssl_certs.as_ref()).ok()),
+        };
+        PgCancelHandle {
+            token: self.client.cancel_token(),
+            tls: self.tls,
+            tls_connector,
+        }
+    }
+
     async fn cancel_best_effort(&self) {
-        let token = self.client.cancel_token();
-        let cancel_limit = Duration::from_secs(CANCEL_TIMEOUT_SECS);
-        match self.tls {
-            TlsPolicy::Disable => {
-                let _ = timeout(cancel_limit, token.cancel_query(NoTls)).await;
+        self.cancel_handle().cancel().await;
+    }
+
+    async fn bounded_with_error_position<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, Error>>,
+    ) -> Result<T, (CommandError, Option<u32>)> {
+        match timeout(self.query_timeout, operation).await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => {
+                let pos = err.as_db_error().and_then(|db_err| match db_err.position() {
+                    Some(tokio_postgres::error::ErrorPosition::Original(p)) => Some(*p),
+                    _ => None,
+                });
+                Err((classify_pg_error(&err, self.tls, false), pos))
             }
-            policy => {
-                let connector = self
-                    .tls_connector
-                    .clone()
-                    .or_else(|| make_tls_connector(policy, self.spec.ssl_certs.as_ref()).ok());
-                if let Some(connector) = connector {
-                    let _ = timeout(cancel_limit, token.cancel_query(connector)).await;
-                }
+            Err(_) => {
+                self.cancel_best_effort().await;
+                self.driver.abort();
+                Err((
+                    CommandError::timeout(format!(
+                        "쿼리가 {}초를 초과하여 세션 연결을 종료했습니다. 다시 연결한 뒤 실행하세요. 이전 SQL은 자동으로 재실행되지 않습니다.",
+                        self.query_timeout.as_secs()
+                    )),
+                    None,
+                ))
             }
         }
     }
@@ -1439,17 +1894,9 @@ impl Database {
         &self,
         operation: impl std::future::Future<Output = Result<T, Error>>,
     ) -> Result<T, CommandError> {
-        match timeout(self.query_timeout, operation).await {
-            Ok(result) => result.map_err(|err| classify_pg_error(&err, self.tls, false)),
-            Err(_) => {
-                self.cancel_best_effort().await;
-                self.driver.abort();
-                Err(CommandError::timeout(format!(
-                    "쿼리가 {}초를 초과하여 세션 연결을 종료했습니다. 다시 연결한 뒤 실행하세요. 이전 SQL은 자동으로 재실행되지 않습니다.",
-                    self.query_timeout.as_secs()
-                )))
-            }
-        }
+        self.bounded_with_error_position(operation)
+            .await
+            .map_err(|(err, _)| err)
     }
 
     #[cfg(test)]
@@ -1468,118 +1915,429 @@ impl Database {
         Ok(rows_to_relations(&rows))
     }
 
-    async fn calls_volatile_function(&self, names: &[String]) -> bool {
-        if names.is_empty() {
-            return false;
-        }
-        self.client
-            .query_typed_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc
-                 WHERE proname = ANY ($1) AND provolatile = 'v')",
-                &[(&names, Type::NAME_ARRAY)],
-            )
-            .await
-            .map_or(true, |row| row.get(0))
-    }
-
-    pub async fn execute(&self, sql: &str) -> Result<QueryResult, CommandError> {
+    pub async fn pg_schema_catalog(&self) -> Result<PgSchemaCatalog, CommandError> {
         if self.is_closed() {
             return Err(CommandError::connection_closed(
                 None,
                 "PostgreSQL 연결이 종료되었습니다. 다시 연결해 주세요.",
             ));
         }
+
+        let parsed_major = parse_pg_major_version(&self.info.server_version);
+        let functions_sql = if parsed_major.is_some_and(|major| major < 11) {
+            FUNCTIONS_CATALOG_QUERY_SQL_LEGACY
+        } else {
+            FUNCTIONS_CATALOG_QUERY_SQL_PG11_PLUS
+        };
+
+        let (rel_rows, ver_row, kw_rows, fn_rows) = self
+            .bounded(async {
+                let (rels, ver, kws, fns) = tokio::join!(
+                    self.client.query_typed(SCHEMA_CATALOG_QUERY_SQL, &[]),
+                    self.client.query_typed_one(SERVER_VERSION_NUM_QUERY_SQL, &[]),
+                    self.client.query_typed(KEYWORDS_CATALOG_QUERY_SQL, &[]),
+                    self.client.query_typed(functions_sql, &[]),
+                );
+                let rel_rows = rels?;
+                Ok((rel_rows, ver.ok(), kws.ok(), fns.ok()))
+            })
+            .await?;
+
+        let server_version_num = ver_row
+            .and_then(|r| u32::try_from(r.get::<_, i32>(0)).ok())
+            .or_else(|| parse_pg_version_num(&self.info.server_version));
+        let server_version = (!self.info.server_version.trim().is_empty())
+            .then(|| self.info.server_version.clone());
+
+        Ok(rows_to_schema_catalog(
+            &rel_rows,
+            server_version,
+            server_version_num,
+            kw_rows.as_deref(),
+            fn_rows.as_deref(),
+        ))
+    }
+
+    async fn calls_volatile_function(
+        &self,
+        names: &[String],
+        relations: &[String],
+    ) -> Result<bool, tokio_postgres::Error> {
+        if names.is_empty() && relations.is_empty() {
+            return Ok(false);
+        }
+        let row = self
+            .client
+            .query_typed_one(
+                "SELECT
+                    EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_proc
+                        WHERE proname = ANY ($1) AND provolatile = 'v'
+                    )
+                    OR EXISTS (
+                        WITH RECURSIVE target_rules AS (
+                            SELECT r.oid
+                            FROM pg_catalog.pg_class c
+                            JOIN pg_catalog.pg_rewrite r ON r.ev_class = c.oid
+                            WHERE c.relname = ANY ($2)
+                        ),
+                        deps(objid, depth) AS (
+                            SELECT oid, 0 FROM target_rules
+                            UNION
+                            SELECT d.refobjid, deps.depth + 1
+                            FROM deps
+                            JOIN pg_catalog.pg_depend d ON d.objid = deps.objid
+                            WHERE deps.depth < 16
+                              AND d.refclassid IN (
+                                  'pg_catalog.pg_proc'::regclass,
+                                  'pg_catalog.pg_class'::regclass,
+                                  'pg_catalog.pg_rewrite'::regclass
+                              )
+                            UNION
+                            SELECT r2.oid, deps.depth + 1
+                            FROM deps
+                            JOIN pg_catalog.pg_rewrite r2 ON r2.ev_class = deps.objid
+                            WHERE deps.depth < 16
+                        )
+                        SELECT 1
+                        FROM deps
+                        JOIN pg_catalog.pg_proc p ON p.oid = deps.objid
+                        WHERE p.provolatile = 'v'
+                    )",
+                &[(&names, Type::NAME_ARRAY), (&relations, Type::NAME_ARRAY)],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    async fn execute_one_with_position(
+        &self,
+        sql: &str,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<QueryResult, (CommandError, Option<u32>)> {
+        if self.is_closed() {
+            return Err((
+                CommandError::connection_closed(
+                    None,
+                    "PostgreSQL 연결이 종료되었습니다. 다시 연결해 주세요.",
+                ),
+                None,
+            ));
+        }
         if sql.trim().is_empty() {
+            return Err((
+                CommandError::validation("실행할 SQL 문을 입력하세요.", false),
+                None,
+            ));
+        }
+
+        let candidate_limit = if preview::supports_limit(&self.info.server_version) {
+            preview::limit_query(sql, MAX_PREVIEW_ROWS + 1)
+        } else {
+            None
+        };
+        let mut applied_limit: Option<preview::LimitedQuery> = None;
+
+        let res = self
+            .bounded_with_error_position(async {
+                if let Some(query) = candidate_limit {
+                    match self
+                        .calls_volatile_function(&query.called_names, &query.referenced_relations)
+                        .await
+                    {
+                        Ok(false) => {
+                            applied_limit = Some(query);
+                        }
+                        Ok(true) => {}
+                        Err(err) => {
+                            // Propagate cancellation (`57014`) or connection loss instead of
+                            // silently continuing to execute the un-limited raw SQL.
+                            if err.code().is_some_and(|c| c.code() == "57014") || err.is_closed() {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    return Ok(None);
+                }
+
+                let query_text = applied_limit.as_ref().map_or(sql, |q| q.sql.as_str());
+                let stream = self.client.simple_query_raw(query_text).await?;
+                tokio::pin!(stream);
+                let mut result = QueryResult::default();
+                let mut remaining = MAX_PREVIEW_BYTES;
+                let mut completed = false;
+                let mut statement_count = 0usize;
+
+                while let Some(event) = stream.try_next().await? {
+                    match event {
+                        SimpleQueryMessage::RowDescription(cols) => {
+                            if completed {
+                                result = QueryResult::default();
+                                remaining = MAX_PREVIEW_BYTES;
+                                completed = false;
+                            }
+                            result.columns = cols.iter().map(|c| c.name().to_owned()).collect();
+                        }
+                        SimpleQueryMessage::Row(row) => {
+                            if completed {
+                                result = QueryResult::default();
+                                remaining = MAX_PREVIEW_BYTES;
+                                completed = false;
+                            }
+                            if result.truncated {
+                                continue;
+                            }
+                            if result.rows.len() >= MAX_PREVIEW_ROWS {
+                                result.truncated = true;
+                                result.truncation_reason = Some(TruncationReason::Rows);
+                                continue;
+                            }
+                            let col_count = row.len();
+                            let mut values = Vec::with_capacity(col_count);
+                            let mut row_bytes = 0usize;
+                            let mut exceeded = false;
+                            for i in 0..col_count {
+                                let val = row.get(i);
+                                row_bytes += 8 + val.map_or(0, str::len);
+                                if row_bytes > remaining {
+                                    exceeded = true;
+                                    break;
+                                }
+                                values.push(val.map(str::to_owned));
+                            }
+                            if exceeded {
+                                result.truncated = true;
+                                result.truncation_reason = Some(TruncationReason::Bytes);
+                            } else {
+                                remaining -= row_bytes;
+                                result.rows.push(values);
+                            }
+                        }
+                        SimpleQueryMessage::CommandComplete(count) => {
+                            if completed {
+                                result = QueryResult::default();
+                                remaining = MAX_PREVIEW_BYTES;
+                            }
+                            result.count = count;
+                            statement_count += 1;
+                            completed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                result.statement_count = statement_count;
+                if applied_limit.is_some() {
+                    result.count = result.count.min(MAX_PREVIEW_ROWS as u64);
+                }
+                Ok(Some(result))
+            })
+            .await;
+
+        match res {
+            Ok(Some(result)) => Ok(result),
+            Ok(None) => Err((
+                CommandError::sql(
+                    Some("57014".to_owned()),
+                    "사용자 요청에 의해 쿼리 실행이 취소되었습니다.",
+                ),
+                None,
+            )),
+            Err((err, raw_pos)) => {
+                let mapped_pos = raw_pos.and_then(|pos| match &applied_limit {
+                    Some(q) => q.map_error_position(pos),
+                    None => Some(pos),
+                });
+                Err((err, mapped_pos))
+            }
+        }
+    }
+
+    pub async fn execute(&self, sql: &str) -> Result<QueryResult, CommandError> {
+        self.execute_one_with_position(sql, None)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    pub async fn execute_script(
+        &self,
+        sql: &str,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<ScriptExecutionResult, CommandError> {
+        if self.is_closed() {
+            return Err(CommandError::connection_closed(
+                None,
+                "PostgreSQL 연결이 종료되었습니다. 다시 연결해 주세요.",
+            ));
+        }
+        let parsed = crate::pg_sql::split_sql_statements(sql);
+        if parsed.is_empty() {
             return Err(CommandError::validation(
                 "실행할 SQL 문을 입력하세요.",
                 false,
             ));
         }
 
-        self.bounded(async {
-            let limited = match preview::limit_query(sql, MAX_PREVIEW_ROWS + 1) {
-                Some(query)
-                    if preview::supports_limit(&self.info.server_version)
-                        && !self.calls_volatile_function(&query.called_names).await =>
-                {
-                    Some(query.sql)
-                }
-                _ => None,
-            };
-            let stream = self
-                .client
-                .simple_query_raw(limited.as_deref().unwrap_or(sql))
-                .await?;
-            tokio::pin!(stream);
-            let mut result = QueryResult::default();
-            let mut remaining = MAX_PREVIEW_BYTES;
-            let mut completed = false;
-            let mut statement_count = 0usize;
+        let total_started = Instant::now();
+        let mut outcomes = Vec::with_capacity(parsed.len());
+        let mut succeeded_count = 0usize;
+        let mut failed_index = None;
+        let mut cancelled = false;
+        let mut disconnected = false;
 
-            while let Some(event) = stream.try_next().await? {
-                match event {
-                    SimpleQueryMessage::RowDescription(cols) => {
-                        if completed {
-                            result = QueryResult::default();
-                            remaining = MAX_PREVIEW_BYTES;
-                            completed = false;
-                        }
-                        result.columns = cols.iter().map(|c| c.name().to_owned()).collect();
+        for (ix, stmt) in parsed.iter().enumerate() {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                cancelled = true;
+                for skipped in &parsed[ix..] {
+                    outcomes.push(StatementExecutionOutcome {
+                        index: skipped.index,
+                        sql: skipped.text.clone(),
+                        preview: skipped.preview.clone(),
+                        start_line: skipped.start_line,
+                        end_line: skipped.end_line,
+                        byte_start: skipped.range.start,
+                        byte_end: skipped.range.end,
+                        status: StatementExecutionStatus::Skipped,
+                        result: None,
+                        error: None,
+                        error_position: None,
+                        elapsed_ms: 0,
+                    });
+                }
+                break;
+            }
+
+            let stmt_started = Instant::now();
+            match self.execute_one_with_position(&stmt.text, cancel_flag).await {
+                Ok(qr) => {
+                    succeeded_count += 1;
+                    outcomes.push(StatementExecutionOutcome {
+                        index: stmt.index,
+                        sql: stmt.text.clone(),
+                        preview: stmt.preview.clone(),
+                        start_line: stmt.start_line,
+                        end_line: stmt.end_line,
+                        byte_start: stmt.range.start,
+                        byte_end: stmt.range.end,
+                        status: StatementExecutionStatus::Success,
+                        result: Some(qr),
+                        error: None,
+                        error_position: None,
+                        elapsed_ms: stmt_started.elapsed().as_millis() as u64,
+                    });
+                }
+                Err((err, error_position)) => {
+                    if err.code.as_deref() == Some("57014")
+                        || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+                    {
+                        cancelled = true;
                     }
-                    SimpleQueryMessage::Row(row) => {
-                        if completed {
-                            result = QueryResult::default();
-                            remaining = MAX_PREVIEW_BYTES;
-                            completed = false;
-                        }
-                        if result.truncated {
-                            continue;
-                        }
-                        if result.rows.len() >= MAX_PREVIEW_ROWS {
-                            result.truncated = true;
-                            result.truncation_reason = Some(TruncationReason::Rows);
-                            continue;
-                        }
-                        let col_count = row.len();
-                        let mut values = Vec::with_capacity(col_count);
-                        let mut row_bytes = 0usize;
-                        let mut exceeded = false;
-                        for i in 0..col_count {
-                            let val = row.get(i);
-                            row_bytes += 8 + val.map_or(0, str::len);
-                            if row_bytes > remaining {
-                                exceeded = true;
-                                break;
-                            }
-                            values.push(val.map(str::to_owned));
-                        }
-                        if exceeded {
-                            result.truncated = true;
-                            result.truncation_reason = Some(TruncationReason::Bytes);
-                        } else {
-                            remaining -= row_bytes;
-                            result.rows.push(values);
-                        }
+                    if err.disconnected || self.is_closed() {
+                        disconnected = true;
                     }
-                    SimpleQueryMessage::CommandComplete(count) => {
-                        if completed {
-                            result = QueryResult::default();
-                            remaining = MAX_PREVIEW_BYTES;
-                        }
-                        result.count = count;
-                        statement_count += 1;
-                        completed = true;
+                    failed_index = Some(stmt.index);
+                    outcomes.push(StatementExecutionOutcome {
+                        index: stmt.index,
+                        sql: stmt.text.clone(),
+                        preview: stmt.preview.clone(),
+                        start_line: stmt.start_line,
+                        end_line: stmt.end_line,
+                        byte_start: stmt.range.start,
+                        byte_end: stmt.range.end,
+                        status: StatementExecutionStatus::Error,
+                        result: None,
+                        error: Some(err),
+                        error_position,
+                        elapsed_ms: stmt_started.elapsed().as_millis() as u64,
+                    });
+                    for skipped in &parsed[ix + 1..] {
+                        outcomes.push(StatementExecutionOutcome {
+                            index: skipped.index,
+                            sql: skipped.text.clone(),
+                            preview: skipped.preview.clone(),
+                            start_line: skipped.start_line,
+                            end_line: skipped.end_line,
+                            byte_start: skipped.range.start,
+                            byte_end: skipped.range.end,
+                            status: StatementExecutionStatus::Skipped,
+                            result: None,
+                            error: None,
+                            error_position: None,
+                            elapsed_ms: 0,
+                        });
                     }
-                    _ => {}
+                    break;
                 }
             }
-            result.statement_count = statement_count;
-            if limited.is_some() {
-                result.count = result.count.min(MAX_PREVIEW_ROWS as u64);
-            }
-            Ok(result)
+        }
+
+        Ok(ScriptExecutionResult {
+            statements: outcomes,
+            total_elapsed_ms: total_started.elapsed().as_millis() as u64,
+            succeeded_count,
+            failed_index,
+            cancelled,
+            disconnected,
         })
-        .await
+    }
+
+    pub async fn explain(
+        &self,
+        sql: &str,
+        mode: crate::pg_explain::ExplainMode,
+    ) -> Result<crate::pg_explain::PgExplainPlan, CommandError> {
+        if self.is_closed() {
+            return Err(CommandError::connection_closed(
+                None,
+                "PostgreSQL 연결이 종료되었습니다. 다시 연결해 주세요.",
+            ));
+        }
+        let (explain_sql, body) = crate::pg_explain::build_explain_sql(sql, mode)?;
+        let started = Instant::now();
+
+        // Use Extended Query Protocol (`query_typed`) so PostgreSQL itself rejects any hidden
+        // multi-statement injection (`42601: cannot insert multiple commands into a prepared statement`).
+        struct RawPgJsonText(String);
+        impl<'a> tokio_postgres::types::FromSql<'a> for RawPgJsonText {
+            fn from_sql(
+                ty: &Type,
+                raw: &'a [u8],
+            ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+                let bytes = if *ty == Type::JSONB && raw.first() == Some(&1) {
+                    &raw[1..]
+                } else {
+                    raw
+                };
+                Ok(Self(std::str::from_utf8(bytes)?.to_owned()))
+            }
+
+            fn accepts(ty: &Type) -> bool {
+                matches!(
+                    *ty,
+                    Type::JSON | Type::JSONB | Type::TEXT | Type::VARCHAR | Type::UNKNOWN
+                )
+            }
+        }
+
+        let raw_json = self
+            .bounded(async {
+                let rows = self.client.query_typed(&explain_sql, &[]).await?;
+                let chunks: Vec<String> = rows
+                    .iter()
+                    .filter_map(|row| row.try_get::<_, RawPgJsonText>(0).ok().map(|v| v.0))
+                    .collect();
+                Ok(chunks.join("\n"))
+            })
+            .await?;
+
+        crate::pg_explain::parse_explain_json(
+            &raw_json,
+            &body,
+            mode,
+            started.elapsed().as_millis() as u64,
+        )
     }
 }
 

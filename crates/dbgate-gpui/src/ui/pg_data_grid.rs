@@ -52,6 +52,18 @@ pub enum PgDataGridEvent {
         connection_id: String,
         sql: String,
     },
+    FilterChanged {
+        where_clause: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingGridQuery {
+    where_clause: String,
+    quick_filter: String,
+    sort: Vec<PgTableSortInput>,
+    offset: usize,
+    page_size: PageSizeOption,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -345,6 +357,7 @@ pub fn build_pg_table_changes_input(
     schema: &str,
     name: &str,
     identity_mode: PgIdentityMode,
+    primary_key_columns: &[String],
     col_meta: &[PgColumnMeta],
     rows: &[PgDataRow],
     row_snapshots: &HashMap<String, PgDataRow>,
@@ -395,6 +408,7 @@ pub fn build_pg_table_changes_input(
         schema: schema.to_owned(),
         name: name.to_owned(),
         identity_mode,
+        primary_key_columns: primary_key_columns.to_vec(),
         inserts,
         updates,
         deletes,
@@ -1940,7 +1954,7 @@ impl PgDataGridView {
             loading: !initial_db_switching,
             applying: false,
             pending_post_apply_reload: false,
-            load_interrupted: false,
+            load_interrupted: initial_db_switching,
             db_switching: initial_db_switching,
             disconnected: false,
             session_generation: initial_session_generation,
@@ -2211,10 +2225,16 @@ impl PgDataGridView {
     pub fn build_pending_changes_preview(&self, cx: &App) -> PgTableChangesInput {
         let table = self.table_state.read(cx);
         let delegate = table.delegate();
+        let pk_cols = delegate
+            .data
+            .as_ref()
+            .map(|d| d.primary_key_columns.as_slice())
+            .unwrap_or(&[]);
         build_pg_table_changes_input(
             &self.schema,
             &self.table_name,
             delegate.identity_mode,
+            pk_cols,
             &delegate.col_meta,
             delegate.rows(),
             &delegate.staged_row_snapshots,
@@ -2272,13 +2292,24 @@ impl PgDataGridView {
             || self.commit_inline_edit(window, cx)
     }
 
+    fn current_query(&self) -> PendingGridQuery {
+        PendingGridQuery {
+            where_clause: self.applied_where_clause.clone(),
+            quick_filter: self.applied_quick_filter.clone(),
+            sort: self.active_sort.clone(),
+            offset: self.offset,
+            page_size: self.page_size,
+        }
+    }
+
     fn run_quick_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_reload_for_dirty_state(window, cx) {
             return;
         }
-        self.applied_quick_filter = self.filter_input.read(cx).value().trim().to_owned();
-        self.offset = 0;
-        self.reload_data(window, cx);
+        let mut req = self.current_query();
+        req.quick_filter = self.filter_input.read(cx).value().trim().to_owned();
+        req.offset = 0;
+        self.reload_data_with_query(req, window, cx);
     }
 
     pub fn where_text(&self, cx: &App) -> String {
@@ -2340,30 +2371,32 @@ impl PgDataGridView {
         self.where_suggestions_force = false;
         self.where_suggestion_idx = None;
         let raw = self.where_input.read(cx).value().to_string();
-        match normalize_custom_where_clause(&raw) {
+        let next_where = match normalize_custom_where_clause(&raw) {
             Ok(Some(cleaned)) => {
                 if cleaned != raw {
                     self.where_input
                         .update(cx, |input, cx| input.set_value(cleaned.clone(), window, cx));
                 }
-                self.applied_where_clause = cleaned;
+                cleaned
             }
             Ok(None) => {
                 if !raw.is_empty() {
                     self.where_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
                 }
-                self.applied_where_clause.clear();
+                String::new()
             }
             Err(err) => {
                 self.error_message = Some(err.message);
                 cx.notify();
                 return;
             }
-        }
-        self.applied_quick_filter = self.filter_input.read(cx).value().trim().to_owned();
-        self.offset = 0;
-        self.reload_data(window, cx);
+        };
+        let mut req = self.current_query();
+        req.where_clause = next_where;
+        req.quick_filter = self.filter_input.read(cx).value().trim().to_owned();
+        req.offset = 0;
+        self.reload_data_with_query(req, window, cx);
     }
 
     pub fn set_where_text_and_apply(
@@ -2402,9 +2435,10 @@ impl PgDataGridView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.error_message = None;
         if had_applied {
-            self.applied_where_clause.clear();
-            self.offset = 0;
-            self.reload_data(window, cx);
+            let mut req = self.current_query();
+            req.where_clause.clear();
+            req.offset = 0;
+            self.reload_data_with_query(req, window, cx);
         } else {
             cx.notify();
         }
@@ -2418,9 +2452,10 @@ impl PgDataGridView {
         self.filter_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         if had_applied {
-            self.applied_quick_filter.clear();
-            self.offset = 0;
-            self.reload_data(window, cx);
+            let mut req = self.current_query();
+            req.quick_filter.clear();
+            req.offset = 0;
+            self.reload_data_with_query(req, window, cx);
         } else {
             cx.notify();
         }
@@ -2441,10 +2476,11 @@ impl PgDataGridView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.error_message = None;
         if had_applied {
-            self.applied_where_clause.clear();
-            self.applied_quick_filter.clear();
-            self.offset = 0;
-            self.reload_data(window, cx);
+            let mut req = self.current_query();
+            req.where_clause.clear();
+            req.quick_filter.clear();
+            req.offset = 0;
+            self.reload_data_with_query(req, window, cx);
         } else {
             cx.notify();
         }
@@ -2679,6 +2715,15 @@ impl PgDataGridView {
     }
 
     pub fn reload_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_data_with_query(self.current_query(), window, cx);
+    }
+
+    fn reload_data_with_query(
+        &mut self,
+        req: PendingGridQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.db_switching || self.disconnected {
             return;
         }
@@ -2694,23 +2739,21 @@ impl PgDataGridView {
         let expected_db = self.expected_database.clone();
         let schema = self.schema.clone();
         let table = self.table_name.clone();
-        let quick_filter = self.applied_quick_filter.clone();
-        let custom_where = self.applied_where_clause.clone();
         let opts = PgTableQueryOptions {
-            limit: self.page_size.as_limit(),
-            offset: self.offset,
-            quick_filter: if quick_filter.trim().is_empty() {
+            limit: req.page_size.as_limit(),
+            offset: req.offset,
+            quick_filter: if req.quick_filter.trim().is_empty() {
                 None
             } else {
-                Some(quick_filter)
+                Some(req.quick_filter.clone())
             },
-            where_clause: if custom_where.trim().is_empty() {
+            where_clause: if req.where_clause.trim().is_empty() {
                 None
             } else {
-                Some(custom_where.clone())
+                Some(req.where_clause.clone())
             },
             filters: Vec::new(),
-            sort: self.active_sort.clone(),
+            sort: req.sort.clone(),
         };
 
         let task = TokioBridge::spawn(cx, async move {
@@ -2737,6 +2780,11 @@ impl PgDataGridView {
                 match result {
                     Ok(data) => {
                         let data = Arc::new(data);
+                        let prev_where = view.applied_where_clause.clone();
+                        view.applied_where_clause = req.where_clause.clone();
+                        view.applied_quick_filter = req.quick_filter;
+                        view.active_sort = req.sort;
+                        view.page_size = req.page_size;
                         view.pending_post_apply_reload = false;
                         view.load_interrupted = false;
                         view.total_rows = data.total_rows;
@@ -2747,8 +2795,8 @@ impl PgDataGridView {
                         view.truncation_reason = data.truncation_reason;
                         view.elapsed_ms = data.elapsed_ms;
                         view.error_message = None;
-                        if !custom_where.trim().is_empty() {
-                            view.record_where_history(&custom_where);
+                        if !req.where_clause.trim().is_empty() {
+                            view.record_where_history(&req.where_clause);
                         }
                         let active_sort = view.active_sort.clone();
                         view.table_state.update(cx, |table, cx| {
@@ -2766,12 +2814,30 @@ impl PgDataGridView {
                         });
                         view.last_loaded_data = Some(data);
                         view.sync_delegate_lock(cx);
+                        if view.applied_where_clause != prev_where {
+                            let next_where = (!view.applied_where_clause.trim().is_empty())
+                                .then(|| view.applied_where_clause.clone());
+                            cx.emit(PgDataGridEvent::FilterChanged {
+                                where_clause: next_where,
+                            });
+                        }
                         if view.demo_dirty_on_load {
                             view.demo_dirty_on_load = false;
                             view.trigger_demo_dirty_edits(window, cx);
                         }
                     }
                     Err(err) => {
+                        let active_sort = view.active_sort.clone();
+                        view.table_state.update(cx, |table, cx| {
+                            let col_meta = table.delegate().col_meta.clone();
+                            let column_order = table.delegate().column_order.clone();
+                            if !col_meta.is_empty() {
+                                table.delegate_mut().columns =
+                                    build_table_columns(&col_meta, &column_order, &active_sort);
+                                table.refresh(cx);
+                                cx.notify();
+                            }
+                        });
                         view.sync_delegate_lock(cx);
                         if view.pending_post_apply_reload {
                             view.error_message = Some(tr_fmt!("데이터 로드 실패: {} (적용 후 최신 데이터를 다시 불러온 뒤 내보낼 수 있습니다.)", "Load failed. {} Refresh after applying changes before exporting.",
@@ -2891,28 +2957,30 @@ impl PgDataGridView {
             });
             return;
         }
-        self.active_sort.retain(|s| s.column != col_name);
+        let mut req = self.current_query();
+        req.sort.retain(|s| s.column != col_name);
         if let Some(dir) = direction {
-            self.active_sort.insert(
+            req.sort.insert(
                 0,
                 PgTableSortInput {
                     column: col_name,
                     direction: dir,
                 },
             );
-            self.active_sort.truncate(3);
+            req.sort.truncate(3);
         }
-        self.offset = 0;
-        self.reload_data(window, cx);
+        req.offset = 0;
+        self.reload_data_with_query(req, window, cx);
     }
 
     fn clear_sort_column(&mut self, col_name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_reload_for_dirty_state(window, cx) {
             return;
         }
-        self.active_sort.retain(|s| s.column != col_name);
-        self.offset = 0;
-        self.reload_data(window, cx);
+        let mut req = self.current_query();
+        req.sort.retain(|s| s.column != col_name);
+        req.offset = 0;
+        self.reload_data_with_query(req, window, cx);
     }
 
     fn render_where_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3044,8 +3112,9 @@ impl PgDataGridView {
             return;
         }
         if let Some(limit) = self.page_size.as_limit() {
-            self.offset = self.offset.saturating_sub(limit);
-            self.reload_data(window, cx);
+            let mut req = self.current_query();
+            req.offset = req.offset.saturating_sub(limit);
+            self.reload_data_with_query(req, window, cx);
         }
     }
 
@@ -3056,8 +3125,9 @@ impl PgDataGridView {
         if self.has_more
             && let Some(limit) = self.page_size.as_limit()
         {
-            self.offset = self.offset.saturating_add(limit);
-            self.reload_data(window, cx);
+            let mut req = self.current_query();
+            req.offset = req.offset.saturating_add(limit);
+            self.reload_data_with_query(req, window, cx);
         }
     }
 
@@ -3917,7 +3987,7 @@ impl PgDataGridView {
         &mut self,
         row_key: &str,
         is_insert: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.applying
@@ -3928,13 +3998,34 @@ impl PgDataGridView {
         {
             return;
         }
+        let editing_other_row = {
+            let table = self.table_state.read(cx);
+            let d = table.delegate();
+            d.editing_cell.as_ref().is_some_and(|ed| {
+                d.row_key_at(ed.row_ix)
+                    .is_none_or(|(k, ins)| k != row_key || ins != is_insert)
+            })
+        };
+        if editing_other_row && !self.commit_inline_edit(window, cx) {
+            return;
+        }
+        if is_insert {
+            let insert_ix = self
+                .table_state
+                .read(cx)
+                .delegate()
+                .staged_inserts
+                .iter()
+                .position(|r| r.temp_id == row_key);
+            if let Some(ix) = insert_ix {
+                self.request_cancel_staged_insert(ix, window, cx);
+            }
+            return;
+        }
         self.table_state.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.editing_cell = None;
-            if is_insert {
-                delegate.staged_inserts.retain(|r| r.temp_id != row_key);
-                delegate.staged_insert_initial_values.remove(row_key);
-            } else if delegate.staged_deletes.contains(row_key) {
+            if delegate.staged_deletes.contains(row_key) {
                 delegate.staged_deletes.remove(row_key);
                 if !delegate.staged_updates.contains_key(row_key) {
                     delegate.staged_row_snapshots.remove(row_key);
@@ -4015,10 +4106,16 @@ impl PgDataGridView {
             if delegate.dirty_change_count() == 0 {
                 return;
             }
+            let pk_cols = delegate
+                .data
+                .as_ref()
+                .map(|d| d.primary_key_columns.as_slice())
+                .unwrap_or(&[]);
             let raw = build_pg_table_changes_input(
                 &self.schema,
                 &self.table_name,
                 delegate.identity_mode,
+                pk_cols,
                 &delegate.col_meta,
                 delegate.rows(),
                 &delegate.staged_row_snapshots,
@@ -5051,9 +5148,10 @@ impl Render for PgDataGridView {
                                                     {
                                                         return;
                                                     }
-                                                    this.page_size = this.page_size.next(allow_all);
-                                                    this.offset = 0;
-                                                    this.reload_data(window, cx);
+                                                    let mut req = this.current_query();
+                                                    req.page_size = req.page_size.next(allow_all);
+                                                    req.offset = 0;
+                                                    this.reload_data_with_query(req, window, cx);
                                                 })),
                                         )
                                         .child(

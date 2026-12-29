@@ -1320,6 +1320,7 @@ fn redis_mutation_while_search_filter_active_updates_sidebar_and_object_finder_i
         truncated: false,
         truncation_reason: None,
         payload: RedisValuePayload::Set(vec!["updated_member".into()]),
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {

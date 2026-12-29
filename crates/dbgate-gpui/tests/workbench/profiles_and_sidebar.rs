@@ -43,6 +43,7 @@ fn sidebar_renders_root_and_folder_profiles_headlessly(cx: &mut gpui::TestAppCon
                     None
                 },
                 ssl_mode: None,
+                pg_options: None,
                 ssh_tunnel: None,
                 db: if engine == EngineKind::Redis {
                     Some(0)
@@ -250,6 +251,7 @@ fn connect_modal_preserves_none_database_on_edit_and_whitespace_secrets(
             database: None,
             user: Some("alice".into()),
             ssl_mode: Some("prefer".into()),
+            pg_options: None,
             ssh_tunnel: None,
             db: None,
             username: None,

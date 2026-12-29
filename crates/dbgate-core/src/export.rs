@@ -51,6 +51,8 @@ pub struct SqlInsertOptions {
     pub overriding_system_value: bool,
     #[serde(default)]
     pub identity_columns: Vec<String>,
+    #[serde(default)]
+    pub serial_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +83,15 @@ impl SqlInsertOptions {
             .filter(|&&idx| table.columns[idx].is_identity)
             .map(|&idx| table.columns[idx].name.clone())
             .collect();
+        let serial_set: HashSet<&str> = table.serial_columns.iter().map(String::as_str).collect();
+        let serial_columns: Vec<String> = kept
+            .iter()
+            .filter(|&&idx| {
+                !table.columns[idx].is_identity
+                    && serial_set.contains(table.columns[idx].name.as_str())
+            })
+            .map(|&idx| table.columns[idx].name.clone())
+            .collect();
         let overriding_system_value = !identity_columns.is_empty();
         Self {
             schema: Some(table.schema.clone()),
@@ -88,6 +99,7 @@ impl SqlInsertOptions {
             column_types,
             overriding_system_value,
             identity_columns,
+            serial_columns,
         }
     }
 }
@@ -485,7 +497,7 @@ fn format_sql_str_value(
     if is_identity || (!base_type.is_empty() && is_pg_integer_base_type(&base_type)) {
         return match parse_sql_integer_literal(str_val) {
             Some(int_val) => int_val.to_string(),
-            None => format!("'{}'", str_val.replace('\'', "''")),
+            None => format_sql_string_literal(str_val),
         };
     }
 
@@ -496,7 +508,18 @@ fn format_sql_str_value(
         }
     }
 
-    format!("'{}'", str_val.replace('\'', "''"))
+    format_sql_string_literal(str_val)
+}
+
+fn format_sql_string_literal(s: &str) -> String {
+    if s.contains('\\') {
+        format!(
+            "E'{}'",
+            s.replace('\\', "\\\\").replace('\'', "''")
+        )
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
 }
 
 fn format_sql_json_value(
@@ -516,7 +539,7 @@ fn format_sql_json_value(
             if is_identity || (!base_type.is_empty() && is_pg_integer_base_type(&base_type)) {
                 return match parse_sql_integer_literal(&rendered) {
                     Some(int_val) => int_val.to_string(),
-                    None => format!("'{}'", rendered),
+                    None => format_sql_string_literal(&rendered),
                 };
             }
             rendered
@@ -524,14 +547,22 @@ fn format_sql_json_value(
         serde_json::Value::String(s) => format_sql_str_value(Some(s.as_str()), col_type, is_identity),
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
             let serialized = serde_json::to_string(val).unwrap_or_default();
-            format!("'{}'", serialized.replace('\'', "''"))
+            format_sql_string_literal(&serialized)
         }
     }
 }
 
 fn resolve_sql_target(options: &SqlInsertOptions) -> String {
-    let schema = options.schema.as_deref().map(str::trim).unwrap_or("");
-    let table = options.table.as_deref().map(str::trim).unwrap_or("");
+    let schema = options
+        .schema
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("");
+    let table = options
+        .table
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("");
     if !table.is_empty() {
         if !schema.is_empty() {
             format!("{}.{}", quote_sql_ident(schema), quote_sql_ident(table))
@@ -784,9 +815,14 @@ fn format_identity_setval_sql(
             " UNION ALL SELECT __dbgate_b.x FROM (VALUES {values}) AS __dbgate_b(x) WHERE {batch_pred}"
         )
     };
+    let seq_cur_pred =
+        format_identity_reachable_predicate("__dbgate_cur.last_value", "__dbgate_cur.last_value::numeric");
+    let seq_cur_union = format!(
+        " UNION ALL SELECT __dbgate_cur.last_value AS x FROM pg_catalog.pg_class __dbgate_sc JOIN pg_catalog.pg_namespace __dbgate_sn ON __dbgate_sn.oid = __dbgate_sc.relnamespace JOIN pg_catalog.pg_sequences __dbgate_cur ON __dbgate_cur.schemaname = __dbgate_sn.nspname AND __dbgate_cur.sequencename = __dbgate_sc.relname WHERE __dbgate_sc.oid = __dbgate_seq.seqrelid AND __dbgate_cur.last_value IS NOT NULL AND {seq_cur_pred}"
+    );
     format!(
         "WITH __dbgate_seq AS (SELECT seqrelid, seqstart, seqincrement, seqmin, seqmax, seqcycle FROM pg_catalog.pg_sequence WHERE seqrelid = pg_get_serial_sequence('{target_lit}', '{col_lit}')::regclass), \
-__dbgate_occ AS (SELECT DISTINCT __dbgate_src.x FROM __dbgate_seq CROSS JOIN LATERAL (SELECT {table_bigint} AS x FROM {target} AS __dbgate_tbl WHERE __dbgate_tbl.{quoted_col} IS NOT NULL AND {table_pred}{batch_union}) AS __dbgate_src), \
+__dbgate_occ AS (SELECT DISTINCT __dbgate_src.x FROM __dbgate_seq CROSS JOIN LATERAL (SELECT {table_bigint} AS x FROM {target} AS __dbgate_tbl WHERE __dbgate_tbl.{quoted_col} IS NOT NULL AND {table_pred}{batch_union}{seq_cur_union}) AS __dbgate_src), \
 __dbgate_tail AS (SELECT CASE WHEN __dbgate_seq.seqincrement > 0 THEN MAX(__dbgate_occ.x) ELSE MIN(__dbgate_occ.x) END AS tail_val FROM __dbgate_seq JOIN __dbgate_occ ON TRUE GROUP BY __dbgate_seq.seqincrement), \
 __dbgate_cands AS (SELECT __dbgate_raw.prio, __dbgate_raw.g AS g FROM __dbgate_seq CROSS JOIN (SELECT 1 AS prio, (__dbgate_tail.tail_val::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq JOIN __dbgate_tail ON TRUE UNION ALL SELECT 2 AS prio, __dbgate_seq.seqstart::numeric AS g FROM __dbgate_seq UNION ALL SELECT 3 AS prio, (CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_seq.seqmin ELSE __dbgate_seq.seqmax END)::numeric AS g FROM __dbgate_seq WHERE __dbgate_seq.seqcycle UNION ALL SELECT 3 AS prio, (__dbgate_occ.x::numeric + __dbgate_seq.seqincrement::numeric) AS g FROM __dbgate_seq CROSS JOIN __dbgate_occ) AS __dbgate_raw WHERE __dbgate_raw.g BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_seq.seqmax::numeric), \
 __dbgate_pick AS (SELECT CASE WHEN __dbgate_cands.g BETWEEN __dbgate_seq.seqmin::numeric AND __dbgate_seq.seqmax::numeric THEN __dbgate_cands.g::bigint END AS next_val FROM __dbgate_seq CROSS JOIN __dbgate_cands WHERE NOT EXISTS (SELECT 1 FROM __dbgate_occ AS __dbgate_eq WHERE __dbgate_eq.x::numeric = __dbgate_cands.g) ORDER BY __dbgate_cands.prio ASC, CASE WHEN __dbgate_seq.seqincrement > 0 THEN __dbgate_cands.g ELSE -__dbgate_cands.g END ASC LIMIT 1) \
@@ -816,19 +852,20 @@ fn matching_identity_columns<'a>(
     safe_cols: &'a [String],
     options: &SqlInsertOptions,
 ) -> Vec<(usize, &'a str)> {
-    if options.identity_columns.is_empty() {
+    if options.identity_columns.is_empty() && options.serial_columns.is_empty() {
         return Vec::new();
     }
-    let identity_set: HashSet<&str> = options
+    let sync_set: HashSet<&str> = options
         .identity_columns
         .iter()
+        .chain(options.serial_columns.iter())
         .map(String::as_str)
         .collect();
     safe_cols
         .iter()
         .enumerate()
         .filter_map(|(idx, col)| {
-            identity_set
+            sync_set
                 .contains(col.as_str())
                 .then_some((idx, col.as_str()))
         })
@@ -1646,6 +1683,7 @@ mod tests {
                 },
             ],
             foreign_keys: vec![],
+            serial_columns: vec![],
             limit: 100,
             rows: vec![PgDataRow {
                 row_id: "0".into(),
@@ -1716,6 +1754,7 @@ mod tests {
                 make_col("summary", "text", true, false),
             ],
             foreign_keys: vec![],
+            serial_columns: vec![],
             limit: 100,
             rows: vec![
                 PgDataRow {
@@ -1912,6 +1951,7 @@ mod tests {
                 make_col("note", "text", true, false, false, false),
             ],
             foreign_keys: vec![],
+            serial_columns: vec![],
             limit: 100,
             rows: vec![],
             truncated: false,
@@ -2019,6 +2059,7 @@ mod tests {
             column_types: cols(&["integer", "text"]),
             overriding_system_value: true,
             identity_columns: cols(&["id"]),
+            serial_columns: vec![],
         };
         let expected_setval = format_identity_setval_sql("\"public\".\"items\"", "id", &[]);
         let expected_setval = expected_setval.as_str();
@@ -2119,6 +2160,7 @@ mod tests {
                 column_types: cols(&["integer", "text"]),
                 overriding_system_value: false,
                 identity_columns: vec![],
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -2143,6 +2185,7 @@ mod tests {
                 column_types: cols(&["integer", "text"]),
                 overriding_system_value: true,
                 identity_columns: cols(&["id'col\"1"]),
+            serial_columns: vec![],
             },
         );
         let quoted_setval =
@@ -2172,6 +2215,7 @@ mod tests {
                 column_types: cols(&["integer", "text"]),
                 overriding_system_value: true,
                 identity_columns: cols(&["id"]),
+            serial_columns: vec![],
             },
         );
         assert!(table_s_sql.contains("WITH __dbgate_seq AS (SELECT seqrelid, seqstart, seqincrement, seqmin, seqmax, seqcycle FROM pg_catalog.pg_sequence"));
@@ -2189,6 +2233,7 @@ mod tests {
             column_types: cols(&["integer", "text"]),
             overriding_system_value: true,
             identity_columns: cols(&["id"]),
+            serial_columns: vec![],
         };
 
         let asc_zero = format_sql_insert_cells(
@@ -2245,6 +2290,7 @@ mod tests {
             column_types: cols(&["integer", "integer", "text"]),
             overriding_system_value: true,
             identity_columns: cols(&["a", "b"]),
+            serial_columns: vec![],
         };
         let multi_one_default = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
@@ -2547,6 +2593,7 @@ mod tests {
             column_types: cols(&["integer", "text"]),
             overriding_system_value: true,
             identity_columns: cols(&["id"]),
+            serial_columns: vec![],
         };
 
         let asc_oob_only = format_sql_insert_cells(
@@ -2614,6 +2661,7 @@ mod tests {
             column_types: cols(&["integer", "integer", "text"]),
             overriding_system_value: true,
             identity_columns: cols(&["a", "b"]),
+            serial_columns: vec![],
         };
         let cross_bounded_asc = format_sql_insert_cells(
             &cols(&["a", "b", "label"]),
@@ -2769,6 +2817,7 @@ mod tests {
                 column_types: cols(&["smallint", "int4", "bigint", "serial", "text"]),
                 overriding_system_value: false,
                 identity_columns: vec![],
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -2788,6 +2837,7 @@ mod tests {
                 column_types: vec![],
                 overriding_system_value: true,
                 identity_columns: cols(&["id"]),
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -2815,6 +2865,7 @@ mod tests {
                 column_types: cols(&["integer", "int4", "smallint", "bigint", "integer", "text"]),
                 overriding_system_value: false,
                 identity_columns: vec![],
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -2836,6 +2887,7 @@ mod tests {
                 column_types: cols(&["", "integer", "bigint", "text"]),
                 overriding_system_value: true,
                 identity_columns: cols(&["id"]),
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -2952,6 +3004,7 @@ mod tests {
                 ]),
                 overriding_system_value: false,
                 identity_columns: vec![],
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -2979,6 +3032,7 @@ mod tests {
                 column_types: cols(&["integer", "integer", "text"]),
                 overriding_system_value: true,
                 identity_columns: cols(&["a", "b"]),
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -3009,6 +3063,7 @@ mod tests {
                 column_types: cols(&["", "integer", "bigint", "numeric", "float8"]),
                 overriding_system_value: true,
                 identity_columns: cols(&["id"]),
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -3071,6 +3126,7 @@ mod tests {
                 column_types: cols(&["integer", "text"]),
                 overriding_system_value: true,
                 identity_columns: cols(&["id"]),
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -3111,6 +3167,7 @@ mod tests {
                 column_types: cols(&["integer", "integer", "text"]),
                 overriding_system_value: true,
                 identity_columns: cols(&["a", "b"]),
+            serial_columns: vec![],
             },
         );
         assert_eq!(
@@ -3140,5 +3197,41 @@ mod tests {
         ] {
             assert!(!is_valid_sql_numeric_literal(invalid), "{invalid}");
         }
+    }
+
+    #[test]
+    fn serial_columns_sync_sequences_without_overriding_system_value_and_preserve_escapes_and_spaces() {
+        let sql = format_sql_insert(
+            &cols(&["id", "path"]),
+            &[vec![Some("10".into()), Some(r"C:\tmp\a'b".into())]],
+            &SqlInsertOptions {
+                schema: Some(" my schema ".into()),
+                table: Some(" my table ".into()),
+                column_types: cols(&["integer", "text"]),
+                overriding_system_value: false,
+                identity_columns: vec![],
+                serial_columns: cols(&["id"]),
+            },
+        );
+        assert!(sql.contains("\" my schema \".\" my table \""));
+        assert!(!sql.contains("OVERRIDING SYSTEM VALUE"));
+        assert!(sql.contains(r"E'C:\\tmp\\a''b'"));
+        assert!(sql.contains("pg_get_serial_sequence"));
+        assert!(sql.contains("pg_catalog.pg_sequences"));
+
+        let plain = format_sql_insert(
+            &cols(&["note"]),
+            &[vec![Some("it's fine".into())]],
+            &SqlInsertOptions {
+                schema: Some("public".into()),
+                table: Some("notes".into()),
+                column_types: cols(&["text"]),
+                overriding_system_value: false,
+                identity_columns: vec![],
+                serial_columns: vec![],
+            },
+        );
+        assert!(plain.contains("'it''s fine'"));
+        assert!(!plain.contains("E'it''s fine'"));
     }
 }

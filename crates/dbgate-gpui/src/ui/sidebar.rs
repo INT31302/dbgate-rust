@@ -41,16 +41,29 @@ pub enum SidebarEvent {
         connection_id: String,
         pattern: String,
     },
+    LoadMoreRedisKeys {
+        connection_id: String,
+    },
     SwitchDatabase {
         connection_id: String,
         database: String,
     },
 }
 
+#[derive(Clone, Debug)]
+pub struct SidebarRedisFilterState {
+    pub pattern: String,
+    pub db: i64,
+    pub keys: Vec<crate::backend::RedisKeyEntry>,
+    pub cursor: u64,
+    pub has_more: bool,
+}
+
 pub struct ConnectionSidebar {
     folders: Vec<SavedFolder>,
     profiles: Vec<SavedProfile>,
     sessions: Vec<ConnectSession>,
+    redis_filtered_results: HashMap<String, SidebarRedisFilterState>,
     collapsed_folders: HashSet<String>,
     collapsed_nodes: HashSet<String>,
     collapsed_schemas: HashSet<String>,
@@ -102,6 +115,7 @@ impl ConnectionSidebar {
             folders: Vec::new(),
             profiles: Vec::new(),
             sessions: Vec::new(),
+            redis_filtered_results: HashMap::new(),
             collapsed_folders: HashSet::new(),
             collapsed_nodes: HashSet::new(),
             collapsed_schemas: HashSet::new(),
@@ -221,6 +235,23 @@ impl ConnectionSidebar {
             self.connecting_profiles.remove(profile_id);
         }
         cx.notify();
+    }
+
+    pub fn is_profile_connecting(&self, profile_id: &str) -> bool {
+        self.connecting_profiles.contains(profile_id)
+    }
+
+    pub fn set_redis_filtered_results(
+        &mut self,
+        results: HashMap<String, SidebarRedisFilterState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.redis_filtered_results = results;
+        cx.notify();
+    }
+
+    pub fn redis_filtered_results(&self, connection_id: &str) -> Option<&SidebarRedisFilterState> {
+        self.redis_filtered_results.get(connection_id)
     }
 
     pub fn set_profile_error(
@@ -652,6 +683,7 @@ impl ConnectionSidebar {
                                 keys_stale,
                                 info,
                                 keys,
+                                has_more,
                                 databases,
                                 ..
                             } => self
@@ -661,6 +693,7 @@ impl ConnectionSidebar {
                                     info.db_size,
                                     info.db_size_known,
                                     *keys_stale,
+                                    *has_more,
                                     databases,
                                     keys,
                                     query,
@@ -1123,6 +1156,7 @@ impl ConnectionSidebar {
                                     keys_stale,
                                     info,
                                     keys,
+                                    has_more,
                                     databases,
                                     ..
                                 } => self
@@ -1132,6 +1166,7 @@ impl ConnectionSidebar {
                                         info.db_size,
                                         info.db_size_known,
                                         *keys_stale,
+                                        *has_more,
                                         databases,
                                         keys,
                                         query,
@@ -1486,6 +1521,7 @@ impl ConnectionSidebar {
         db_size: u64,
         db_size_known: bool,
         keys_stale: bool,
+        has_more: bool,
         databases: &[i64],
         keys: &[crate::backend::RedisKeyEntry],
         query: &str,
@@ -1498,7 +1534,22 @@ impl ConnectionSidebar {
             .copied()
             .unwrap_or("all");
         let pattern_input = self.redis_pattern_inputs.get(connection_id).cloned();
-        let filtered: Vec<_> = keys
+        let active_filter = if keys_stale {
+            None
+        } else {
+            self.redis_filtered_results
+                .get(connection_id)
+                .filter(|state| state.db == db_idx)
+        };
+        let (display_keys, display_has_more, active_pattern) = match active_filter {
+            Some(state) => (
+                state.keys.as_slice(),
+                state.has_more,
+                Some(state.pattern.as_str()),
+            ),
+            None => (keys, has_more, None),
+        };
+        let filtered: Vec<_> = display_keys
             .iter()
             .filter(|k| {
                 (type_filter == "all" || k.key_type.as_str() == type_filter)
@@ -1506,21 +1557,13 @@ impl ConnectionSidebar {
                         || k.key.to_lowercase().contains(query)
                         || k.key_type.as_str().contains(query))
             })
-            .take(50)
             .collect();
-        let visible_count = keys
-            .iter()
-            .filter(|k| {
-                (type_filter == "all" || k.key_type.as_str() == type_filter)
-                    && (query.is_empty()
-                        || k.key.to_lowercase().contains(query)
-                        || k.key_type.as_str().contains(query))
-            })
-            .count();
+        let visible_count = filtered.len();
         let conn_items = connection_id.to_string();
         let conn_db = connection_id.to_string();
         let conn_picker = connection_id.to_string();
         let conn_scan = connection_id.to_string();
+        let conn_more = connection_id.to_string();
         let is_switching = self.switching_connections.contains(connection_id);
         let picker_open = self.open_db_picker.as_deref() == Some(connection_id);
         let all_dbs = normalized_redis_databases(databases, db_idx);
@@ -1745,11 +1788,18 @@ impl ConnectionSidebar {
                     })
                     .child(if keys_stale {
                         format_redis_sidebar_summary(db_idx, db_size, db_size_known, keys_stale)
+                    } else if let Some(pat) = active_pattern {
+                        tr_fmt!(
+                            "패턴 '{pat}' · {}개 중 {}개 표시",
+                            "Pattern '{pat}' · {} scanned · {} shown",
+                            display_keys.len(),
+                            visible_count
+                        )
                     } else {
                         tr_fmt!(
                             "스캔된 {}개 중 {}개 표시",
                             "Scanned {} · showing {}",
-                            keys.len(),
+                            display_keys.len(),
                             visible_count
                         )
                     }),
@@ -1820,6 +1870,37 @@ impl ConnectionSidebar {
                         }),
                     )
             }))
+            .when(display_has_more && !keys_stale, |col| {
+                col.child(
+                    div()
+                        .id(SharedString::from(format!("rd-load-more-{connection_id}")))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .bg(palette.control)
+                        .border_1()
+                        .border_color(palette.control_line)
+                        .text_center()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_secondary)
+                        .when(!is_switching, |d| {
+                            d.cursor_pointer().hover(|s| s.bg(palette.control_hover))
+                        })
+                        .when(is_switching, |d| d.opacity(0.55))
+                        .child(tr!("더 불러오기", "Load more"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, cx| {
+                                if !is_switching {
+                                    cx.emit(SidebarEvent::LoadMoreRedisKeys {
+                                        connection_id: conn_more.clone(),
+                                    });
+                                }
+                            }),
+                        ),
+                )
+            })
     }
 }
 

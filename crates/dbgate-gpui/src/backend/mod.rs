@@ -6,17 +6,25 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub use dbgate_core::{
-    CommandError, ConnectInput, ConnectSecretsOverride, ConnectionInfo, ErrorKind, ExportFormat,
-    PgApplyChangesResult, PgCellValue, PgColumnMeta, PgDataRow, PgDeleteRowInput, PgFilterOperator,
-    PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode, PgInsertRowInput, PgRowIdentity,
-    PgSortDirection, PgTableChangesInput, PgTableDataResponse, PgTableFilterInput,
-    PgTableSortInput, PgUpdateRowInput, PostgresConnectInput, ProfilePlacementInput, QueryResult,
+    CommandError, ConnectInput, ConnectSecretsOverride, ConnectionInfo, ErrorKind, ExplainMode,
+    ExportFormat, PgApplyChangesResult, PgCatalogColumn, PgCatalogFunction, PgCatalogKeyword,
+    PgCatalogRelation, PgCellValue, PgColumnMeta, PgDataRow, PgDeleteRowInput, PgExplainPlan,
+    PgFilterOperator, PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode, PgInsertRowInput,
+    PgPlanBuffers, PgPlanNode, PgRowIdentity, PgSchemaCatalog, PgSortDirection,
+    PgTableChangesInput, PgTableDataResponse, PgTableFilterInput, PgTableSortInput,
+    PgUpdateRowInput, PostgresConnectInput, ProfilePlacementInput, QueryResult,
     REDIS_LIST_ITEM_CHANGED_CODE, RedisConnectInput, RedisConnectionInfo, RedisKeyMutationInput,
     RedisListPushPosition, RedisValueKind, RefreshResponse, ReorderConnectionsInput,
     SaveConnectionInput, SaveFolderInput, SavedConnectionFolder, SavedConnectionProfile,
-    SavedEngine, SavedSshTunnelProfile, SavedWorkspaceLayout, SqlInsertOptions, SshAuthMode,
-    SshTunnelConfig, SshTunnelInfo, SslCertConfig, SslCertSummary, TestConnectionResponse,
-    TruncationReason,
+    SavedEngine, SavedSshTunnelProfile, SavedWorkspaceLayout, ScriptExecutionResult,
+    SqlDiagnosticKind, SqlInsertOptions, SqlStatement, SqlSyntaxDiagnostic, SshAuthMode,
+    SshTunnelConfig, SshTunnelInfo, SslCertConfig, SslCertSummary, StatementExecutionOutcome,
+    StatementExecutionStatus, TestConnectionResponse, TruncationReason, build_explain_sql,
+    char_pos_to_byte_offset, diagnose_sql_syntax, flatten_plan_nodes, format_sql,
+    format_sql_selection, is_offset_in_comment_or_string, is_potentially_mutating_sql,
+    offset_to_line_col,
+    parse_explain_json, parse_pg_major_version, parse_pg_version_num, resolve_statement_at_cursor,
+    split_sql_statements, strip_explain_prefix_offset, summarize_sql_preview,
 };
 
 pub type BackendResult<T> = std::result::Result<T, CommandError>;
@@ -456,6 +464,7 @@ pub struct PgTableData {
     pub editable: bool,
     pub identity_mode: PgIdentityMode,
     pub primary_key_columns: Vec<String>,
+    pub serial_columns: Vec<String>,
     pub read_only_reason: Option<String>,
     pub columns: Vec<PgColumnMeta>,
     pub foreign_keys: Vec<PgForeignKeyLink>,
@@ -478,6 +487,7 @@ impl PgTableData {
             editable: self.editable,
             identity_mode: self.identity_mode,
             primary_key_columns: self.primary_key_columns.clone(),
+            serial_columns: self.serial_columns.clone(),
             read_only_reason: self.read_only_reason.clone(),
             columns: self.columns.clone(),
             foreign_keys: self.foreign_keys.clone(),
@@ -603,6 +613,7 @@ pub struct RedisKeyDetail {
     pub truncated: bool,
     pub truncation_reason: Option<TruncationReason>,
     pub payload: RedisValuePayload,
+    pub row_is_binary: Vec<bool>,
     pub elapsed_ms: u64,
 }
 
@@ -694,6 +705,145 @@ pub trait DbGateBackend: Send + Sync + 'static {
         sql: &str,
     ) -> BackendResult<PgQueryResult> {
         self.execute(connection_id, sql).await
+    }
+    async fn execute_script_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+    ) -> BackendResult<ScriptExecutionResult> {
+        let parsed = split_sql_statements(sql);
+        if parsed.is_empty() {
+            return Err(CommandError::validation(
+                "실행할 SQL 문을 입력하세요.",
+                false,
+            ));
+        }
+        let total_started = std::time::Instant::now();
+        let mut outcomes = Vec::with_capacity(parsed.len());
+        let mut succeeded_count = 0usize;
+        let mut failed_index = None;
+        let mut disconnected = false;
+
+        for (ix, stmt) in parsed.iter().enumerate() {
+            let stmt_started = std::time::Instant::now();
+            match self
+                .execute_in_database(connection_id, expected_database, &stmt.text)
+                .await
+            {
+                Ok(qr) => {
+                    succeeded_count += 1;
+                    outcomes.push(StatementExecutionOutcome {
+                        index: stmt.index,
+                        sql: stmt.text.clone(),
+                        preview: stmt.preview.clone(),
+                        start_line: stmt.start_line,
+                        end_line: stmt.end_line,
+                        byte_start: stmt.range.start,
+                        byte_end: stmt.range.end,
+                        status: StatementExecutionStatus::Success,
+                        result: Some(qr.result),
+                        error: None,
+                        error_position: None,
+                        elapsed_ms: qr
+                            .elapsed_ms
+                            .max(stmt_started.elapsed().as_millis() as u64),
+                    });
+                }
+                Err(err) => {
+                    if err.disconnected {
+                        disconnected = true;
+                    }
+                    failed_index = Some(stmt.index);
+                    outcomes.push(StatementExecutionOutcome {
+                        index: stmt.index,
+                        sql: stmt.text.clone(),
+                        preview: stmt.preview.clone(),
+                        start_line: stmt.start_line,
+                        end_line: stmt.end_line,
+                        byte_start: stmt.range.start,
+                        byte_end: stmt.range.end,
+                        status: StatementExecutionStatus::Error,
+                        result: None,
+                        error: Some(err),
+                        error_position: None,
+                        elapsed_ms: stmt_started.elapsed().as_millis() as u64,
+                    });
+                    for skipped in &parsed[ix + 1..] {
+                        outcomes.push(StatementExecutionOutcome {
+                            index: skipped.index,
+                            sql: skipped.text.clone(),
+                            preview: skipped.preview.clone(),
+                            start_line: skipped.start_line,
+                            end_line: skipped.end_line,
+                            byte_start: skipped.range.start,
+                            byte_end: skipped.range.end,
+                            status: StatementExecutionStatus::Skipped,
+                            result: None,
+                            error: None,
+                            error_position: None,
+                            elapsed_ms: 0,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+
+        Ok(ScriptExecutionResult {
+            statements: outcomes,
+            total_elapsed_ms: total_started.elapsed().as_millis() as u64,
+            succeeded_count,
+            failed_index,
+            cancelled: false,
+            disconnected,
+        })
+    }
+    async fn execute_script_in_database_with_request(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        _request_id: Option<&str>,
+    ) -> BackendResult<ScriptExecutionResult> {
+        self.execute_script_in_database(connection_id, expected_database, sql)
+            .await
+    }
+    async fn cancel_pg_query(&self, _connection_id: &str) -> bool {
+        false
+    }
+    async fn cancel_pg_request(&self, connection_id: &str, _request_id: &str) -> bool {
+        self.cancel_pg_query(connection_id).await
+    }
+    async fn explain_in_database(
+        &self,
+        _connection_id: &str,
+        _expected_database: Option<&str>,
+        _sql: &str,
+        _mode: ExplainMode,
+    ) -> BackendResult<PgExplainPlan> {
+        Err(CommandError::validation(
+            "이 백엔드에서는 실행 계획(EXPLAIN)을 지원하지 않습니다.",
+            false,
+        ))
+    }
+    async fn explain_in_database_with_request(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        mode: ExplainMode,
+        _request_id: Option<&str>,
+    ) -> BackendResult<PgExplainPlan> {
+        self.explain_in_database(connection_id, expected_database, sql, mode)
+            .await
+    }
+    async fn pg_schema_catalog_in_database(
+        &self,
+        _connection_id: &str,
+        _expected_database: Option<&str>,
+    ) -> BackendResult<PgSchemaCatalog> {
+        Ok(PgSchemaCatalog::default())
     }
     async fn pg_get_ddl(
         &self,
@@ -1041,6 +1191,7 @@ mod tests {
             database: Some("commerce".into()),
             user: Some("commerce_admin".into()),
             ssl_mode: Some("VERIFY-FULL".into()),
+            pg_options: None,
             ssh_tunnel: Some(SavedSshTunnelProfile {
                 host: "bastion.prod.internal".into(),
                 port: 22,
@@ -1124,6 +1275,7 @@ mod tests {
             database: None,
             user: None,
             ssl_mode: None,
+            pg_options: None,
             ssh_tunnel: None,
             db: None,
             username: Some("default".into()),

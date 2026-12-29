@@ -376,6 +376,7 @@ pub struct ConnectModal {
     busy: bool,
     test_result: Option<Result<TestConnectionResponse, String>>,
     error_message: Option<String>,
+    focus_handle: FocusHandle,
 }
 
 impl EventEmitter<ConnectModalEvent> for ConnectModal {}
@@ -596,6 +597,9 @@ impl ConnectModal {
                 .placeholder(tr!("키 암호문 (선택)", "Key passphrase (optional)"))
         });
 
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         Self {
             backend,
             folders,
@@ -642,6 +646,7 @@ impl ConnectModal {
             busy: false,
             test_result: None,
             error_message: None,
+            focus_handle,
         }
     }
 
@@ -1197,6 +1202,7 @@ impl Render for ConnectModal {
 
         div()
             .id("connect-modal-backdrop")
+            .track_focus(&self.focus_handle)
             .absolute()
             .inset_0()
             .bg(Hsla::black().opacity(0.6))

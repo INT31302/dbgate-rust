@@ -72,6 +72,8 @@ pub struct SecretTargetBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_strict_host_key_check: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_key_path: Option<String>,
 }
 
@@ -92,6 +94,10 @@ impl SecretTargetBinding {
             ssh_user: ssh.map(|t| t.user.clone()),
             ssh_auth_mode: ssh.map(|t| t.auth_mode),
             ssh_strict_host_key_check: ssh.map(|t| t.strict_host_key_check),
+            ca_cert_path: profile
+                .ssl_certs
+                .as_ref()
+                .and_then(|c| c.ca_cert_path.clone()),
             client_key_path: profile
                 .ssl_certs
                 .as_ref()
@@ -104,6 +110,21 @@ impl SecretTargetBinding {
             || self.host != candidate.host
             || self.port != candidate.port
         {
+            return false;
+        }
+        // SSH tunnel route changes (e.g., localhost via bastion A -> bastion B or direct)
+        // reach a different endpoint and must not silently reuse the DB password.
+        if self.ssh_host != candidate.ssh_host
+            || self.ssh_port != candidate.ssh_port
+            || self.ssh_user != candidate.ssh_user
+            || self.ssh_auth_mode != candidate.ssh_auth_mode
+            || candidate.ssh_strict_host_key_check.unwrap_or(false)
+                < self.ssh_strict_host_key_check.unwrap_or(false)
+        {
+            return false;
+        }
+        // Changing custom CA trust store changes TLS trust anchor; do not silently reuse DB password.
+        if self.ca_cert_path != candidate.ca_cert_path {
             return false;
         }
         match self.engine {
@@ -550,13 +571,21 @@ fn ensure_secure_dir(dir: &Path) -> Result<(), CommandError> {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let euid = unsafe { libc::geteuid() };
             if meta.uid() != euid {
                 return Err(CommandError::validation(
                     "연결 저장 디렉터리의 소유자가 현재 사용자와 일치하지 않습니다.",
                     false,
                 ));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| {
+                    CommandError::validation(
+                        "연결 저장 디렉터리 권한(0700)을 설정하지 못했습니다.",
+                        false,
+                    )
+                })?;
             }
         }
         return Ok(());

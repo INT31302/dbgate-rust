@@ -150,6 +150,7 @@ fn make_mock_profile(
             } else {
                 None
             },
+            pg_options: None,
             ssh_tunnel: ssh,
             db,
             username: None,
@@ -1534,6 +1535,7 @@ impl DbGateBackend for MockBackend {
             database,
             user,
             ssl_mode,
+            pg_options: None,
             ssh_tunnel,
             db,
             username,
@@ -2534,6 +2536,315 @@ impl DbGateBackend for MockBackend {
         })
     }
 
+    async fn pg_schema_catalog_in_database(
+        &self,
+        _connection_id: &str,
+        _expected_database: Option<&str>,
+    ) -> BackendResult<PgSchemaCatalog> {
+        let state = self.state.read().await;
+        let mut schemas: Vec<String> = Vec::new();
+        let mut relations: Vec<PgCatalogRelation> = Vec::new();
+        let mut keys: Vec<&(String, String)> = state.pg_tables.keys().collect();
+        keys.sort();
+        for (schema, name) in keys {
+            if !schemas.contains(schema) {
+                schemas.push(schema.clone());
+            }
+            if let Some(store) = state.pg_tables.get(&(schema.clone(), name.clone())) {
+                relations.push(PgCatalogRelation {
+                    schema: schema.clone(),
+                    name: name.clone(),
+                    kind: store.kind.clone(),
+                    columns: store
+                        .columns
+                        .iter()
+                        .map(|c| PgCatalogColumn {
+                            name: c.name.clone(),
+                            type_name: c.type_name.clone(),
+                            nullable: c.nullable,
+                            is_primary_key: c.is_primary_key,
+                        })
+                        .collect(),
+                });
+            }
+        }
+        let keywords = [
+            ("merge", "U"),
+            ("materialized", "U"),
+            ("tablesample", "T"),
+            ("grouping", "C"),
+            ("rollup", "U"),
+            ("cube", "U"),
+            ("concurrently", "T"),
+            ("overriding", "U"),
+            ("json_array", "C"),
+            ("json_object", "C"),
+            ("generic_plan", "U"),
+        ]
+        .into_iter()
+        .map(|(word, category)| PgCatalogKeyword {
+            word: word.to_owned(),
+            category: category.to_owned(),
+        })
+        .collect();
+
+        let functions = vec![
+            PgCatalogFunction {
+                schema: "public".into(),
+                name: "similarity".into(),
+                args: "text, text".into(),
+                return_type: "real".into(),
+                is_aggregate: false,
+                is_window: false,
+            },
+            PgCatalogFunction {
+                schema: "pg_catalog".into(),
+                name: "any_value".into(),
+                args: "anyelement".into(),
+                return_type: "anyelement".into(),
+                is_aggregate: true,
+                is_window: false,
+            },
+            PgCatalogFunction {
+                schema: "pg_catalog".into(),
+                name: "gen_random_uuid".into(),
+                args: String::new(),
+                return_type: "uuid".into(),
+                is_aggregate: false,
+                is_window: false,
+            },
+            PgCatalogFunction {
+                schema: "pg_catalog".into(),
+                name: "date_bin".into(),
+                args: "interval, timestamp with time zone, timestamp with time zone".into(),
+                return_type: "timestamp with time zone".into(),
+                is_aggregate: false,
+                is_window: false,
+            },
+            PgCatalogFunction {
+                schema: "pg_catalog".into(),
+                name: "pg_input_is_valid".into(),
+                args: "text, text".into(),
+                return_type: "boolean".into(),
+                is_aggregate: false,
+                is_window: false,
+            },
+        ];
+
+        Ok(PgSchemaCatalog {
+            server_version: Some("PostgreSQL 16.4 (Mock)".into()),
+            server_version_num: Some(160_004),
+            schemas,
+            relations,
+            keywords,
+            functions,
+        })
+    }
+
+    async fn explain_in_database(
+        &self,
+        _connection_id: &str,
+        _expected_database: Option<&str>,
+        sql: &str,
+        mode: ExplainMode,
+    ) -> BackendResult<PgExplainPlan> {
+        let started = Instant::now();
+        let (_wrapped, body) = build_explain_sql(sql, mode)?;
+        let analyze = mode == ExplainMode::Analyze;
+        let sample = if analyze {
+            r#"[
+              {
+                "Plan": {
+                  "Node Type": "Sort",
+                  "Startup Cost": 1482.35,
+                  "Total Cost": 1482.37,
+                  "Plan Rows": 4,
+                  "Plan Width": 92,
+                  "Actual Startup Time": 18.420,
+                  "Actual Total Time": 18.432,
+                  "Actual Rows": 4,
+                  "Actual Loops": 1,
+                  "Sort Key": ["(sum(o.amount_krw)) DESC"],
+                  "Sort Method": "quicksort",
+                  "Sort Space Used": 25,
+                  "Shared Hit Blocks": 418,
+                  "Shared Read Blocks": 12,
+                  "Plans": [
+                    {
+                      "Node Type": "Aggregate",
+                      "Strategy": "Hashed",
+                      "Parent Relationship": "Outer",
+                      "Startup Cost": 1482.10,
+                      "Total Cost": 1482.22,
+                      "Plan Rows": 4,
+                      "Plan Width": 92,
+                      "Group Key": ["c.segment"],
+                      "Actual Startup Time": 18.310,
+                      "Actual Total Time": 18.360,
+                      "Actual Rows": 4,
+                      "Actual Loops": 1,
+                      "Peak Memory Usage": 32,
+                      "Shared Hit Blocks": 418,
+                      "Shared Read Blocks": 12,
+                      "Plans": [
+                        {
+                          "Node Type": "Hash Join",
+                          "Join Type": "Inner",
+                          "Parent Relationship": "Outer",
+                          "Startup Cost": 28.40,
+                          "Total Cost": 1356.80,
+                          "Plan Rows": 4200,
+                          "Plan Width": 32,
+                          "Hash Cond": "(o.customer_id = c.id)",
+                          "Actual Startup Time": 0.610,
+                          "Actual Total Time": 15.840,
+                          "Actual Rows": 8244,
+                          "Actual Loops": 1,
+                          "Shared Hit Blocks": 418,
+                          "Shared Read Blocks": 12,
+                          "Plans": [
+                            {
+                              "Node Type": "Seq Scan",
+                              "Parent Relationship": "Outer",
+                              "Relation Name": "orders",
+                              "Schema": "public",
+                              "Alias": "o",
+                              "Startup Cost": 0.00,
+                              "Total Cost": 1185.00,
+                              "Plan Rows": 4200,
+                              "Plan Width": 24,
+                              "Filter": "(status = ANY ('{paid,shipping,delivered}'::text[]))",
+                              "Rows Removed by Filter": 41756,
+                              "Actual Startup Time": 0.015,
+                              "Actual Total Time": 11.920,
+                              "Actual Rows": 8244,
+                              "Actual Loops": 1,
+                              "Shared Hit Blocks": 392,
+                              "Shared Read Blocks": 12
+                            },
+                            {
+                              "Node Type": "Hash",
+                              "Parent Relationship": "Inner",
+                              "Startup Cost": 18.40,
+                              "Total Cost": 18.40,
+                              "Plan Rows": 800,
+                              "Plan Width": 20,
+                              "Hash Buckets": 1024,
+                              "Hash Batches": 1,
+                              "Peak Memory Usage": 44,
+                              "Actual Startup Time": 0.560,
+                              "Actual Total Time": 0.561,
+                              "Actual Rows": 800,
+                              "Actual Loops": 1,
+                              "Shared Hit Blocks": 26,
+                              "Plans": [
+                                {
+                                  "Node Type": "Index Scan",
+                                  "Parent Relationship": "Outer",
+                                  "Index Name": "customers_pkey",
+                                  "Relation Name": "customers",
+                                  "Schema": "public",
+                                  "Alias": "c",
+                                  "Startup Cost": 0.28,
+                                  "Total Cost": 18.40,
+                                  "Plan Rows": 800,
+                                  "Plan Width": 20,
+                                  "Actual Startup Time": 0.012,
+                                  "Actual Total Time": 0.340,
+                                  "Actual Rows": 800,
+                                  "Actual Loops": 1,
+                                  "Shared Hit Blocks": 26
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                "Planning Time": 0.428,
+                "Execution Time": 18.514
+              }
+            ]"#
+        } else {
+            r#"[
+              {
+                "Plan": {
+                  "Node Type": "Sort",
+                  "Startup Cost": 1482.35,
+                  "Total Cost": 1482.37,
+                  "Plan Rows": 4,
+                  "Plan Width": 92,
+                  "Sort Key": ["(sum(o.amount_krw)) DESC"],
+                  "Plans": [
+                    {
+                      "Node Type": "Aggregate",
+                      "Strategy": "Hashed",
+                      "Parent Relationship": "Outer",
+                      "Startup Cost": 1482.10,
+                      "Total Cost": 1482.22,
+                      "Plan Rows": 4,
+                      "Plan Width": 92,
+                      "Group Key": ["c.segment"],
+                      "Plans": [
+                        {
+                          "Node Type": "Hash Join",
+                          "Join Type": "Inner",
+                          "Parent Relationship": "Outer",
+                          "Startup Cost": 28.40,
+                          "Total Cost": 1356.80,
+                          "Plan Rows": 4200,
+                          "Plan Width": 32,
+                          "Hash Cond": "(o.customer_id = c.id)",
+                          "Plans": [
+                            {
+                              "Node Type": "Seq Scan",
+                              "Parent Relationship": "Outer",
+                              "Relation Name": "orders",
+                              "Schema": "public",
+                              "Alias": "o",
+                              "Startup Cost": 0.00,
+                              "Total Cost": 1185.00,
+                              "Plan Rows": 4200,
+                              "Plan Width": 24,
+                              "Filter": "(status = ANY ('{paid,shipping,delivered}'::text[]))"
+                            },
+                            {
+                              "Node Type": "Hash",
+                              "Parent Relationship": "Inner",
+                              "Startup Cost": 18.40,
+                              "Total Cost": 18.40,
+                              "Plan Rows": 800,
+                              "Plan Width": 20,
+                              "Plans": [
+                                {
+                                  "Node Type": "Index Scan",
+                                  "Parent Relationship": "Outer",
+                                  "Index Name": "customers_pkey",
+                                  "Relation Name": "customers",
+                                  "Schema": "public",
+                                  "Alias": "c",
+                                  "Startup Cost": 0.28,
+                                  "Total Cost": 18.40,
+                                  "Plan Rows": 800,
+                                  "Plan Width": 20
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]"#
+        };
+
+        parse_explain_json(sample, &body, mode, started.elapsed().as_millis().max(2) as u64)
+    }
+
     async fn pg_get_ddl(
         &self,
         _connection_id: &str,
@@ -2683,6 +2994,7 @@ impl DbGateBackend for MockBackend {
             editable: store.editable,
             identity_mode: store.identity_mode,
             primary_key_columns: store.primary_key_columns.clone(),
+            serial_columns: Vec::new(),
             read_only_reason: store.read_only_reason.clone(),
             columns: store.columns.clone(),
             foreign_keys: mock_foreign_keys(schema, table),
@@ -2908,6 +3220,7 @@ impl DbGateBackend for MockBackend {
                 truncated: false,
                 truncation_reason: None,
                 payload: entry.payload.clone(),
+                row_is_binary: Vec::new(),
                 elapsed_ms: started.elapsed().as_millis().max(1) as u64,
             })
         } else {
@@ -2923,6 +3236,7 @@ impl DbGateBackend for MockBackend {
                     value: String::new(),
                     is_binary: false,
                 },
+                row_is_binary: Vec::new(),
                 elapsed_ms: started.elapsed().as_millis().max(1) as u64,
             })
         }
@@ -2940,6 +3254,7 @@ impl DbGateBackend for MockBackend {
                     key,
                     value,
                     ttl_seconds,
+                    expected_value,
                 } => {
                     if let Some(ttl) = ttl_seconds
                         && ttl != -1
@@ -2957,6 +3272,17 @@ impl DbGateBackend for MockBackend {
                                 "WRONGTYPE Operation against a key holding the wrong kind of value",
                             ));
                         }
+                        if let Some(expected) = expected_value.as_deref()
+                            && !matches!(
+                                &entry.payload,
+                                RedisValuePayload::String { value: cur, .. } if cur == expected
+                            )
+                        {
+                            return Err(CommandError::validation(
+                                "다른 클라이언트에서 문자열 값이 변경되었습니다. 새로고침 후 다시 시도하세요.",
+                                false,
+                            ));
+                        }
                         entry.payload = RedisValuePayload::String {
                             value,
                             is_binary: false,
@@ -2965,6 +3291,12 @@ impl DbGateBackend for MockBackend {
                             entry.ttl_seconds = if ttl == -1 { None } else { Some(ttl) };
                         }
                     } else {
+                        if expected_value.is_some() {
+                            return Err(CommandError::validation(
+                                "대상 키가 만료되었거나 삭제되었습니다. 새로고침 후 다시 시도하세요.",
+                                false,
+                            ));
+                        }
                         state.redis_keys.insert(0, key.clone());
                         state.redis_store.insert(
                             key.clone(),
@@ -3001,10 +3333,34 @@ impl DbGateBackend for MockBackend {
                     field,
                     value,
                     original_field,
+                    expected_original_value,
                 } => {
                     if let Some(entry) = state.redis_store.get_mut(&key)
                         && let RedisValuePayload::Hash(ref mut pairs) = entry.payload
                     {
+                        let is_rename = original_field
+                            .as_deref()
+                            .is_some_and(|orig| orig != field.as_str());
+                        if is_rename && pairs.iter().any(|(f, _)| f == &field) {
+                            return Err(CommandError::validation(
+                                format!(
+                                    "해시 필드 '{field}'이(가) 이미 존재합니다. 다른 필드 이름을 입력하세요."
+                                ),
+                                false,
+                            ));
+                        }
+                        if let Some(expected) = expected_original_value.as_deref() {
+                            let check_field = original_field.as_deref().unwrap_or(field.as_str());
+                            let matches_orig = pairs
+                                .iter()
+                                .any(|(f, v)| f == check_field && v == expected);
+                            if !matches_orig {
+                                return Err(CommandError::validation(
+                                    "다른 클라이언트에서 원본 해시 필드가 변경되었거나 삭제되었습니다. 새로고침 후 다시 시도하세요.",
+                                    false,
+                                ));
+                            }
+                        }
                         if let Some(orig) = original_field
                             && orig != field
                         {

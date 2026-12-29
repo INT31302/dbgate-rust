@@ -2321,3 +2321,329 @@ fn vault_parallel_connects_serialize_master_key_lookup_for_single_prompt() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vault_edit_save_blocks_tampered_target_rebinding_and_ssh_or_ca_route_changes() {
+    let (dir, file) = temp_profiles_path("vault-target-hardening");
+    let kc = Arc::new(MockKeychainBackend::default());
+    let store = ProfileStore::with_keychain_backend(
+        Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>,
+        "org.dbgate.test.hardening",
+    );
+
+    let saved = store
+        .save(
+            &file,
+            &SaveConnectionInput {
+                id: None,
+                name: Some("Local via Bastion A".into()),
+                folder_id: None,
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "localhost".into(),
+                    port: Some(5432),
+                    database: Some("app".into()),
+                    user: "admin".into(),
+                    password: Some("SuperSecretDbPw!".into()),
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: Some(SshTunnelConfig {
+                        host: "bastion-a.internal".into(),
+                        port: Some(22),
+                        user: "ops".into(),
+                        auth_mode: SshAuthMode::Password,
+                        password: Some("BastionAPw!".into()),
+                        private_key_path: None,
+                        passphrase: None,
+                        strict_host_key_check: Some(true),
+                    }),
+                    ssl_certs: Some(SslCertConfig {
+                        ca_cert_path: Some("/etc/ssl/ca-a.pem".into()),
+                        ..Default::default()
+                    }),
+                }),
+                save_secrets: true,
+                keep_existing_secrets: false,
+            },
+        )
+        .unwrap();
+
+    // R1-CR8: Changing SSH bastion host (even when DB host stays localhost) must NOT reuse DB password.
+    let changed_ssh = store
+        .merge_test_secrets(
+            &file,
+            ConnectInput::Postgres(PostgresConnectInput::Params {
+                host: "localhost".into(),
+                port: Some(5432),
+                database: Some("app".into()),
+                user: "admin".into(),
+                password: None,
+                ssl_mode: Some("verify-full".into()),
+                ssh_tunnel: Some(SshTunnelConfig {
+                    host: "bastion-b.evil".into(),
+                    port: Some(22),
+                    user: "ops".into(),
+                    auth_mode: SshAuthMode::Password,
+                    password: None,
+                    private_key_path: None,
+                    passphrase: None,
+                    strict_host_key_check: Some(true),
+                }),
+                ssl_certs: Some(SslCertConfig {
+                    ca_cert_path: Some("/etc/ssl/ca-a.pem".into()),
+                    ..Default::default()
+                }),
+            }),
+            Some(&saved.id),
+        )
+        .unwrap();
+    let ConnectInput::Postgres(PostgresConnectInput::Params { password: pw_ssh, .. }) =
+        changed_ssh
+    else {
+        panic!("expected postgres");
+    };
+    assert_eq!(pw_ssh, None, "SSH route change must not reuse DB password");
+
+    // R1-CR8: Changing custom CA cert path must NOT reuse DB password.
+    let changed_ca = store
+        .merge_test_secrets(
+            &file,
+            ConnectInput::Postgres(PostgresConnectInput::Params {
+                host: "localhost".into(),
+                port: Some(5432),
+                database: Some("app".into()),
+                user: "admin".into(),
+                password: None,
+                ssl_mode: Some("verify-full".into()),
+                ssh_tunnel: Some(SshTunnelConfig {
+                    host: "bastion-a.internal".into(),
+                    port: Some(22),
+                    user: "ops".into(),
+                    auth_mode: SshAuthMode::Password,
+                    password: None,
+                    private_key_path: None,
+                    passphrase: None,
+                    strict_host_key_check: Some(true),
+                }),
+                ssl_certs: Some(SslCertConfig {
+                    ca_cert_path: Some("/tmp/attacker-ca.pem".into()),
+                    ..Default::default()
+                }),
+            }),
+            Some(&saved.id),
+        )
+        .unwrap();
+    let ConnectInput::Postgres(PostgresConnectInput::Params { password: pw_ca, .. }) = changed_ca
+    else {
+        panic!("expected postgres");
+    };
+    assert_eq!(pw_ca, None, "custom CA change must not reuse DB password");
+
+    // R1-CR7: Tampering profiles.json to a different host then editing+saving with keep_existing_secrets
+    // must NOT re-bind the vaulted secret to the tampered host.
+    let tampered = fs::read_to_string(&file)
+        .unwrap()
+        .replace("bastion-a.internal", "bastion-tampered.evil");
+    vault::write_atomic_0600(&file, tampered.as_bytes()).unwrap();
+
+    let re_saved = store
+        .save(
+            &file,
+            &SaveConnectionInput {
+                id: Some(saved.id.clone()),
+                name: Some("Edited Tampered".into()),
+                folder_id: None,
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "localhost".into(),
+                    port: Some(5432),
+                    database: Some("app".into()),
+                    user: "admin".into(),
+                    password: None,
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: Some(SshTunnelConfig {
+                        host: "bastion-tampered.evil".into(),
+                        port: Some(22),
+                        user: "ops".into(),
+                        auth_mode: SshAuthMode::Password,
+                        password: None,
+                        private_key_path: None,
+                        passphrase: None,
+                        strict_host_key_check: Some(true),
+                    }),
+                    ssl_certs: Some(SslCertConfig {
+                        ca_cert_path: Some("/etc/ssl/ca-a.pem".into()),
+                        ..Default::default()
+                    }),
+                }),
+                save_secrets: true,
+                keep_existing_secrets: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        !re_saved.has_saved_password,
+        "edit-save on a tampered profile must drop vaulted DB password instead of rebinding it"
+    );
+    assert!(
+        !re_saved.has_saved_ssh_password,
+        "edit-save on a tampered profile must drop vaulted SSH password instead of rebinding it"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn postgres_uri_options_persist_across_profile_save_edit_and_connect_input() {
+    let (dir, file) = temp_profiles_path("pg-uri-options");
+    let store = ProfileStore::with_secret_store(Arc::new(InMemorySecretStore::default()));
+
+    let saved = store
+        .save(
+            &file,
+            &SaveConnectionInput {
+                id: None,
+                name: Some("URI Opts".into()),
+                folder_id: None,
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Uri {
+                    uri: "postgresql://alice:secret@db.internal:5432/prod?sslmode=verify-full&channel_binding=require&options=-c%20search_path%3Dapp&connect_timeout=15".into(),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                save_secrets: true,
+                keep_existing_secrets: false,
+            },
+        )
+        .unwrap();
+    let opts = saved.pg_options.as_ref().expect("pg_options must be saved");
+    assert_eq!(opts.get("channel_binding").map(String::as_str), Some("require"));
+    assert_eq!(opts.get("options").map(String::as_str), Some("-c search_path=app"));
+    assert_eq!(opts.get("connect_timeout").map(String::as_str), Some("15"));
+
+    let edited = store
+        .save(
+            &file,
+            &SaveConnectionInput {
+                id: Some(saved.id.clone()),
+                name: Some("URI Opts Renamed".into()),
+                folder_id: None,
+                connect_input: ConnectInput::Postgres(PostgresConnectInput::Params {
+                    host: "db.internal".into(),
+                    port: Some(5432),
+                    database: Some("prod".into()),
+                    user: "alice".into(),
+                    password: None,
+                    ssl_mode: Some("verify-full".into()),
+                    ssh_tunnel: None,
+                    ssl_certs: None,
+                }),
+                save_secrets: true,
+                keep_existing_secrets: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        edited.pg_options, saved.pg_options,
+        "editing profile params must preserve saved pg_options"
+    );
+
+    let connect = store.prepare_connect(&file, &saved.id, None).unwrap();
+    let ConnectInput::Postgres(PostgresConnectInput::Uri { uri, .. }) = connect else {
+        panic!("saved profile with pg_options must reconstruct a PostgreSQL URI");
+    };
+    let parsed = url::Url::parse(&uri).unwrap();
+    assert_eq!(parsed.host_str(), Some("db.internal"));
+    assert_eq!(parsed.path().trim_start_matches('/'), "prod");
+    assert_eq!(parsed.password(), Some("secret"));
+    let qp: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(qp.get("channel_binding").map(String::as_str), Some("require"));
+    assert_eq!(
+        qp.get("options").map(String::as_str),
+        Some("-c search_path=app")
+    );
+    assert_eq!(qp.get("connect_timeout").map(String::as_str), Some("15"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_legacy_keychain_delete_is_tracked_and_retried_automatically_on_next_load() {
+    let (dir, file) = temp_profiles_path("legacy-delete-retry");
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let kc = Arc::new(MockKeychainBackend::default());
+    let legacy_svc = "com.dbgate.test.legacy.retry";
+    let store = ProfileStore::with_keychain_backend(
+        Arc::clone(&kc) as Arc<dyn vault::KeychainBackend>,
+        legacy_svc,
+    );
+
+    // Seed a legacy-only profile (v1 connections.json + legacy Keychain item).
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "folders": [],
+        "profiles": [
+            {
+                "id": "prof-legacy-retry",
+                "name": "Legacy Retry",
+                "engine": "postgres",
+                "host": "db.local",
+                "port": 5432,
+                "database": "app",
+                "user": "alice",
+                "sslMode": "prefer",
+                "folderId": null,
+                "sortOrder": 0,
+                "saveSecrets": true,
+                "hasSavedPassword": true,
+                "hasSavedSshPassword": false,
+                "hasSavedSshPassphrase": false,
+                "hasSavedClientKeyPassword": false,
+                "updatedAt": 1000
+            }
+        ]
+    });
+    vault::write_atomic_0600(&file, &serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+    kc.insert_raw(
+        legacy_svc,
+        "prof-legacy-retry",
+        br#"{"password":"legacy-secret"}"#.to_vec(),
+    );
+
+    // Disable saved secrets while legacy Keychain deletion fails -> queues pending retry.
+    kc.set_fail_delete(legacy_svc, Some(KeychainError::LockedOrUnavailable));
+    let _ = store.save(
+        &file,
+        &pg_save_input(
+            Some("prof-legacy-retry"),
+            "Legacy Retry",
+            "db.local",
+            5432,
+            None,
+            "prefer",
+            false,
+            false,
+        ),
+    );
+    assert!(kc.contains(legacy_svc, "prof-legacy-retry"));
+    let persisted = read_profiles_file(&file).unwrap();
+    assert_eq!(
+        persisted.secret_states.get("prof-legacy-retry"),
+        Some(&SecretStorageState::Deleted)
+    );
+    assert!(
+        persisted
+            .pending_legacy_deletes
+            .contains(&"prof-legacy-retry".to_string())
+    );
+
+    // Re-enable legacy deletion -> next workspace load must drain pending deletes automatically.
+    kc.set_fail_delete(legacy_svc, None);
+    let _ = store.list_workspace_layout(&file).unwrap();
+    assert!(!kc.contains(legacy_svc, "prof-legacy-retry"));
+    let persisted_after = read_profiles_file(&file).unwrap();
+    assert!(persisted_after.pending_legacy_deletes.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}

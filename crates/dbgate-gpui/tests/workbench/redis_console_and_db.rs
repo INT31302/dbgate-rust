@@ -1564,3 +1564,121 @@ fn redis_in_flight_mutation_blocks_refresh_key_select_close_disconnect_quit_and_
     }));
     assert!(vcx.update(|_, cx| wb.read(cx).has_error_banner()));
 }
+
+#[gpui::test]
+fn redis_sidebar_filter_survives_new_console_and_key_list_toggles_and_switch_db_guards_drafts(
+    cx: &mut gpui::TestAppContext,
+) {
+    use dbgate_gpui::tokio_bridge::TokioBridge;
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        TokioBridge::init(cx);
+    });
+
+    let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+    let (wb, vcx) = cx.add_window_view(|window, cx| {
+        WorkbenchApp::new(backend, DemoScene::RedisBrowser, window, cx)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| {
+        wb.read(cx).redis_views().is_empty()
+            || wb.read(cx).redis_views()[0].read(cx).is_loading()
+            || wb.read(cx).redis_views()[0].read(cx).selected_key().is_none()
+    }) && Instant::now() < deadline
+    {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let browser_tab = vcx.update(|_, cx| wb.read(cx).redis_views()[0].clone());
+
+    // R3-CR10: Toggle key list pane while a key is selected.
+    assert!(!vcx.update(|_, cx| browser_tab.read(cx).is_key_list_pane_visible()));
+    vcx.update(|_, cx| {
+        browser_tab.update(cx, |v, cx| v.toggle_key_list_pane(cx));
+    });
+    assert!(vcx.update(|_, cx| browser_tab.read(cx).is_key_list_pane_visible()));
+
+    // R3-CR11: Sidebar filtered scan (`session:*`) must survive opening a new Redis Console tab
+    // whose startup runs an unfiltered `*` scan.
+    vcx.update(|window, cx| {
+        wb.update(cx, |app, cx| {
+            app.scan_redis_sidebar(
+                "conn-prof-cache-redis".into(),
+                "session:*".into(),
+                window,
+                cx,
+            );
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| {
+        wb.read(cx)
+            .sidebar_redis_filtered_results("conn-prof-cache-redis", cx)
+            .is_none()
+    }) && Instant::now() < deadline
+    {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    vcx.update(|window, cx| {
+        wb.update(cx, |app, cx| {
+            app.open_redis_console_tab_for_connection("conn-prof-cache-redis", window, cx);
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| {
+        wb.read(cx).redis_views().len() < 2 || wb.read(cx).redis_views()[1].read(cx).is_loading()
+    }) && Instant::now() < deadline
+    {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    vcx.run_until_parked();
+
+    let filtered = vcx.update(|_, cx| {
+        wb.read(cx)
+            .sidebar_redis_filtered_results("conn-prof-cache-redis", cx)
+    });
+    let filtered = filtered.expect("sidebar filtered results must not be wiped by new console scan");
+    assert_eq!(filtered.pattern, "session:*");
+    assert!(!filtered.keys.is_empty());
+    assert!(filtered.keys.iter().all(|k| k.key.starts_with("session:")));
+
+    // R3-CR14: Calling `switch_db` directly on a sibling tab must go through workbench draft guard.
+    let console_tab = vcx.update(|_, cx| wb.read(cx).redis_views()[1].clone());
+    vcx.update(|window, cx| {
+        browser_tab.update(cx, |v, cx| {
+            v.select_key("rate:api:checkout".into(), window, cx);
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| {
+        browser_tab.read(cx).is_loading()
+            || browser_tab.read(cx).selected_key() != Some("rate:api:checkout")
+    }) && Instant::now() < deadline
+    {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    vcx.update(|window, cx| {
+        browser_tab.update(cx, |v, cx| {
+            v.set_string_editor_text("unsaved-sibling-draft", window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| browser_tab.read(cx).has_unsaved_draft(cx)));
+
+    vcx.update(|window, cx| {
+        console_tab.update(cx, |v, cx| v.switch_db(3, window, cx));
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| wb.read(cx).pending_guard_action().is_some()),
+        "direct switch_db must trigger workbench draft guard instead of discarding sibling draft"
+    );
+    assert_eq!(vcx.update(|_, cx| console_tab.read(cx).current_db()), 0);
+}

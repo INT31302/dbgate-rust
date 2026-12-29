@@ -142,6 +142,23 @@ impl CoreBackend {
             .await
     }
 
+    async fn execute_script_in_service(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        request_id: Option<&str>,
+    ) -> BackendResult<ScriptExecutionResult> {
+        self.service
+            .execute_script_in_database_with_request(
+                connection_id,
+                expected_database,
+                sql,
+                request_id,
+            )
+            .await
+    }
+
     async fn pg_get_ddl_in_service(
         &self,
         connection_id: &str,
@@ -399,6 +416,7 @@ pub(crate) fn convert_pg_table_data(
         editable: resp.editable,
         identity_mode: resp.identity_mode,
         primary_key_columns: resp.primary_key_columns,
+        serial_columns: resp.serial_columns,
         read_only_reason: resp.read_only_reason,
         columns: resp.columns,
         foreign_keys: resp.foreign_keys,
@@ -517,6 +535,7 @@ pub(crate) fn convert_redis_preview(preview: RedisKeyPreview, elapsed_ms: u64) -
         truncated: preview.truncated,
         truncation_reason: preview.truncation_reason,
         payload,
+        row_is_binary: preview.row_is_binary,
         elapsed_ms,
     }
 }
@@ -862,6 +881,88 @@ impl DbGateBackend for CoreBackend {
         Ok(convert_pg_query_result(qr, started.elapsed().as_millis() as u64))
     }
 
+    async fn execute_script_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+    ) -> BackendResult<ScriptExecutionResult> {
+        self.execute_script_in_database_with_request(connection_id, expected_database, sql, None)
+            .await
+    }
+
+    async fn execute_script_in_database_with_request(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        request_id: Option<&str>,
+    ) -> BackendResult<ScriptExecutionResult> {
+        let res = self
+            .execute_script_in_service(connection_id, expected_database, sql, request_id)
+            .await;
+        if res.as_ref().is_ok_and(|script| script.disconnected) {
+            self.session_meta.write().await.remove(connection_id);
+        } else {
+            self.prune_if_disconnected(connection_id, &res).await;
+        }
+        res
+    }
+
+    async fn cancel_pg_query(&self, connection_id: &str) -> bool {
+        self.service.cancel_pg_query(connection_id).await
+    }
+
+    async fn cancel_pg_request(&self, _connection_id: &str, request_id: &str) -> bool {
+        self.service.cancel_pg_request(request_id).await
+    }
+
+    async fn explain_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        mode: ExplainMode,
+    ) -> BackendResult<PgExplainPlan> {
+        self.explain_in_database_with_request(connection_id, expected_database, sql, mode, None)
+            .await
+    }
+
+    async fn explain_in_database_with_request(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        mode: ExplainMode,
+        request_id: Option<&str>,
+    ) -> BackendResult<PgExplainPlan> {
+        let res = self
+            .service
+            .explain_in_database_with_request(
+                connection_id,
+                expected_database,
+                sql,
+                mode,
+                request_id,
+            )
+            .await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        res
+    }
+
+    async fn pg_schema_catalog_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+    ) -> BackendResult<PgSchemaCatalog> {
+        let res = self
+            .service
+            .pg_schema_catalog_in_database(connection_id, expected_database)
+            .await;
+        self.prune_if_disconnected(connection_id, &res).await;
+        res
+    }
+
     async fn pg_get_ddl(
         &self,
         connection_id: &str,
@@ -1150,6 +1251,7 @@ mod tests {
             editable: true,
             identity_mode: PgIdentityMode::PrimaryKey,
             primary_key_columns: vec!["id".into()],
+            serial_columns: vec![],
             read_only_reason: None,
             columns: vec![],
             foreign_keys: vec![],
@@ -1175,6 +1277,7 @@ mod tests {
             editable: true,
             identity_mode: PgIdentityMode::PrimaryKey,
             primary_key_columns: vec!["id".into()],
+            serial_columns: vec![],
             read_only_reason: None,
             columns: vec![],
             foreign_keys: vec![],
@@ -1226,6 +1329,7 @@ mod tests {
                 is_binary: false,
                 columns: vec![],
                 rows: vec![],
+                row_is_binary: vec![],
             },
             1,
         );
@@ -1244,6 +1348,7 @@ mod tests {
                 is_binary: false,
                 columns: vec!["member".into(), "score".into()],
                 rows: vec![vec!["김민지".into(), "99.5".into()]],
+                row_is_binary: vec![false],
             },
             2,
         );
@@ -1269,6 +1374,7 @@ mod tests {
                 is_binary: false,
                 columns: vec!["id".into(), "fields".into()],
                 rows: vec![vec!["170000-0".into(), "a=1".into()]],
+                row_is_binary: vec![],
             },
             3,
         );

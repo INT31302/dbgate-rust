@@ -62,14 +62,17 @@ fn main() {
     #[cfg(target_os = "macos")]
     let instance = if launch.use_mock {
         None
+    } else if let Some(dir) = dbgate_core::default_app_data_dir() {
+        match instance::Instance::acquire(&dir) {
+            Ok(Some(owner)) => Some(owner),
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("single-instance IPC unavailable, continuing standalone: {err}");
+                None
+            }
+        }
     } else {
-        let dir = dbgate_core::default_app_data_dir().expect("missing app data directory");
-        let Some(owner) =
-            instance::Instance::acquire(&dir).expect("cannot initialize app instance")
-        else {
-            return;
-        };
-        Some(owner)
+        None
     };
     let app = gpui_platform::application().with_assets(Assets);
 

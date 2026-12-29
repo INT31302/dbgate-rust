@@ -2,6 +2,7 @@ mod backend_and_unit;
 mod harness;
 mod lifecycle;
 mod pg_grid;
+mod pg_sql_editor;
 mod profiles_and_sidebar;
 mod redis_console_and_db;
 mod redis_drafts;

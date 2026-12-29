@@ -29,10 +29,27 @@ const RESERVED_WORDS: &[&str] = &[
     "where",
 ];
 
+const WRAPPER_PREFIX: &str = "WITH _dbgate_preview AS MATERIALIZED (\n";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LimitedQuery {
     pub sql: String,
+    pub body_chars: u32,
     pub called_names: Vec<String>,
+    pub referenced_relations: Vec<String>,
+}
+
+impl LimitedQuery {
+    pub(super) fn map_error_position(&self, pos: u32) -> Option<u32> {
+        let prefix_chars = WRAPPER_PREFIX.len() as u32;
+        if pos > prefix_chars
+            && pos <= prefix_chars.saturating_add(self.body_chars).saturating_add(1)
+        {
+            Some(pos - prefix_chars)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -192,6 +209,7 @@ pub(super) fn limit_query(sql: &str, max_rows: usize) -> Option<LimitedQuery> {
     let mut scanner = Scanner { sql, pos: 0 };
     let mut brackets = Vec::new();
     let mut called_names: Vec<String> = Vec::new();
+    let mut referenced_relations: Vec<String> = Vec::new();
     let mut is_query = false;
     let mut body_end = None;
     let mut previous: Option<Token> = None;
@@ -217,6 +235,17 @@ pub(super) fn limit_query(sql: &str, max_rows: usize) -> Option<LimitedQuery> {
                     "into" | "insert" | "update" | "delete" | "merge" => return None,
                     "no" | "key" | "share" if after_for => return None,
                     _ => {}
+                }
+                if !RESERVED_WORDS.contains(&word.as_str())
+                    && word.len() <= MAX_IDENTIFIER_BYTES
+                    && !referenced_relations.contains(word)
+                {
+                    referenced_relations.push(word.clone());
+                }
+            }
+            Token::QuotedIdent(name) => {
+                if name.len() <= MAX_IDENTIFIER_BYTES && !referenced_relations.contains(name) {
+                    referenced_relations.push(name.clone());
                 }
             }
             Token::Symbol(b'(') => {
@@ -248,11 +277,12 @@ pub(super) fn limit_query(sql: &str, max_rows: usize) -> Option<LimitedQuery> {
         return None;
     }
     let body = &sql[..body_end.unwrap_or(sql.len())];
+    let body_chars = body.chars().count().min(u32::MAX as usize) as u32;
     Some(LimitedQuery {
-        sql: format!(
-            "WITH _dbgate_preview AS MATERIALIZED (\n{body}\n) SELECT * FROM _dbgate_preview LIMIT {max_rows}"
-        ),
+        sql: format!("{WRAPPER_PREFIX}{body}\n) SELECT * FROM _dbgate_preview LIMIT {max_rows}"),
+        body_chars,
         called_names,
+        referenced_relations,
     })
 }
 
@@ -404,5 +434,29 @@ mod tests {
             &format!("SELECT {}(1)", "f".repeat(63)),
             &format!("SELECT {}(1)", "f".repeat(63)),
         );
+    }
+
+    #[test]
+    fn maps_wrapped_error_positions_back_to_original_sql() {
+        let sql = "SELECT '한글', missing_col FROM orders;";
+        let limited = limit_query(sql, 501).unwrap();
+        let target_char = sql[..sql.find("missing_col").unwrap()].chars().count() as u32 + 1;
+        let wrapped_pos = WRAPPER_PREFIX.len() as u32 + target_char;
+        assert_eq!(limited.map_error_position(wrapped_pos), Some(target_char));
+        assert_eq!(limited.map_error_position(10), None);
+        assert_eq!(limited.map_error_position(wrapped_pos + 100), None);
+    }
+
+    #[test]
+    fn collects_referenced_relations_so_views_with_volatile_functions_are_detected() {
+        let limited =
+            limit_query(r#"SELECT * FROM public.volatile_view JOIN "Audit View" ON true"#, 501)
+                .unwrap();
+        assert!(limited
+            .referenced_relations
+            .contains(&"volatile_view".to_string()));
+        assert!(limited
+            .referenced_relations
+            .contains(&"Audit View".to_string()));
     }
 }
