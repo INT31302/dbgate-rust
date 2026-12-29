@@ -32,6 +32,7 @@ const DEFAULT_REDIS_DATABASES: i64 = 16;
 const MAX_REDIS_DATABASES: i64 = 64;
 
 pub const REDIS_LIST_ITEM_CHANGED_CODE: &str = "REDIS_LIST_ITEM_CHANGED";
+pub const REDIS_VALUE_CHANGED_CODE: &str = "REDIS_VALUE_CHANGED";
 
 const REDIS_LIST_SET_CAS_SCRIPT: &str = "\
 local t = redis.call('TYPE', KEYS[1])\n\
@@ -40,6 +41,46 @@ if t ~= 'list' then return 0 end\n\
 local cur = redis.call('LINDEX', KEYS[1], ARGV[1])\n\
 if cur == false or cur ~= ARGV[2] then return 0 end\n\
 redis.call('LSET', KEYS[1], ARGV[1], ARGV[3])\n\
+return 1";
+
+const REDIS_STRING_SET_CAS_SCRIPT: &str = "\
+local t = redis.call('TYPE', KEYS[1])\n\
+if type(t) == 'table' then t = t.ok end\n\
+if ARGV[4] == '1' then\n\
+  if t == 'none' then return 0 end\n\
+  if t ~= 'string' then return t end\n\
+  local cur = redis.call('GET', KEYS[1])\n\
+  if cur == false or cur ~= ARGV[5] then return 0 end\n\
+else\n\
+  if t ~= 'string' and t ~= 'none' then return t end\n\
+end\n\
+if ARGV[2] == 'keepttl' then\n\
+  redis.call('SET', KEYS[1], ARGV[1], 'KEEPTTL')\n\
+elseif ARGV[2] == 'ex' then\n\
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))\n\
+else\n\
+  redis.call('SET', KEYS[1], ARGV[1])\n\
+end\n\
+return 1";
+
+const REDIS_HASH_SET_CAS_SCRIPT: &str = "\
+local t = redis.call('TYPE', KEYS[1])\n\
+if type(t) == 'table' then t = t.ok end\n\
+if t ~= 'hash' then return t end\n\
+local check_field = ARGV[1]\n\
+if ARGV[3] == '1' then\n\
+  check_field = ARGV[4]\n\
+  if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then return -1 end\n\
+end\n\
+if ARGV[3] == '1' or ARGV[5] == '1' then\n\
+  local cur = redis.call('HGET', KEYS[1], check_field)\n\
+  if cur == false then return -2 end\n\
+  if ARGV[5] == '1' and cur ~= ARGV[6] then return -2 end\n\
+end\n\
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])\n\
+if ARGV[3] == '1' then\n\
+  redis.call('HDEL', KEYS[1], ARGV[4])\n\
+end\n\
 return 1";
 
 fn default_true() -> bool {
@@ -104,6 +145,8 @@ pub struct RedisKeyEntry {
     pub key: String,
     pub key_type: String,
     pub ttl_seconds: Option<i64>,
+    #[serde(default)]
+    pub is_binary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +174,8 @@ pub struct RedisKeyPreview {
     pub is_binary: bool,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    #[serde(default)]
+    pub row_is_binary: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -156,6 +201,8 @@ pub enum RedisKeyMutationInput {
         value: String,
         #[serde(default)]
         ttl_seconds: Option<i64>,
+        #[serde(default)]
+        expected_value: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     SetTtl {
@@ -169,6 +216,8 @@ pub enum RedisKeyMutationInput {
         value: String,
         #[serde(default)]
         original_field: Option<String>,
+        #[serde(default)]
+        expected_original_value: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     HashDelete {
@@ -918,6 +967,25 @@ async fn open_with_spec(
     })?
     .map_err(|err| connect_error(&err))?;
 
+    // redis-rs skips sending AUTH when a username is given without a password,
+    // silently leaving the connection authenticated as `default`. Explicitly
+    // authenticate as the requested user so the effective ACL user matches
+    // `spec.username` (or fails fast with an auth error).
+    if let Some(username) = spec.username.as_deref() {
+        if spec.password.is_none() {
+            let _: Value = timeout_at(
+                deadline,
+                redis::cmd("AUTH")
+                    .arg(username)
+                    .arg("")
+                    .query_async(&mut conn),
+            )
+            .await
+            .map_err(|_| CommandError::timeout("Redis 인증 시간이 초과되었습니다."))?
+            .map_err(|err| connect_error(&err))?;
+        }
+    }
+
     let (info_text, configured_db_count) = if probe_only {
         let info_text: String = match timeout_at(
             deadline,
@@ -1018,9 +1086,17 @@ async fn open_with_spec(
         return Ok((session, None));
     }
 
-    let scan = session
-        .scan(None, Some(0), Some(DEFAULT_SCAN_COUNT))
-        .await?;
+    let scan = match session.scan(None, Some(0), Some(DEFAULT_SCAN_COUNT)).await {
+        Ok(scan) => scan,
+        Err(err) if !err.disconnected => RedisScanResponse {
+            keys: Vec::new(),
+            cursor: 0,
+            has_more: false,
+            db_size: 0,
+            db_size_known: false,
+        },
+        Err(err) => return Err(err),
+    };
     Ok((session, Some(scan)))
 }
 
@@ -1117,19 +1193,33 @@ impl RedisSession {
             return self.scan(None, Some(0), Some(DEFAULT_SCAN_COUNT)).await;
         }
 
+        let mut select_guard = WatchTxAbortGuard {
+            closed: Arc::clone(&self.closed),
+            armed: true,
+        };
         let mut conn = self.conn.clone();
-        let _: Value = self
+        let select_res: Result<Value, CommandError> = self
             .run_bounded(false, async move {
                 redis::cmd("SELECT")
                     .arg(target_db)
                     .query_async(&mut conn)
                     .await
             })
-            .await?;
-
-        self.info.db = target_db;
-        self.db_size.store(0, Ordering::Relaxed);
-        self.db_size_known.store(false, Ordering::Relaxed);
+            .await;
+        match select_res {
+            Ok(_) => {
+                self.info.db = target_db;
+                self.db_size.store(0, Ordering::Relaxed);
+                self.db_size_known.store(false, Ordering::Relaxed);
+                select_guard.armed = false;
+            }
+            Err(err) => {
+                if !err.disconnected {
+                    select_guard.armed = false;
+                }
+                return Err(err);
+            }
+        }
         self.scan(None, Some(0), Some(DEFAULT_SCAN_COUNT)).await
     }
 
@@ -1200,8 +1290,8 @@ impl RedisSession {
         let mut conn = self.conn.clone();
         let (raw_keys, next_cursor) = self
             .run_bounded(false, async move {
-                let mut seen = HashSet::new();
-                let mut collected: Vec<String> = Vec::with_capacity(limit.min(256));
+                let mut seen: HashSet<Vec<u8>> = HashSet::new();
+                let mut collected: Vec<Vec<u8>> = Vec::with_capacity(limit.min(256));
                 let mut batch_hint = limit;
 
                 for _ in 0..MAX_SCAN_ROUNDTRIPS {
@@ -1210,7 +1300,7 @@ impl RedisSession {
                     } else {
                         batch_hint
                     };
-                    let (next_cur, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+                    let (next_cur, batch): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
                         .arg(cur)
                         .arg("MATCH")
                         .arg(&pattern)
@@ -1269,8 +1359,8 @@ impl RedisSession {
 
         let mut pipe = redis::pipe();
         for k in &raw_keys {
-            pipe.cmd("TYPE").arg(k);
-            pipe.cmd("TTL").arg(k);
+            pipe.cmd("TYPE").arg(k.as_slice());
+            pipe.cmd("TTL").arg(k.as_slice());
         }
         let mut conn_pipe = self.conn.clone();
         let mut conn_size = self.conn.clone();
@@ -1292,7 +1382,7 @@ impl RedisSession {
             .await?;
 
         let mut entries = Vec::with_capacity(raw_keys.len());
-        for (idx, key) in raw_keys.into_iter().enumerate() {
+        for (idx, key_bytes) in raw_keys.into_iter().enumerate() {
             let key_type = pipe_values
                 .get(idx * 2)
                 .map(value_to_plain_string)
@@ -1305,10 +1395,12 @@ impl RedisSession {
                 continue;
             }
             let ttl_seconds = ttl_raw.filter(|n| *n >= 0);
+            let (key, is_binary) = decode_redis_bytes(&key_bytes, false);
             entries.push(RedisKeyEntry {
                 key,
                 key_type,
                 ttl_seconds,
+                is_binary,
             });
         }
         entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -1376,6 +1468,7 @@ impl RedisSession {
                 is_binary: false,
                 columns: Vec::new(),
                 rows: Vec::new(),
+                row_is_binary: Vec::new(),
             }),
         }
     }
@@ -1399,13 +1492,14 @@ impl RedisSession {
             })
             .await?;
 
-        let truncated = total_len > MAX_STRING_PREVIEW_BYTES as u64;
+        let raw_truncated = total_len > MAX_STRING_PREVIEW_BYTES as u64;
+        let (text, is_binary) = decode_redis_bytes(&raw_bytes, raw_truncated);
+        let truncated = raw_truncated || (is_binary && raw_bytes.len() > 4096);
         let truncation_reason = if truncated {
             Some(TruncationReason::Bytes)
         } else {
             None
         };
-        let (text, is_binary) = decode_redis_bytes(&raw_bytes, truncated);
 
         Ok(RedisKeyPreview {
             key: key.to_owned(),
@@ -1419,6 +1513,7 @@ impl RedisSession {
             is_binary,
             columns: Vec::new(),
             rows: Vec::new(),
+            row_is_binary: Vec::new(),
         })
     }
 
@@ -1478,13 +1573,14 @@ impl RedisSession {
             .await?;
 
         let mut rows = Vec::with_capacity(pairs.len().min(MAX_PREVIEW_ROWS));
+        let mut row_is_binary = Vec::with_capacity(pairs.len().min(MAX_PREVIEW_ROWS));
         let mut remaining = MAX_PREVIEW_BYTES;
         let mut truncated = false;
         let mut truncation_reason = None;
 
         for (field_b, val_b) in pairs {
-            let field = decode_redis_bytes(&field_b, false).0;
-            let val = decode_redis_bytes(&val_b, false).0;
+            let (field, field_bin) = decode_redis_bytes(&field_b, false);
+            let (val, val_bin) = decode_redis_bytes(&val_b, false);
             let size = 16 + field.len() + val.len();
             if !push_bounded_string_row(
                 &mut rows,
@@ -1496,12 +1592,14 @@ impl RedisSession {
             ) {
                 break;
             }
+            row_is_binary.push(field_bin || val_bin);
         }
         if !truncated && total_len > rows.len() as u64 {
             truncated = true;
             truncation_reason = Some(TruncationReason::Rows);
         }
 
+        let any_binary = row_is_binary.iter().any(|&b| b);
         Ok(RedisKeyPreview {
             key: key.to_owned(),
             exists: true,
@@ -1511,9 +1609,10 @@ impl RedisSession {
             truncated,
             truncation_reason,
             string_value: None,
-            is_binary: false,
+            is_binary: any_binary,
             columns: vec!["field".into(), "value".into()],
             rows,
+            row_is_binary,
         })
     }
 
@@ -1537,13 +1636,14 @@ impl RedisSession {
             .await?;
 
         let mut rows = Vec::with_capacity(items.len().min(MAX_PREVIEW_ROWS));
+        let mut row_is_binary = Vec::with_capacity(items.len().min(MAX_PREVIEW_ROWS));
         let mut remaining = MAX_PREVIEW_BYTES;
         let mut truncated = false;
         let mut truncation_reason = None;
 
         for (idx, item_b) in items.into_iter().enumerate() {
             let idx_str = idx.to_string();
-            let val = decode_redis_bytes(&item_b, false).0;
+            let (val, val_bin) = decode_redis_bytes(&item_b, false);
             let size = 16 + idx_str.len() + val.len();
             if !push_bounded_string_row(
                 &mut rows,
@@ -1555,12 +1655,14 @@ impl RedisSession {
             ) {
                 break;
             }
+            row_is_binary.push(val_bin);
         }
         if !truncated && total_len > rows.len() as u64 {
             truncated = true;
             truncation_reason = Some(TruncationReason::Rows);
         }
 
+        let any_binary = row_is_binary.iter().any(|&b| b);
         Ok(RedisKeyPreview {
             key: key.to_owned(),
             exists: true,
@@ -1570,9 +1672,10 @@ impl RedisSession {
             truncated,
             truncation_reason,
             string_value: None,
-            is_binary: false,
+            is_binary: any_binary,
             columns: vec!["index".into(), "value".into()],
             rows,
+            row_is_binary,
         })
     }
 
@@ -1629,12 +1732,13 @@ impl RedisSession {
             .await?;
 
         let mut rows = Vec::with_capacity(members.len().min(MAX_PREVIEW_ROWS));
+        let mut row_is_binary = Vec::with_capacity(members.len().min(MAX_PREVIEW_ROWS));
         let mut remaining = MAX_PREVIEW_BYTES;
         let mut truncated = false;
         let mut truncation_reason = None;
 
         for member_b in members {
-            let member = decode_redis_bytes(&member_b, false).0;
+            let (member, member_bin) = decode_redis_bytes(&member_b, false);
             let size = 8 + member.len();
             if !push_bounded_string_row(
                 &mut rows,
@@ -1646,12 +1750,14 @@ impl RedisSession {
             ) {
                 break;
             }
+            row_is_binary.push(member_bin);
         }
         if !truncated && total_len > rows.len() as u64 {
             truncated = true;
             truncation_reason = Some(TruncationReason::Rows);
         }
 
+        let any_binary = row_is_binary.iter().any(|&b| b);
         Ok(RedisKeyPreview {
             key: key.to_owned(),
             exists: true,
@@ -1661,9 +1767,10 @@ impl RedisSession {
             truncated,
             truncation_reason,
             string_value: None,
-            is_binary: false,
+            is_binary: any_binary,
             columns: vec!["member".into()],
             rows,
+            row_is_binary,
         })
     }
 
@@ -1688,12 +1795,13 @@ impl RedisSession {
             .await?;
 
         let mut rows = Vec::with_capacity(pairs.len().min(MAX_PREVIEW_ROWS));
+        let mut row_is_binary = Vec::with_capacity(pairs.len().min(MAX_PREVIEW_ROWS));
         let mut remaining = MAX_PREVIEW_BYTES;
         let mut truncated = false;
         let mut truncation_reason = None;
 
         for (member_b, score) in pairs {
-            let member = decode_redis_bytes(&member_b, false).0;
+            let (member, member_bin) = decode_redis_bytes(&member_b, false);
             let size = 16 + member.len() + score.len();
             if !push_bounded_string_row(
                 &mut rows,
@@ -1705,12 +1813,14 @@ impl RedisSession {
             ) {
                 break;
             }
+            row_is_binary.push(member_bin);
         }
         if !truncated && total_len > rows.len() as u64 {
             truncated = true;
             truncation_reason = Some(TruncationReason::Rows);
         }
 
+        let any_binary = row_is_binary.iter().any(|&b| b);
         Ok(RedisKeyPreview {
             key: key.to_owned(),
             exists: true,
@@ -1720,9 +1830,10 @@ impl RedisSession {
             truncated,
             truncation_reason,
             string_value: None,
-            is_binary: false,
+            is_binary: any_binary,
             columns: vec!["member".into(), "score".into()],
             rows,
+            row_is_binary,
         })
     }
 
@@ -1791,6 +1902,7 @@ impl RedisSession {
             is_binary: false,
             columns: vec!["id".into(), "fields".into()],
             rows,
+            row_is_binary: Vec::new(),
         })
     }
 
@@ -1843,6 +1955,7 @@ impl RedisSession {
                 key,
                 value,
                 ttl_seconds,
+                expected_value,
             } => {
                 if let Some(ttl) = *ttl_seconds {
                     if ttl != -1 && ttl < 1 {
@@ -1853,42 +1966,7 @@ impl RedisSession {
                     }
                 }
 
-                let key_owned = key.clone();
-                let mut conn = self.conn.clone();
-                let key_type: String = self
-                    .run_bounded(false, async move {
-                        redis::cmd("TYPE")
-                            .arg(&key_owned)
-                            .query_async(&mut conn)
-                            .await
-                    })
-                    .await?;
-                if key_type != "string" && key_type != "none" {
-                    return Err(CommandError::redis_command(
-                        Some("WRONGTYPE".into()),
-                        format!("'{key_type}' 타입 키에는 문자열 값을 덮어쓸 수 없습니다."),
-                    ));
-                }
-
-                let key_owned = key.clone();
-                let val_owned = value.clone();
-                let ttl_opt = *ttl_seconds;
-                let mut conn = self.conn.clone();
-                let _: Value = self
-                    .run_bounded(false, async move {
-                        let mut cmd = redis::cmd("SET");
-                        cmd.arg(&key_owned).arg(&val_owned);
-                        match ttl_opt {
-                            None => {
-                                cmd.arg("KEEPTTL");
-                            }
-                            Some(-1) => {}
-                            Some(ttl) => {
-                                cmd.arg("EX").arg(ttl);
-                            }
-                        }
-                        cmd.query_async(&mut conn).await
-                    })
+                self.string_set_cas(key, value, *ttl_seconds, expected_value.as_deref())
                     .await?;
 
                 let key_owned = key.clone();
@@ -1926,7 +2004,7 @@ impl RedisSession {
                 let key_owned = key.clone();
                 let ttl = *ttl_seconds;
                 let mut conn = self.conn.clone();
-                let _: i64 = self
+                let applied: i64 = self
                     .run_bounded(false, async move {
                         if ttl == -1 {
                             redis::cmd("PERSIST")
@@ -1942,12 +2020,38 @@ impl RedisSession {
                         }
                     })
                     .await?;
+                if applied == 0 {
+                    if ttl == -1 {
+                        let key_check = key.clone();
+                        let mut conn_check = self.conn.clone();
+                        let exists: i64 = self
+                            .run_bounded(false, async move {
+                                redis::cmd("EXISTS")
+                                    .arg(&key_check)
+                                    .query_async(&mut conn_check)
+                                    .await
+                            })
+                            .await?;
+                        if exists == 0 {
+                            return Err(CommandError::validation(
+                                "대상 키가 존재하지 않거나 이미 만료되어 TTL을 해제하지 못했습니다.",
+                                false,
+                            ));
+                        }
+                    } else {
+                        return Err(CommandError::validation(
+                            "대상 키가 존재하지 않거나 이미 만료되어 TTL을 설정하지 못했습니다.",
+                            false,
+                        ));
+                    }
+                }
             }
             RedisKeyMutationInput::HashSet {
                 key,
                 field,
                 value,
                 original_field,
+                expected_original_value,
             } => {
                 if field.is_empty() {
                     return Err(CommandError::validation(
@@ -1957,49 +2061,17 @@ impl RedisSession {
                 }
                 let rename_from = original_field
                     .as_deref()
-                    .filter(|orig| *orig != field.as_str())
-                    .map(str::to_owned);
+                    .filter(|orig| *orig != field.as_str());
 
-                if let Some(orig) = rename_from {
-                    let key_owned = key.clone();
-                    let field_owned = field.clone();
-                    let mut conn = self.conn.clone();
-                    let exists: bool = self
-                        .run_bounded(false, async move {
-                            redis::cmd("HEXISTS")
-                                .arg(&key_owned)
-                                .arg(&field_owned)
-                                .query_async(&mut conn)
-                                .await
-                        })
-                        .await?;
-                    if exists {
-                        return Err(CommandError::validation(
-                            format!(
-                                "해시 필드 '{field}'이(가) 이미 존재합니다. 다른 필드 이름을 입력하세요."
-                            ),
-                            false,
-                        ));
-                    }
-
-                    let key_owned = key.clone();
-                    let field_owned = field.clone();
-                    let val_owned = value.clone();
-                    let mut conn = self.conn.clone();
-                    let _: Value = self
-                        .run_bounded(false, async move {
-                            let mut pipe = redis::pipe();
-                            pipe.atomic()
-                                .cmd("HSET")
-                                .arg(&key_owned)
-                                .arg(&field_owned)
-                                .arg(&val_owned)
-                                .cmd("HDEL")
-                                .arg(&key_owned)
-                                .arg(&orig);
-                            pipe.query_async(&mut conn).await
-                        })
-                        .await?;
+                if rename_from.is_some() || expected_original_value.is_some() {
+                    self.hash_set_cas(
+                        key,
+                        field,
+                        value,
+                        rename_from,
+                        expected_original_value.as_deref(),
+                    )
+                    .await?;
                 } else {
                     let key_owned = key.clone();
                     let field_owned = field.clone();
@@ -2187,6 +2259,892 @@ impl RedisSession {
                 self.closed.store(true, Ordering::Release);
                 false
             }
+        }
+    }
+
+    async fn best_effort_discard_unlocked(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("DISCARD").query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            Ok(v) if is_redis_ok(&v) => true,
+            _ => {
+                self.closed.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
+
+    async fn string_set_cas(
+        &self,
+        key: &str,
+        value: &str,
+        ttl_seconds: Option<i64>,
+        expected_value: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let (ttl_mode, ttl_arg) = match ttl_seconds {
+            None => ("keepttl", String::new()),
+            Some(-1) => ("persist", String::new()),
+            Some(ttl) => ("ex", ttl.to_string()),
+        };
+        let key_owned = key.to_owned();
+        let val_owned = value.to_owned();
+        let has_expected = if expected_value.is_some() { "1" } else { "0" };
+        let expected_owned = expected_value.unwrap_or("").to_owned();
+        let mut conn = self.conn.clone();
+        let eval_res: Result<Value, CommandError> = self
+            .run_bounded(false, async move {
+                redis::cmd("EVAL")
+                    .arg(REDIS_STRING_SET_CAS_SCRIPT)
+                    .arg(1)
+                    .arg(&key_owned)
+                    .arg(&val_owned)
+                    .arg(ttl_mode)
+                    .arg(&ttl_arg)
+                    .arg(has_expected)
+                    .arg(&expected_owned)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+
+        match eval_res {
+            Ok(Value::Int(1)) => Ok(()),
+            Ok(Value::Int(0)) => Err(CommandError {
+                kind: ErrorKind::Validation,
+                code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                message: "다른 클라이언트에서 문자열 값이 변경되었거나 키가 만료되었습니다. 새로고침 후 다시 시도하세요."
+                    .into(),
+                disconnected: false,
+            }),
+            Ok(Value::SimpleString(kt)) => Err(CommandError::redis_command(
+                Some("WRONGTYPE".into()),
+                format!("'{kt}' 타입 키에는 문자열 값을 덮어쓸 수 없습니다."),
+            )),
+            Ok(Value::BulkString(b)) => {
+                let kt = String::from_utf8_lossy(&b);
+                Err(CommandError::redis_command(
+                    Some("WRONGTYPE".into()),
+                    format!("'{kt}' 타입 키에는 문자열 값을 덮어쓸 수 없습니다."),
+                ))
+            }
+            Ok(Value::ServerError(se)) => Err(CommandError::redis_command(
+                Some(se.code().to_owned()),
+                se.details()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| se.to_string()),
+            )),
+            Ok(_) => Err(CommandError::validation(
+                "문자열 저장 결과를 확인하지 못했습니다. 새로고침 후 다시 시도하세요.",
+                false,
+            )),
+            Err(err) if is_eval_disallowed_error(&err) => {
+                self.string_set_cas_watch(key, value, ttl_seconds, expected_value)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn string_set_cas_watch(
+        &self,
+        key: &str,
+        value: &str,
+        ttl_seconds: Option<i64>,
+        expected_value: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let _tx_guard = self.conn_tx_lock.write().await;
+        if self.is_closed() {
+            return Err(CommandError::connection_closed(
+                None,
+                "Redis 연결이 종료되었습니다. 다시 연결해 주세요.",
+            ));
+        }
+        let mut abort_guard = WatchTxAbortGuard {
+            closed: Arc::clone(&self.closed),
+            armed: true,
+        };
+
+        let key_owned = key.to_owned();
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("WATCH")
+                    .arg(&key_owned)
+                    .query_async::<Value>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                abort_guard.armed = false;
+                return Err(CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if !err.disconnected {
+                    abort_guard.armed = false;
+                }
+                return Err(err);
+            }
+        }
+
+        let key_owned = key.to_owned();
+        let mut conn = self.conn.clone();
+        let key_type = match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("TYPE")
+                    .arg(&key_owned)
+                    .query_async::<String>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(kt) => kt,
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        if let Some(expected) = expected_value {
+            if key_type == "none" {
+                if !self.best_effort_unwatch_unlocked().await {
+                    return Err(CommandError::connection_closed(
+                        None,
+                        "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                    ));
+                }
+                abort_guard.armed = false;
+                return Err(CommandError {
+                    kind: ErrorKind::Validation,
+                    code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                    message: "대상 키가 만료되었거나 삭제되었습니다. 새로고침 후 다시 시도하세요."
+                        .into(),
+                    disconnected: false,
+                });
+            }
+            if key_type != "string" {
+                if !self.best_effort_unwatch_unlocked().await {
+                    return Err(CommandError::connection_closed(
+                        None,
+                        "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                    ));
+                }
+                abort_guard.armed = false;
+                return Err(CommandError::redis_command(
+                    Some("WRONGTYPE".into()),
+                    format!("'{key_type}' 타입 키에는 문자열 값을 덮어쓸 수 없습니다."),
+                ));
+            }
+            let key_owned = key.to_owned();
+            let mut conn = self.conn.clone();
+            let cur_val = match self
+                .run_bounded_unlocked(false, async move {
+                    redis::cmd("GET")
+                        .arg(&key_owned)
+                        .query_async::<Value>(&mut conn)
+                        .await
+                })
+                .await
+            {
+                Ok(v) => v,
+                Err(mut err) => {
+                    if !err.disconnected {
+                        if self.best_effort_unwatch_unlocked().await {
+                            abort_guard.armed = false;
+                        } else {
+                            err.disconnected = true;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            if !redis_value_matches_expected(&cur_val, expected) {
+                if !self.best_effort_unwatch_unlocked().await {
+                    return Err(CommandError::connection_closed(
+                        None,
+                        "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                    ));
+                }
+                abort_guard.armed = false;
+                return Err(CommandError {
+                    kind: ErrorKind::Validation,
+                    code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                    message: "다른 클라이언트에서 문자열 값이 변경되었습니다. 새로고침 후 다시 시도하세요."
+                        .into(),
+                    disconnected: false,
+                });
+            }
+        } else if key_type != "string" && key_type != "none" {
+            if !self.best_effort_unwatch_unlocked().await {
+                return Err(CommandError::connection_closed(
+                    None,
+                    "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                ));
+            }
+            abort_guard.armed = false;
+            return Err(CommandError::redis_command(
+                Some("WRONGTYPE".into()),
+                format!("'{key_type}' 타입 키에는 문자열 값을 덮어쓸 수 없습니다."),
+            ));
+        }
+
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("MULTI").query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if self.best_effort_unwatch_unlocked().await {
+                    abort_guard.armed = false;
+                } else {
+                    err.disconnected = true;
+                }
+                return Err(err);
+            }
+            Ok(v) if is_redis_ok(&v) => {}
+            Ok(_) => {
+                if self.best_effort_unwatch_unlocked().await {
+                    abort_guard.armed = false;
+                }
+                return Err(CommandError::redis_command(
+                    None,
+                    "MULTI 트랜잭션을 시작하지 못했습니다.",
+                ));
+            }
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        let key_owned = key.to_owned();
+        let val_owned = value.to_owned();
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded_unlocked(false, async move {
+                let mut cmd = redis::cmd("SET");
+                cmd.arg(&key_owned).arg(&val_owned);
+                match ttl_seconds {
+                    None => {
+                        cmd.arg("KEEPTTL");
+                    }
+                    Some(-1) => {}
+                    Some(ttl) => {
+                        cmd.arg("EX").arg(ttl);
+                    }
+                }
+                cmd.query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if self.best_effort_discard_unlocked().await {
+                    abort_guard.armed = false;
+                } else {
+                    err.disconnected = true;
+                }
+                return Err(err);
+            }
+            Ok(_) => {}
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_discard_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        let mut conn = self.conn.clone();
+        let exec_val = match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("EXEC").query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if self.best_effort_unwatch_unlocked().await {
+                    abort_guard.armed = false;
+                } else {
+                    err.disconnected = true;
+                }
+                return Err(err);
+            }
+            Ok(val) => {
+                abort_guard.armed = false;
+                val
+            }
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        match exec_val {
+            Value::Nil => Err(CommandError {
+                kind: ErrorKind::Validation,
+                code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                message: "저장 도중 다른 클라이언트에서 키가 변경되었습니다. 새로고침 후 다시 시도하세요."
+                    .into(),
+                disconnected: false,
+            }),
+            Value::Array(replies) => match replies.into_iter().next() {
+                Some(Value::ServerError(se)) => Err(CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                )),
+                Some(_) => Ok(()),
+                None => Err(CommandError::validation(
+                    "문자열 저장 결과를 확인하지 못했습니다.",
+                    false,
+                )),
+            },
+            _ => Err(CommandError::validation(
+                "문자열 저장 결과를 확인하지 못했습니다.",
+                false,
+            )),
+        }
+    }
+
+    async fn hash_set_cas(
+        &self,
+        key: &str,
+        field: &str,
+        value: &str,
+        rename_from: Option<&str>,
+        expected_original_value: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let key_owned = key.to_owned();
+        let field_owned = field.to_owned();
+        let val_owned = value.to_owned();
+        let is_rename = if rename_from.is_some() { "1" } else { "0" };
+        let orig_owned = rename_from.unwrap_or("").to_owned();
+        let has_expected = if expected_original_value.is_some() {
+            "1"
+        } else {
+            "0"
+        };
+        let expected_owned = expected_original_value.unwrap_or("").to_owned();
+        let mut conn = self.conn.clone();
+        let eval_res: Result<Value, CommandError> = self
+            .run_bounded(false, async move {
+                redis::cmd("EVAL")
+                    .arg(REDIS_HASH_SET_CAS_SCRIPT)
+                    .arg(1)
+                    .arg(&key_owned)
+                    .arg(&field_owned)
+                    .arg(&val_owned)
+                    .arg(is_rename)
+                    .arg(&orig_owned)
+                    .arg(has_expected)
+                    .arg(&expected_owned)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+
+        match eval_res {
+            Ok(Value::Int(1)) => Ok(()),
+            Ok(Value::Int(-1)) => Err(CommandError::validation(
+                format!(
+                    "해시 필드 '{field}'이(가) 이미 존재합니다. 다른 필드 이름을 입력하세요."
+                ),
+                false,
+            )),
+            Ok(Value::Int(-2)) => Err(CommandError {
+                kind: ErrorKind::Validation,
+                code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                message: "다른 클라이언트에서 원본 해시 필드가 변경되었거나 삭제되었습니다. 새로고침 후 다시 시도하세요."
+                    .into(),
+                disconnected: false,
+            }),
+            Ok(Value::SimpleString(kt)) => {
+                if kt == "none" {
+                    Err(CommandError {
+                        kind: ErrorKind::Validation,
+                        code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                        message: "대상 해시 키가 만료되었거나 삭제되었습니다. 새로고침 후 다시 시도하세요."
+                            .into(),
+                        disconnected: false,
+                    })
+                } else {
+                    Err(CommandError::redis_command(
+                        Some("WRONGTYPE".into()),
+                        format!("'{kt}' 타입 키에서는 해시 필드를 수정할 수 없습니다."),
+                    ))
+                }
+            }
+            Ok(Value::BulkString(b)) => {
+                let kt = String::from_utf8_lossy(&b);
+                if kt == "none" {
+                    Err(CommandError {
+                        kind: ErrorKind::Validation,
+                        code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                        message: "대상 해시 키가 만료되었거나 삭제되었습니다. 새로고침 후 다시 시도하세요."
+                            .into(),
+                        disconnected: false,
+                    })
+                } else {
+                    Err(CommandError::redis_command(
+                        Some("WRONGTYPE".into()),
+                        format!("'{kt}' 타입 키에서는 해시 필드를 수정할 수 없습니다."),
+                    ))
+                }
+            }
+            Ok(Value::ServerError(se)) => Err(CommandError::redis_command(
+                Some(se.code().to_owned()),
+                se.details()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| se.to_string()),
+            )),
+            Ok(_) => Err(CommandError::validation(
+                "해시 필드 저장 결과를 확인하지 못했습니다. 새로고침 후 다시 시도하세요.",
+                false,
+            )),
+            Err(err) if is_eval_disallowed_error(&err) => {
+                self.hash_set_cas_watch(key, field, value, rename_from, expected_original_value)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn hash_set_cas_watch(
+        &self,
+        key: &str,
+        field: &str,
+        value: &str,
+        rename_from: Option<&str>,
+        expected_original_value: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let _tx_guard = self.conn_tx_lock.write().await;
+        if self.is_closed() {
+            return Err(CommandError::connection_closed(
+                None,
+                "Redis 연결이 종료되었습니다. 다시 연결해 주세요.",
+            ));
+        }
+        let mut abort_guard = WatchTxAbortGuard {
+            closed: Arc::clone(&self.closed),
+            armed: true,
+        };
+
+        let key_owned = key.to_owned();
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("WATCH")
+                    .arg(&key_owned)
+                    .query_async::<Value>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                abort_guard.armed = false;
+                return Err(CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if !err.disconnected {
+                    abort_guard.armed = false;
+                }
+                return Err(err);
+            }
+        }
+
+        let key_owned = key.to_owned();
+        let mut conn = self.conn.clone();
+        let key_type = match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("TYPE")
+                    .arg(&key_owned)
+                    .query_async::<String>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(kt) => kt,
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        if key_type != "hash" {
+            if !self.best_effort_unwatch_unlocked().await {
+                return Err(CommandError::connection_closed(
+                    None,
+                    "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                ));
+            }
+            abort_guard.armed = false;
+            return if key_type == "none" {
+                Err(CommandError {
+                    kind: ErrorKind::Validation,
+                    code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                    message: "대상 해시 키가 만료되었거나 삭제되었습니다. 새로고침 후 다시 시도하세요."
+                        .into(),
+                    disconnected: false,
+                })
+            } else {
+                Err(CommandError::redis_command(
+                    Some("WRONGTYPE".into()),
+                    format!("'{key_type}' 타입 키에서는 해시 필드를 수정할 수 없습니다."),
+                ))
+            };
+        }
+
+        if rename_from.is_some() {
+            let key_owned = key.to_owned();
+            let field_owned = field.to_owned();
+            let mut conn = self.conn.clone();
+            let exists: bool = match self
+                .run_bounded_unlocked(false, async move {
+                    redis::cmd("HEXISTS")
+                        .arg(&key_owned)
+                        .arg(&field_owned)
+                        .query_async(&mut conn)
+                        .await
+                })
+                .await
+            {
+                Ok(ex) => ex,
+                Err(mut err) => {
+                    if !err.disconnected {
+                        if self.best_effort_unwatch_unlocked().await {
+                            abort_guard.armed = false;
+                        } else {
+                            err.disconnected = true;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            if exists {
+                if !self.best_effort_unwatch_unlocked().await {
+                    return Err(CommandError::connection_closed(
+                        None,
+                        "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                    ));
+                }
+                abort_guard.armed = false;
+                return Err(CommandError::validation(
+                    format!(
+                        "해시 필드 '{field}'이(가) 이미 존재합니다. 다른 필드 이름을 입력하세요."
+                    ),
+                    false,
+                ));
+            }
+        }
+
+        let check_field = rename_from.unwrap_or(field);
+        let key_owned = key.to_owned();
+        let check_field_owned = check_field.to_owned();
+        let mut conn = self.conn.clone();
+        let cur_val = match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("HGET")
+                    .arg(&key_owned)
+                    .arg(&check_field_owned)
+                    .query_async::<Value>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        let original_ok = if let Some(expected) = expected_original_value {
+            redis_value_matches_expected(&cur_val, expected)
+        } else {
+            !matches!(cur_val, Value::Nil)
+        };
+        if !original_ok {
+            if !self.best_effort_unwatch_unlocked().await {
+                return Err(CommandError::connection_closed(
+                    None,
+                    "Redis 연결 상태를 정리하지 못해 연결을 종료했습니다. 다시 연결해 주세요.",
+                ));
+            }
+            abort_guard.armed = false;
+            return Err(CommandError {
+                kind: ErrorKind::Validation,
+                code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                message: "다른 클라이언트에서 원본 해시 필드가 변경되었거나 삭제되었습니다. 새로고침 후 다시 시도하세요."
+                    .into(),
+                disconnected: false,
+            });
+        }
+
+        // Send MULTI first and verify OK before queueing HSET/HDEL so ACL denial on MULTI or HSET
+        // can never execute a standalone HDEL that deletes the original field.
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("MULTI").query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if self.best_effort_unwatch_unlocked().await {
+                    abort_guard.armed = false;
+                } else {
+                    err.disconnected = true;
+                }
+                return Err(err);
+            }
+            Ok(v) if is_redis_ok(&v) => {}
+            Ok(_) => {
+                if self.best_effort_unwatch_unlocked().await {
+                    abort_guard.armed = false;
+                }
+                return Err(CommandError::redis_command(
+                    None,
+                    "MULTI 트랜잭션을 시작하지 못했습니다.",
+                ));
+            }
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        let key_owned = key.to_owned();
+        let field_owned = field.to_owned();
+        let val_owned = value.to_owned();
+        let mut conn = self.conn.clone();
+        match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("HSET")
+                    .arg(&key_owned)
+                    .arg(&field_owned)
+                    .arg(&val_owned)
+                    .query_async::<Value>(&mut conn)
+                    .await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if self.best_effort_discard_unlocked().await {
+                    abort_guard.armed = false;
+                } else {
+                    err.disconnected = true;
+                }
+                return Err(err);
+            }
+            Ok(_) => {}
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_discard_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        if let Some(orig) = rename_from {
+            let key_owned = key.to_owned();
+            let orig_owned = orig.to_owned();
+            let mut conn = self.conn.clone();
+            match self
+                .run_bounded_unlocked(false, async move {
+                    redis::cmd("HDEL")
+                        .arg(&key_owned)
+                        .arg(&orig_owned)
+                        .query_async::<Value>(&mut conn)
+                        .await
+                })
+                .await
+            {
+                Ok(Value::ServerError(se)) => {
+                    let mut err = CommandError::redis_command(
+                        Some(se.code().to_owned()),
+                        se.details()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| se.to_string()),
+                    );
+                    if self.best_effort_discard_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                    return Err(err);
+                }
+                Ok(_) => {}
+                Err(mut err) => {
+                    if !err.disconnected {
+                        if self.best_effort_discard_unlocked().await {
+                            abort_guard.armed = false;
+                        } else {
+                            err.disconnected = true;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut conn = self.conn.clone();
+        let exec_val = match self
+            .run_bounded_unlocked(false, async move {
+                redis::cmd("EXEC").query_async::<Value>(&mut conn).await
+            })
+            .await
+        {
+            Ok(Value::ServerError(se)) => {
+                let mut err = CommandError::redis_command(
+                    Some(se.code().to_owned()),
+                    se.details()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| se.to_string()),
+                );
+                if self.best_effort_unwatch_unlocked().await {
+                    abort_guard.armed = false;
+                } else {
+                    err.disconnected = true;
+                }
+                return Err(err);
+            }
+            Ok(val) => {
+                abort_guard.armed = false;
+                val
+            }
+            Err(mut err) => {
+                if !err.disconnected {
+                    if self.best_effort_unwatch_unlocked().await {
+                        abort_guard.armed = false;
+                    } else {
+                        err.disconnected = true;
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        match exec_val {
+            Value::Nil => Err(CommandError {
+                kind: ErrorKind::Validation,
+                code: Some(REDIS_VALUE_CHANGED_CODE.into()),
+                message: "저장 도중 다른 클라이언트에서 해시 키가 변경되었습니다. 새로고침 후 다시 시도하세요."
+                    .into(),
+                disconnected: false,
+            }),
+            Value::Array(replies) => {
+                for reply in replies {
+                    if let Value::ServerError(se) = reply {
+                        return Err(CommandError::redis_command(
+                            Some(se.code().to_owned()),
+                            se.details()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| se.to_string()),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(CommandError::validation(
+                "해시 필드 저장 결과를 확인하지 못했습니다.",
+                false,
+            )),
         }
     }
 
@@ -2601,7 +3559,10 @@ impl RedisSession {
 
         for tokens in commands {
             let cmd_name = tokens[0].to_ascii_uppercase();
-            let redact = matches!(cmd_name.as_str(), "AUTH" | "HELLO");
+            let redact = matches!(
+                cmd_name.as_str(),
+                "AUTH" | "HELLO" | "ACL" | "CONFIG" | "MIGRATE"
+            );
             let maybe_select_db = if cmd_name == "SELECT" && tokens.len() == 2 {
                 tokens[1].parse::<i64>().ok().filter(|&n| n >= 0)
             } else {
@@ -2609,7 +3570,7 @@ impl RedisSession {
             };
             let is_reset = cmd_name == "RESET" && tokens.len() == 1;
 
-            if matches!(cmd_name.as_str(), "WATCH" | "MULTI") {
+            if matches!(cmd_name.as_str(), "WATCH" | "MULTI" | "SELECT" | "RESET") {
                 abort_guard.armed = true;
             }
 
@@ -3109,13 +4070,23 @@ fn format_redis_value(
                         (valid.to_owned(), true, Some(TruncationReason::Bytes))
                     }
                     Err(_) => {
-                        let (raw, _) = decode_redis_bytes(&bytes, false);
-                        truncate_formatted_text(raw)
+                        let (raw, is_binary) = decode_redis_bytes(&bytes, false);
+                        let (formatted, text_trunc, reason) = truncate_formatted_text(raw);
+                        if text_trunc || (is_binary && bytes.len() > 4096) {
+                            (formatted, true, reason.or(Some(TruncationReason::Bytes)))
+                        } else {
+                            (formatted, false, None)
+                        }
                     }
                 }
             } else {
-                let (raw, _) = decode_redis_bytes(&bytes, false);
-                truncate_formatted_text(raw)
+                let (raw, is_binary) = decode_redis_bytes(&bytes, false);
+                let (formatted, text_trunc, reason) = truncate_formatted_text(raw);
+                if text_trunc || (is_binary && bytes.len() > 4096) {
+                    (formatted, true, reason.or(Some(TruncationReason::Bytes)))
+                } else {
+                    (formatted, false, None)
+                }
             };
             Ok(RedisCommandResult {
                 kind: RedisValueKind::Bulk,
@@ -3291,6 +4262,7 @@ fn missing_redis_key_preview(key: &str) -> RedisKeyPreview {
         is_binary: false,
         columns: Vec::new(),
         rows: Vec::new(),
+        row_is_binary: Vec::new(),
     }
 }
 
@@ -3321,6 +4293,7 @@ fn build_string_set_preview(key: &str, value: &str, ttl_raw: i64) -> RedisKeyPre
         is_binary: false,
         columns: Vec::new(),
         rows: Vec::new(),
+        row_is_binary: Vec::new(),
     }
 }
 
@@ -3416,7 +4389,7 @@ pub fn parse_redis_commands(script: &str) -> Result<Vec<Vec<String>>, CommandErr
         if is_redis_script_comment_or_blank(raw_line) {
             continue;
         }
-        let tokens = parse_redis_command_line(raw_line.trim())?;
+        let tokens = parse_redis_command_line(raw_line)?;
         if !tokens.is_empty() {
             commands.push(tokens);
         }
@@ -3472,6 +4445,11 @@ pub fn parse_redis_command_line(line: &str) -> Result<Vec<String>, CommandError>
                     in_token = true;
                     if let Some(escaped) = chars.next() {
                         current.push(escaped);
+                    } else {
+                        return Err(CommandError::validation(
+                            "Redis 명령의 이스케이프 시퀀스가 올바르게 닫히지 않았습니다.",
+                            false,
+                        ));
                     }
                 } else {
                     in_token = true;
@@ -3543,7 +4521,7 @@ pub fn sanitize_redis_script_for_history(script: &str) -> String {
             continue;
         }
 
-        let mut tokens = match parse_redis_command_line(raw_line.trim()) {
+        let mut tokens = match parse_redis_command_line(raw_line) {
             Ok(tokens) => tokens,
             Err(_) => {
                 sanitized_lines.push(REDACTED_INVALID_SYNTAX.to_owned());
@@ -3590,6 +4568,76 @@ pub fn sanitize_redis_script_for_history(script: &str) -> String {
             } else {
                 sanitized_lines.push(raw_line.to_owned());
             }
+        } else if tokens[0].eq_ignore_ascii_case("ACL")
+            && tokens.len() >= 3
+            && tokens[1].eq_ignore_ascii_case("SETUSER")
+        {
+            let mut redacted = false;
+            for arg in &mut tokens[3..] {
+                if let Some(prefix) = arg.chars().next()
+                    && matches!(prefix, '>' | '<' | '#' | '!')
+                    && arg.len() > 1
+                {
+                    *arg = format!("{prefix}***");
+                    redacted = true;
+                }
+            }
+            if redacted {
+                sanitized_lines.push(format_redis_command_tokens(&tokens));
+            } else {
+                sanitized_lines.push(raw_line.to_owned());
+            }
+        } else if tokens[0].eq_ignore_ascii_case("CONFIG")
+            && tokens.len() >= 4
+            && tokens[1].eq_ignore_ascii_case("SET")
+        {
+            let mut redacted = false;
+            let mut idx = 2;
+            while idx + 1 < tokens.len() {
+                let param = tokens[idx].to_ascii_lowercase();
+                if matches!(
+                    param.as_str(),
+                    "requirepass" | "masterauth" | "tls-key-file-pass" | "tls-client-key-file-pass"
+                ) {
+                    tokens[idx + 1] = "***".to_owned();
+                    redacted = true;
+                }
+                idx += 2;
+            }
+            if redacted {
+                sanitized_lines.push(format_redis_command_tokens(&tokens));
+            } else {
+                sanitized_lines.push(raw_line.to_owned());
+            }
+        } else if tokens[0].eq_ignore_ascii_case("MIGRATE") {
+            let mut redacted = false;
+            let mut idx = 1;
+            while idx < tokens.len() {
+                if tokens[idx].eq_ignore_ascii_case("AUTH") {
+                    if idx + 1 < tokens.len() {
+                        tokens[idx + 1] = "***".to_owned();
+                        redacted = true;
+                    }
+                    idx += 2;
+                } else if tokens[idx].eq_ignore_ascii_case("AUTH2") {
+                    if idx + 1 < tokens.len() {
+                        tokens[idx + 1] = "***".to_owned();
+                        redacted = true;
+                    }
+                    if idx + 2 < tokens.len() {
+                        tokens[idx + 2] = "***".to_owned();
+                        redacted = true;
+                    }
+                    idx += 3;
+                } else {
+                    idx += 1;
+                }
+            }
+            if redacted {
+                sanitized_lines.push(format_redis_command_tokens(&tokens));
+            } else {
+                sanitized_lines.push(raw_line.to_owned());
+            }
         } else {
             sanitized_lines.push(raw_line.to_owned());
         }
@@ -3604,7 +4652,7 @@ pub fn detect_redis_db_change_in_script(script: &str) -> Option<i64> {
         if is_redis_script_comment_or_blank(raw_line) {
             continue;
         }
-        let tokens = parse_redis_command_line(raw_line.trim()).ok()?;
+        let tokens = parse_redis_command_line(raw_line).ok()?;
         if !tokens.is_empty() {
             commands.push(tokens);
         }
@@ -3665,7 +4713,7 @@ pub fn script_may_change_redis_db(script: &str) -> bool {
         if is_redis_script_comment_or_blank(raw_line) {
             continue;
         }
-        if let Ok(tokens) = parse_redis_command_line(raw_line.trim()) {
+        if let Ok(tokens) = parse_redis_command_line(raw_line) {
             if let Some(cmd) = tokens.first() {
                 if cmd.eq_ignore_ascii_case("SELECT") || cmd.eq_ignore_ascii_case("RESET") {
                     return true;

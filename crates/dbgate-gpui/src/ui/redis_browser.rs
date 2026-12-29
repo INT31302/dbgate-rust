@@ -275,6 +275,7 @@ pub struct RedisBrowserView {
     total_db_keys_known: bool,
     scan_elapsed_ms: u64,
     selected_key: Option<String>,
+    show_key_list_pane: bool,
     key_detail: Option<RedisKeyDetail>,
     loaded_string_value: Option<String>,
     loaded_ttl_value: Option<String>,
@@ -302,8 +303,8 @@ pub struct RedisBrowserView {
     pattern_input: Entity<InputState>,
     ttl_input: Entity<InputState>,
     string_editor: Entity<EditorState>,
-    add_field_input: Entity<InputState>,
-    add_value_input: Entity<InputState>,
+    add_field_input: Entity<TextareaState>,
+    add_value_input: Entity<TextareaState>,
     editing_hash_field: Option<String>,
     editing_hash_original_value: Option<String>,
     editing_list_index: Option<usize>,
@@ -387,10 +388,16 @@ impl RedisBrowserView {
                 .line_number(true)
                 .soft_wrap(true)
         });
-        let add_field_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder(tr!("필드 / 점수", "Field / score")));
-        let add_value_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder(tr!("값 / 멤버", "Value / member")));
+        let add_field_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(1)
+                .placeholder(tr!("필드 / 점수", "Field / score"))
+        });
+        let add_value_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(1)
+                .placeholder(tr!("값 / 멤버", "Value / member"))
+        });
         let console_default = if is_mock {
             "HGETALL session:user:1042"
         } else {
@@ -443,6 +450,7 @@ impl RedisBrowserView {
             total_db_keys_known: initial_total_db_keys_known,
             scan_elapsed_ms: 0,
             selected_key: initial_key.clone(),
+            show_key_list_pane: false,
             key_detail: None,
             loaded_string_value: None,
             loaded_ttl_value: None,
@@ -496,6 +504,16 @@ impl RedisBrowserView {
 
     pub fn is_loading(&self) -> bool {
         self.loading_keys || self.loading_detail
+    }
+
+    pub fn is_key_list_pane_visible(&self) -> bool {
+        self.mode == RedisViewMode::KeyBrowser
+            && (self.selected_key.is_none() || self.show_key_list_pane)
+    }
+
+    pub fn toggle_key_list_pane(&mut self, cx: &mut Context<Self>) {
+        self.show_key_list_pane = !self.show_key_list_pane;
+        cx.notify();
     }
 
     pub(super) fn localize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -927,6 +945,19 @@ impl RedisBrowserView {
         if self.mutations_disabled() {
             return;
         }
+        if let Some(detail) = self.key_detail.as_ref()
+            && let RedisValuePayload::Hash(entries) = &detail.payload
+        {
+            let has_non_binary = entries.iter().enumerate().any(|(ix, (f, _))| {
+                f == &field && !detail.row_is_binary.get(ix).copied().unwrap_or(false)
+            });
+            let has_binary = entries.iter().enumerate().any(|(ix, (f, _))| {
+                f == &field && detail.row_is_binary.get(ix).copied().unwrap_or(false)
+            });
+            if has_binary && !has_non_binary {
+                return;
+            }
+        }
         if self.editing_hash_field.as_deref() == Some(field.as_str()) {
             self.add_value_input.update(cx, |i, cx| {
                 i.focus(window, cx);
@@ -963,7 +994,7 @@ impl RedisBrowserView {
             }
         });
         self.editing_hash_field = Some(field.clone());
-        self.editing_hash_original_value = original_from_detail.or_else(|| Some(value.clone()));
+        self.editing_hash_original_value = original_from_detail;
         self.add_field_input
             .update(cx, |i, cx| i.set_value(field, window, cx));
         self.add_value_input.update(cx, |i, cx| {
@@ -981,6 +1012,13 @@ impl RedisBrowserView {
         cx: &mut Context<Self>,
     ) {
         if self.mutations_disabled() {
+            return;
+        }
+        if self
+            .key_detail
+            .as_ref()
+            .is_some_and(|d| d.row_is_binary.get(index).copied().unwrap_or(false))
+        {
             return;
         }
         if self.editing_list_index == Some(index) {
@@ -1045,6 +1083,7 @@ impl RedisBrowserView {
                 key,
                 value,
                 ttl_seconds: None,
+                expected_value: self.loaded_string_value.clone(),
             },
             crate::locale::Notice::new("String 값을 저장했습니다 (SET).", "Saved string (SET)."),
             None,
@@ -1060,15 +1099,19 @@ impl RedisBrowserView {
         let Some(key) = self.selected_key.clone() else {
             return;
         };
-        let raw_field = self.add_field_input.read(cx).value().to_string();
-        let field = raw_field.trim().to_string();
+        let field = self.add_field_input.read(cx).value().to_string();
         if field.is_empty() {
             return;
         }
         let value = self.add_value_input.read(cx).value().to_string();
         let orig = self.editing_hash_field.clone();
+        let expected_orig_val = if orig.is_some() {
+            self.editing_hash_original_value.clone()
+        } else {
+            None
+        };
         let submitted = SubmittedCollectionDraft {
-            field_text: Some(raw_field),
+            field_text: Some(field.clone()),
             value_text: Some(value.clone()),
             editing_hash_field: orig.clone(),
             editing_list_index: None,
@@ -1079,6 +1122,7 @@ impl RedisBrowserView {
                 field,
                 value,
                 original_field: orig,
+                expected_original_value: expected_orig_val,
             },
             crate::locale::Notice::new(
                 "Hash 필드를 저장했습니다 (HSET).",
@@ -1098,6 +1142,19 @@ impl RedisBrowserView {
     ) {
         if self.mutations_disabled() {
             return;
+        }
+        if let Some(detail) = self.key_detail.as_ref()
+            && let RedisValuePayload::Hash(entries) = &detail.payload
+        {
+            let has_non_binary = entries.iter().enumerate().any(|(ix, (f, _))| {
+                f == &field && !detail.row_is_binary.get(ix).copied().unwrap_or(false)
+            });
+            let has_binary = entries.iter().enumerate().any(|(ix, (f, _))| {
+                f == &field && detail.row_is_binary.get(ix).copied().unwrap_or(false)
+            });
+            if has_binary && !has_non_binary {
+                return;
+            }
         }
         let Some(key) = self.selected_key.clone() else {
             return;
@@ -1200,14 +1257,13 @@ impl RedisBrowserView {
         let Some(key) = self.selected_key.clone() else {
             return;
         };
-        let raw_member = self.add_value_input.read(cx).value().to_string();
-        let member = raw_member.trim().to_string();
+        let member = self.add_value_input.read(cx).value().to_string();
         if member.is_empty() {
             return;
         }
         let submitted = SubmittedCollectionDraft {
             field_text: None,
-            value_text: Some(raw_member),
+            value_text: Some(member.clone()),
             editing_hash_field: None,
             editing_list_index: None,
         };
@@ -1231,6 +1287,19 @@ impl RedisBrowserView {
     ) {
         if self.mutations_disabled() {
             return;
+        }
+        if let Some(detail) = self.key_detail.as_ref()
+            && let RedisValuePayload::Set(members) = &detail.payload
+        {
+            let has_non_binary = members.iter().enumerate().any(|(ix, m)| {
+                m == &member && !detail.row_is_binary.get(ix).copied().unwrap_or(false)
+            });
+            let has_binary = members.iter().enumerate().any(|(ix, m)| {
+                m == &member && detail.row_is_binary.get(ix).copied().unwrap_or(false)
+            });
+            if has_binary && !has_non_binary {
+                return;
+            }
         }
         let Some(key) = self.selected_key.clone() else {
             return;
@@ -1266,14 +1335,13 @@ impl RedisBrowserView {
             cx.notify();
             return;
         };
-        let raw_member = self.add_value_input.read(cx).value().to_string();
-        let member = raw_member.trim().to_string();
+        let member = self.add_value_input.read(cx).value().to_string();
         if member.is_empty() {
             return;
         }
         let submitted = SubmittedCollectionDraft {
             field_text: Some(raw_score),
-            value_text: Some(raw_member),
+            value_text: Some(member.clone()),
             editing_hash_field: None,
             editing_list_index: None,
         };
@@ -1297,6 +1365,19 @@ impl RedisBrowserView {
     ) {
         if self.mutations_disabled() {
             return;
+        }
+        if let Some(detail) = self.key_detail.as_ref()
+            && let RedisValuePayload::ZSet(members) = &detail.payload
+        {
+            let has_non_binary = members.iter().enumerate().any(|(ix, (m, _))| {
+                m == &member && !detail.row_is_binary.get(ix).copied().unwrap_or(false)
+            });
+            let has_binary = members.iter().enumerate().any(|(ix, (m, _))| {
+                m == &member && detail.row_is_binary.get(ix).copied().unwrap_or(false)
+            });
+            if has_binary && !has_non_binary {
+                return;
+            }
         }
         let Some(key) = self.selected_key.clone() else {
             return;
@@ -1881,7 +1962,14 @@ impl RedisBrowserView {
                 let hash_target_still_valid = detail.exists
                     && match &detail.payload {
                         RedisValuePayload::Hash(entries) => {
-                            entries.iter().any(|(entry_field, _)| entry_field == field)
+                            entries.iter().enumerate().any(|(ix, (entry_field, entry_val))| {
+                                !detail.row_is_binary.get(ix).copied().unwrap_or(false)
+                                    && entry_field == field
+                                    && self
+                                        .editing_hash_original_value
+                                        .as_deref()
+                                        .is_none_or(|orig| orig == entry_val.as_str())
+                            })
                         }
                         _ => false,
                     };
@@ -2107,142 +2195,10 @@ impl RedisBrowserView {
         shared_scan_seq
     }
 
-    pub fn switch_db(&mut self, db: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if db == self.current_db || self.db_switching || self.disconnected || self.console_running {
-            return;
-        }
-        if self.mutating {
-            self.status_notice = Some(redis_mutation_in_flight_notice());
-            cx.notify();
-            return;
-        }
-        self.db_switching = true;
-        self.loading_keys = true;
-        self.error_message = None;
-        self.pending_local_action = None;
-        self.mutating = false;
-        self.console_running = false;
-        self.in_flight_unfiltered_scan_seq = None;
-        self.scan_seq = self.scan_seq.wrapping_add(1);
-        self.key_load_seq = self.key_load_seq.wrapping_add(1);
-        self.key_mutate_seq = self.key_mutate_seq.wrapping_add(1);
-        self.console_seq = self.console_seq.wrapping_add(1);
-        let expected_gen = self.session_generation;
-        let previous_db = self.current_db;
-        let backend = self.backend.clone();
-        let conn_id = self.connection_id.clone();
-        let db_str = db.to_string();
-        let task = TokioBridge::spawn(cx, async move {
-            let res = backend.switch_database(&conn_id, &db_str).await;
-            let observed_db = match &res {
-                Err(err) if !err.disconnected => backend.redis_current_db(&conn_id).await.ok(),
-                _ => None,
-            };
-            Ok((res, observed_db))
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let res = task.await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                if view.session_generation != expected_gen {
-                    return;
-                }
-                view.db_switching = false;
-                view.loading_keys = false;
-                let (switch_res, observed_db) = match res {
-                    Ok(pair) => pair,
-                    Err(err) => (Err(err), None),
-                };
-                match switch_res {
-                    Ok(session) => {
-                        if let ConnectSession::Redis {
-                            ref info,
-                            ref keys,
-                            cursor,
-                            has_more,
-                            ref databases,
-                            ..
-                        } = session
-                        {
-                            view.current_db = info.db;
-                            view.databases = normalized_redis_databases(databases, info.db);
-                            view.keys = keys.clone();
-                            view.scan_cursor = cursor;
-                            view.scan_has_more = has_more;
-                            view.total_db_keys = if info.db_size_known { info.db_size } else { 0 };
-                            view.total_db_keys_known = info.db_size_known;
-                            view.selected_key = None;
-                            view.key_detail = None;
-                            view.loaded_string_value = None;
-                            view.loaded_ttl_value = None;
-                            view.string_draft_recovery_notice = None;
-                            view.editing_hash_field = None;
-                            view.editing_hash_original_value = None;
-                            view.editing_list_index = None;
-                            view.editing_list_original_value = None;
-                            view.collection_draft_origin_type = None;
-                            view.detached_collection_edits.clear();
-                            view.ttl_input
-                                .update(cx, |i, cx| i.set_value("", window, cx));
-                            view.add_field_input
-                                .update(cx, |i, cx| i.set_value("", window, cx));
-                            view.add_value_input
-                                .update(cx, |i, cx| i.set_value("", window, cx));
-                            view.string_editor
-                                .update(cx, |e, cx| e.set_value("", window, cx));
-                            view.status_notice = Some(notice_fmt!(
-                                "db{} 로 전환했습니다.",
-                                "Switched to db{}.",
-                                info.db
-                            ));
-                            if view.mode == RedisViewMode::KeyBrowser
-                                && let Some(first) = view.keys.first().map(|k| k.key.clone())
-                            {
-                                view.select_key_confirmed(first, window, cx);
-                            }
-                        }
-                        cx.emit(RedisBrowserEvent::SessionUpdated(Box::new(session)));
-                    }
-                    Err(err) => {
-                        if !err.disconnected
-                            && let Some(actual_db) = observed_db
-                            && actual_db != previous_db
-                        {
-                            let dbs = normalized_redis_databases(&view.databases, actual_db);
-                            view.sync_db_state_without_scan(
-                                actual_db,
-                                dbs,
-                                expected_gen,
-                                Some(tr_fmt!(
-                                    "db{actual_db} 로 전환되었으나 키 조회에 실패했습니다: {}",
-                                    "Switched to db{actual_db}, but could not load keys. {}",
-                                    err.message
-                                )),
-                                window,
-                                cx,
-                            );
-                            cx.emit(RedisBrowserEvent::ConsoleDbChanged {
-                                connection_id: view.connection_id.clone(),
-                                db: actual_db,
-                            });
-                        } else {
-                            view.error_message = Some(tr_fmt!(
-                                "DB 전환 실패: {}",
-                                "Database switch failed. {}",
-                                err.message
-                            ));
-                        }
-                        cx.emit(RedisBrowserEvent::BackendError {
-                            connection_id: view.connection_id.clone(),
-                            error: err,
-                        });
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+    /// Unified DB switch entry point: routes through `request_switch_db` so the
+    /// workbench enforces cross-tab dirty-draft confirmation and generation sync.
+    pub fn switch_db(&mut self, db: i64, _window: &mut Window, cx: &mut Context<Self>) {
+        self.request_switch_db(db, cx);
     }
 
     pub fn apply_ttl(
@@ -3037,15 +2993,16 @@ impl RedisBrowserView {
             Action::Copy(format) | Action::Save(format) => format,
             _ => return,
         };
-        let payload = if self.mode == RedisViewMode::Console {
+        let (payload, is_partial_preview) = if self.mode == RedisViewMode::Console {
             let Some(item) = self.console_history.first() else {
                 return;
             };
-            if item.columns.is_empty() {
+            let export = if item.columns.is_empty() {
                 redis_export(&["value".into()], &[vec![Some(item.text.clone())]], format)
             } else {
                 redis_export(&item.columns, &item.rows, format)
-            }
+            };
+            (export, item.truncated)
         } else {
             let Some(detail) = self.key_detail.as_ref().filter(|v| v.exists) else {
                 return;
@@ -3053,14 +3010,18 @@ impl RedisBrowserView {
             let Some((names, rows)) = redis_rows(&detail.payload) else {
                 return;
             };
-            redis_export(&names, &rows, format)
+            (redis_export(&names, &rows, format), detail.truncated)
         };
         if matches!(action, Action::Copy(_)) {
             cx.write_to_clipboard(ClipboardItem::new_string(payload.content));
-            self.status_notice = Some(crate::locale::Notice::new(
-                "클립보드에 복사했습니다.",
-                "Copied to clipboard.",
-            ));
+            self.status_notice = Some(if is_partial_preview {
+                crate::locale::Notice::new(
+                    "일부 미리보기만 클립보드에 복사했습니다 (전체 데이터가 잘림).",
+                    "Copied truncated preview only (data was truncated).",
+                )
+            } else {
+                crate::locale::Notice::new("클립보드에 복사했습니다.", "Copied to clipboard.")
+            });
             cx.notify();
         } else {
             let task = TokioBridge::spawn(cx, crate::export_flow::save_export_with_dialog(payload));
@@ -3069,8 +3030,14 @@ impl RedisBrowserView {
                 let _ = this.update(cx, |view, cx| {
                     match res {
                         Ok(Some(path)) => {
-                            view.status_notice =
-                                Some(notice_fmt!("내보내기 완료: {path}", "Saved to {path}"))
+                            view.status_notice = Some(if is_partial_preview {
+                                notice_fmt!(
+                                    "일부 미리보기만 내보냈습니다 (전체 데이터가 잘림): {path}",
+                                    "Saved truncated preview only (data was truncated): {path}"
+                                )
+                            } else {
+                                notice_fmt!("내보내기 완료: {path}", "Saved to {path}")
+                            });
                         }
                         Err(err) => view.error_message = Some(err.message),
                         _ => {}
@@ -3697,6 +3664,21 @@ impl RedisBrowserView {
                             .items_center()
                             .gap_2()
                             .min_w_0()
+                            .when(self.mode == RedisViewMode::KeyBrowser, |row| {
+                                row.child(
+                                    Button::new("toggle-redis-key-list")
+                                        .label(if self.show_key_list_pane {
+                                            tr!("키 목록 숨기기", "Hide keys")
+                                        } else {
+                                            tr!("키 목록", "Keys")
+                                        })
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_key_list_pane(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .px(px(7.))
@@ -3978,15 +3960,15 @@ impl RedisBrowserView {
                             .border_color(palette.line)
                             .child(
                                 div().w(px(220.)).child(
-                                    Input::new(&self.add_field_input)
-                                        .small()
+                                    Textarea::new(&self.add_field_input)
+                                        .h(px(30.))
                                         .disabled(mutations_disabled),
                                 ),
                             )
                             .child(
                                 div().flex_1().child(
-                                    Input::new(&self.add_value_input)
-                                        .small()
+                                    Textarea::new(&self.add_value_input)
+                                        .h(px(30.))
                                         .disabled(mutations_disabled),
                                 ),
                             )
@@ -4026,6 +4008,8 @@ impl RedisBrowserView {
                             .min_h_0()
                             .overflow_y_scroll()
                             .children(pairs.iter().enumerate().map(|(ix, (f, v))| {
+                                let row_binary =
+                                    detail.row_is_binary.get(ix).copied().unwrap_or(false);
                                 let f_edit = f.clone();
                                 let v_edit = v.clone();
                                 let f_del = f.clone();
@@ -4067,11 +4051,18 @@ impl RedisBrowserView {
                                             .gap_1()
                                             .child(
                                                 Button::new(("hash-edit", ix))
-                                                    .label(tr!("편집", "Edit"))
+                                                    .label(if row_binary {
+                                                        tr!("바이너리", "Binary")
+                                                    } else {
+                                                        tr!("편집", "Edit")
+                                                    })
                                                     .xsmall()
-                                                    .disabled(mutations_disabled)
+                                                    .disabled(mutations_disabled || row_binary)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
+                                                            if row_binary {
+                                                                return;
+                                                            }
                                                             this.begin_edit_hash_field(
                                                                 f_edit.clone(),
                                                                 v_edit.clone(),
@@ -4086,9 +4077,12 @@ impl RedisBrowserView {
                                                     .label(tr!("삭제", "Delete"))
                                                     .xsmall()
                                                     .ghost()
-                                                    .disabled(mutations_disabled)
+                                                    .disabled(mutations_disabled || row_binary)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
+                                                            if row_binary {
+                                                                return;
+                                                            }
                                                             this.submit_hash_delete(
                                                                 f_del.clone(),
                                                                 window,
@@ -4117,8 +4111,8 @@ impl RedisBrowserView {
                             .border_color(palette.line)
                             .child(
                                 div().flex_1().child(
-                                    Input::new(&self.add_value_input)
-                                        .small()
+                                    Textarea::new(&self.add_value_input)
+                                        .h(px(30.))
                                         .disabled(mutations_disabled),
                                 ),
                             )
@@ -4179,6 +4173,8 @@ impl RedisBrowserView {
                             .min_h_0()
                             .overflow_y_scroll()
                             .children(items.iter().enumerate().map(|(ix, val)| {
+                                let row_binary =
+                                    detail.row_is_binary.get(ix).copied().unwrap_or(false);
                                 let v_edit = val.clone();
                                 h_flex()
                                     .px_3()
@@ -4204,11 +4200,18 @@ impl RedisBrowserView {
                                     .child(
                                         div().w(px(110.)).flex().justify_end().child(
                                             Button::new(("list-edit", ix))
-                                                .label(tr!("편집 (LSET)", "Edit (LSET)"))
+                                                .label(if row_binary {
+                                                    tr!("바이너리", "Binary")
+                                                } else {
+                                                    tr!("편집 (LSET)", "Edit (LSET)")
+                                                })
                                                 .xsmall()
-                                                .disabled(mutations_disabled)
+                                                .disabled(mutations_disabled || row_binary)
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
+                                                        if row_binary {
+                                                            return;
+                                                        }
                                                         this.begin_edit_list_index(
                                                             ix,
                                                             v_edit.clone(),
@@ -4236,8 +4239,8 @@ impl RedisBrowserView {
                         .border_color(palette.line)
                         .child(
                             div().flex_1().child(
-                                Input::new(&self.add_value_input)
-                                    .small()
+                                Textarea::new(&self.add_value_input)
+                                    .h(px(30.))
                                     .disabled(mutations_disabled),
                             ),
                         )
@@ -4268,6 +4271,8 @@ impl RedisBrowserView {
                         .min_h_0()
                         .overflow_y_scroll()
                         .children(members.iter().enumerate().map(|(ix, member)| {
+                            let row_binary =
+                                detail.row_is_binary.get(ix).copied().unwrap_or(false);
                             let m_del = member.clone();
                             h_flex()
                                 .px_3()
@@ -4287,11 +4292,18 @@ impl RedisBrowserView {
                                 .child(
                                     div().w(px(110.)).flex().justify_end().child(
                                         Button::new(("set-del", ix))
-                                            .label(tr!("삭제 (SREM)", "Remove (SREM)"))
+                                            .label(if row_binary {
+                                                tr!("바이너리", "Binary")
+                                            } else {
+                                                tr!("삭제 (SREM)", "Remove (SREM)")
+                                            })
                                             .xsmall()
                                             .ghost()
-                                            .disabled(mutations_disabled)
+                                            .disabled(mutations_disabled || row_binary)
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                if row_binary {
+                                                    return;
+                                                }
                                                 this.submit_set_remove(m_del.clone(), window, cx);
                                             })),
                                     ),
@@ -4312,15 +4324,15 @@ impl RedisBrowserView {
                         .border_color(palette.line)
                         .child(
                             div().w(px(130.)).child(
-                                Input::new(&self.add_field_input)
-                                    .small()
+                                Textarea::new(&self.add_field_input)
+                                    .h(px(30.))
                                     .disabled(mutations_disabled),
                             ),
                         )
                         .child(
                             div().flex_1().child(
-                                Input::new(&self.add_value_input)
-                                    .small()
+                                Textarea::new(&self.add_value_input)
+                                    .h(px(30.))
                                     .disabled(mutations_disabled),
                             ),
                         )
@@ -4357,6 +4369,8 @@ impl RedisBrowserView {
                         .min_h_0()
                         .overflow_y_scroll()
                         .children(members.iter().enumerate().map(|(ix, (member, score))| {
+                            let row_binary =
+                                detail.row_is_binary.get(ix).copied().unwrap_or(false);
                             let m_del = member.clone();
                             h_flex()
                                 .px_3()
@@ -4390,11 +4404,18 @@ impl RedisBrowserView {
                                 .child(
                                     div().w(px(80.)).flex().justify_end().child(
                                         Button::new(("zset-del", ix))
-                                            .label(tr!("삭제", "Delete"))
+                                            .label(if row_binary {
+                                                tr!("바이너리", "Binary")
+                                            } else {
+                                                tr!("삭제", "Delete")
+                                            })
                                             .xsmall()
                                             .ghost()
-                                            .disabled(mutations_disabled)
+                                            .disabled(mutations_disabled || row_binary)
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                if row_binary {
+                                                    return;
+                                                }
                                                 this.submit_zset_remove(m_del.clone(), window, cx);
                                             })),
                                     ),
@@ -4688,7 +4709,9 @@ impl RedisBrowserView {
 impl Render for RedisBrowserView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = DbGatePalette::for_cx(cx);
-        let single_key_view = self.mode == RedisViewMode::KeyBrowser && self.selected_key.is_some();
+        let single_key_view = self.mode == RedisViewMode::KeyBrowser
+            && self.selected_key.is_some()
+            && !self.show_key_list_pane;
         let show_mode_strip = !single_key_view && self.mode != RedisViewMode::Console;
 
         v_flex()

@@ -545,6 +545,7 @@ async fn live_service_postgres_end_to_end() {
         schema: schema.clone(),
         name: "live items".into(),
         identity_mode: PgIdentityMode::PrimaryKey,
+        primary_key_columns: vec![],
         inserts: vec![PgInsertRowInput { values: ins_vals }],
         updates: vec![PgUpdateRowInput {
             identity: PgRowIdentity::PrimaryKey {
@@ -643,6 +644,7 @@ async fn live_service_postgres_end_to_end() {
                 schema: schema.clone(),
                 name: "live_no_pk".into(),
                 identity_mode: PgIdentityMode::Ctid,
+                primary_key_columns: vec![],
                 inserts: vec![PgInsertRowInput {
                     values: sentinel_ins,
                 }],
@@ -703,6 +705,7 @@ async fn live_service_postgres_end_to_end() {
                 schema: schema.clone(),
                 name: "live_no_pk".into(),
                 identity_mode: PgIdentityMode::Ctid,
+                primary_key_columns: vec![],
                 inserts: vec![],
                 updates: vec![PgUpdateRowInput {
                     identity: after_conflict.rows[0].identity.clone(),
@@ -878,6 +881,7 @@ async fn live_service_redis_end_to_end() {
                 key: k_str.clone(),
                 value: "안녕하세요 Redis".into(),
                 ttl_seconds: Some(120),
+                expected_value: None,
             },
         )
         .await
@@ -930,6 +934,7 @@ async fn live_service_redis_end_to_end() {
                 field: "f1".into(),
                 value: "값1".into(),
                 original_field: None,
+                expected_original_value: None,
             },
         )
         .await
@@ -942,6 +947,7 @@ async fn live_service_redis_end_to_end() {
                 field: "f2".into(),
                 value: "값2".into(),
                 original_field: None,
+                expected_original_value: None,
             },
         )
         .await
@@ -954,6 +960,7 @@ async fn live_service_redis_end_to_end() {
                 field: "f1_renamed".into(),
                 value: "값1_수정".into(),
                 original_field: Some("f1".into()),
+                expected_original_value: None,
             },
         )
         .await
@@ -1242,6 +1249,7 @@ async fn live_service_pg_stable_row_id_and_database_guard() {
                 schema: schema.clone(),
                 name: "comp_keys".into(),
                 identity_mode: PgIdentityMode::PrimaryKey,
+                primary_key_columns: vec![],
                 inserts: vec![],
                 updates: vec![],
                 deletes: vec![PgDeleteRowInput {
@@ -1681,6 +1689,7 @@ async fn live_service_pg_pkless_inherits_parent_is_read_only_with_unique_row_ids
                 schema: schema.clone(),
                 name: "inherit_parent".into(),
                 identity_mode: PgIdentityMode::Ctid,
+                primary_key_columns: vec![],
                 inserts: vec![],
                 updates: vec![],
                 deletes: vec![PgDeleteRowInput {
@@ -1824,6 +1833,7 @@ async fn live_service_pg_pk_inherits_parent_is_read_only_and_partitioned_pk_stay
                 schema: schema.clone(),
                 name: "inherit_pk_parent".into(),
                 identity_mode: PgIdentityMode::PrimaryKey,
+                primary_key_columns: vec![],
                 inserts: vec![],
                 updates: vec![],
                 deletes: vec![PgDeleteRowInput {
@@ -1947,6 +1957,7 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
                 key: stale_key.clone(),
                 value: "should_not_write".into(),
                 ttl_seconds: None,
+                expected_value: None,
             },
         )
         .await
@@ -1975,6 +1986,7 @@ async fn live_service_redis_current_db_propagation_and_db_guard() {
                 key: db1_key.clone(),
                 value: "DB1 정상 저장".into(),
                 ttl_seconds: Some(60),
+                expected_value: None,
             },
         )
         .await

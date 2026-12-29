@@ -1,7 +1,8 @@
 use crate::error::CommandError;
 use crate::postgres::{
-    self, ConnectionInfo, Database, PgApplyChangesResult, PgDdlResponse, PgTableChangesInput,
-    PgTableDataQueryOptions, PgTableDataResponse, PostgresConnectInput, QueryResult, Relation,
+    self, ConnectionInfo, Database, PgApplyChangesResult, PgCancelHandle, PgDdlResponse,
+    PgSchemaCatalog, PgTableChangesInput, PgTableDataQueryOptions, PgTableDataResponse,
+    PostgresConnectInput, QueryResult, Relation, ScriptExecutionResult,
 };
 use crate::profiles::{
     self, ConnectSecretsOverride, ProfileStore, ReorderConnectionsInput, SaveConnectionInput,
@@ -15,8 +16,8 @@ use crate::redis_db::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, RwLock};
 
 #[derive(Debug, Deserialize)]
@@ -154,10 +155,132 @@ impl SessionEntry {
     }
 }
 
+struct SessionSlot {
+    entry: RwLock<SessionEntry>,
+    disconnected: AtomicBool,
+}
+
+impl SessionSlot {
+    fn new(entry: SessionEntry) -> Self {
+        Self {
+            entry: RwLock::new(entry),
+            disconnected: AtomicBool::new(false),
+        }
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    fn mark_disconnected(&self) {
+        self.disconnected.store(true, Ordering::Release);
+    }
+}
+
+struct ActivePgCancel {
+    connection_id: String,
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    /// Populated only once this request holds the session write lock and is executing on the wire,
+    /// so cancelling a queued request NEVER cancels another tab's active query on the same connection.
+    running_handle: StdMutex<Option<PgCancelHandle>>,
+    /// Number of out-of-band PostgreSQL cancel packets currently being dispatched for this request.
+    cancel_in_flight: AtomicUsize,
+    /// Whether at least one cancel packet was dispatched over the wire for this request.
+    cancel_dispatched: AtomicBool,
+    cancel_done: tokio::sync::Notify,
+}
+
+struct CancelInFlightGuard {
+    active: Arc<ActivePgCancel>,
+}
+
+impl Drop for CancelInFlightGuard {
+    fn drop(&mut self) {
+        self.active
+            .cancel_in_flight
+            .fetch_sub(1, Ordering::AcqRel);
+        self.active.cancel_done.notify_waiters();
+    }
+}
+
+impl ActivePgCancel {
+    fn new(connection_id: &str) -> Self {
+        Self {
+            connection_id: connection_id.to_owned(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            running_handle: StdMutex::new(None),
+            cancel_in_flight: AtomicUsize::new(0),
+            cancel_dispatched: AtomicBool::new(false),
+            cancel_done: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set_running_handle(&self, handle: PgCancelHandle) {
+        if let Ok(mut slot) = self.running_handle.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    fn take_cancel_action(self: &Arc<Self>) -> Option<(PgCancelHandle, CancelInFlightGuard)> {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+        let slot = self.running_handle.lock().ok()?;
+        let handle = slot.clone()?;
+        self.cancel_in_flight.fetch_add(1, Ordering::AcqRel);
+        self.cancel_dispatched.store(true, Ordering::Release);
+        Some((
+            handle,
+            CancelInFlightGuard {
+                active: Arc::clone(self),
+            },
+        ))
+    }
+
+    async fn finish_running_and_drain(&self) -> bool {
+        if let Ok(mut slot) = self.running_handle.lock() {
+            *slot = None;
+        }
+        while self.cancel_in_flight.load(Ordering::Acquire) > 0 {
+            let notified = self.cancel_done.notified();
+            if self.cancel_in_flight.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+        self.cancel_dispatched.load(Ordering::Acquire)
+    }
+}
+
+struct PgCancelGuard<'a> {
+    map: &'a StdMutex<HashMap<String, Arc<ActivePgCancel>>>,
+    request_id: String,
+    active: Arc<ActivePgCancel>,
+}
+
+impl Drop for PgCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.active.running_handle.lock() {
+            *slot = None;
+        }
+        if let Ok(mut guard) = self.map.lock() {
+            if guard
+                .get(&self.request_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.active))
+            {
+                guard.remove(&self.request_id);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SessionRegistry {
     next_id: AtomicU64,
-    sessions: Mutex<HashMap<String, Arc<RwLock<SessionEntry>>>>,
+    next_request_id: AtomicU64,
+    sessions: Mutex<HashMap<String, Arc<SessionSlot>>>,
+    active_pg_cancels: StdMutex<HashMap<String, Arc<ActivePgCancel>>>,
 }
 
 impl SessionRegistry {
@@ -168,20 +291,48 @@ impl SessionRegistry {
     async fn insert(&self, entry: SessionEntry) -> String {
         let id = format!("conn-{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
         let mut map = self.sessions.lock().await;
-        map.insert(id.clone(), Arc::new(RwLock::new(entry)));
+        map.insert(id.clone(), Arc::new(SessionSlot::new(entry)));
         id
     }
 
-    async fn get(&self, connection_id: &str) -> Result<Arc<RwLock<SessionEntry>>, CommandError> {
+    async fn get(&self, connection_id: &str) -> Result<Arc<SessionSlot>, CommandError> {
         let map = self.sessions.lock().await;
-        map.get(connection_id)
+        let slot = map
+            .get(connection_id)
             .cloned()
-            .ok_or_else(CommandError::not_connected)
+            .ok_or_else(CommandError::not_connected)?;
+        if slot.is_disconnected() {
+            return Err(CommandError::not_connected());
+        }
+        Ok(slot)
     }
 
-    async fn remove(&self, connection_id: &str) -> Option<Arc<RwLock<SessionEntry>>> {
-        let mut map = self.sessions.lock().await;
-        map.remove(connection_id)
+    async fn remove(&self, connection_id: &str) -> Option<Arc<SessionSlot>> {
+        let removed = {
+            let mut map = self.sessions.lock().await;
+            let slot = map.remove(connection_id);
+            if let Some(ref s) = slot {
+                s.mark_disconnected();
+            }
+            slot
+        };
+        let mut cancel_actions = Vec::new();
+        if let Ok(mut cancels) = self.active_pg_cancels.lock() {
+            cancels.retain(|_, active| {
+                if active.connection_id == connection_id {
+                    if let Some(action) = active.take_cancel_action() {
+                        cancel_actions.push(action);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for (handle, _guard) in cancel_actions {
+            handle.cancel().await;
+        }
+        removed
     }
 
     pub async fn disconnect(&self, connection_id: &str) -> bool {
@@ -189,8 +340,69 @@ impl SessionRegistry {
     }
 
     pub async fn disconnect_all(&self) {
-        let mut map = self.sessions.lock().await;
-        map.clear();
+        let slots: Vec<Arc<SessionSlot>> = {
+            let mut map = self.sessions.lock().await;
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for slot in &slots {
+            slot.mark_disconnected();
+        }
+        let mut cancel_actions = Vec::new();
+        if let Ok(mut cancels) = self.active_pg_cancels.lock() {
+            for active in cancels.values() {
+                if let Some(action) = active.take_cancel_action() {
+                    cancel_actions.push(action);
+                }
+            }
+            cancels.clear();
+        }
+        for (handle, _guard) in cancel_actions {
+            handle.cancel().await;
+        }
+    }
+
+    fn register_pg_cancel<'a>(
+        &'a self,
+        connection_id: &str,
+        request_id: Option<&str>,
+    ) -> (Arc<ActivePgCancel>, PgCancelGuard<'a>) {
+        let req_key = request_id.map(str::to_owned).unwrap_or_else(|| {
+            format!(
+                "pg-req-{}",
+                self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1
+            )
+        });
+        let active = Arc::new(ActivePgCancel::new(connection_id));
+        if let Ok(mut cancels) = self.active_pg_cancels.lock() {
+            cancels.insert(req_key.clone(), Arc::clone(&active));
+        }
+        let guard = PgCancelGuard {
+            map: &self.active_pg_cancels,
+            request_id: req_key,
+            active: Arc::clone(&active),
+        };
+        (active, guard)
+    }
+
+    fn get_pg_cancel_by_request(&self, request_id: &str) -> Option<Arc<ActivePgCancel>> {
+        self.active_pg_cancels
+            .lock()
+            .ok()
+            .and_then(|cancels| cancels.get(request_id).cloned())
+    }
+
+    fn get_pg_cancels_for_connection(&self, connection_id: &str) -> Vec<Arc<ActivePgCancel>> {
+        self.active_pg_cancels
+            .lock()
+            .ok()
+            .map(|cancels| {
+                cancels
+                    .values()
+                    .filter(|a| a.connection_id == connection_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub async fn active_connection_ids(&self) -> Vec<String> {
@@ -497,15 +709,21 @@ impl DbGateService {
     }
 
     pub async fn session_generation(&self, connection_id: &str) -> Result<u64, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
-        let entry = entry_arc.read().await;
+        let slot = self.sessions.get(connection_id).await?;
+        let entry = slot.entry.read().await;
+        if slot.is_disconnected() {
+            return Err(CommandError::not_connected());
+        }
         Ok(entry.generation)
     }
 
     pub async fn redis_current_db(&self, connection_id: &str) -> Result<i64, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let entry = entry_arc.read().await;
+            let entry = slot.entry.read().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let res = match &entry.kind {
                 SessionKind::Redis(r) => {
                     if r.is_closed() {
@@ -531,9 +749,12 @@ impl DbGateService {
     }
 
     pub async fn refresh(&self, connection_id: &str) -> Result<RefreshResponse, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let entry = entry_arc.read().await;
+            let entry = slot.entry.read().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let res = match &entry.kind {
                 SessionKind::Postgres(db) => db
                     .refresh_workspace()
@@ -560,9 +781,12 @@ impl DbGateService {
         connection_id: &str,
         database: &str,
     ) -> Result<SwitchDatabaseResponse, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let mut entry = entry_arc.write().await;
+            let mut entry = slot.entry.write().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let mut db_changed = false;
             let res = match &mut entry.kind {
                 SessionKind::Postgres(db) => {
@@ -620,18 +844,339 @@ impl DbGateService {
         expected_database: Option<&str>,
         sql: &str,
     ) -> Result<QueryResult, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
+        let (active, _guard) = self.sessions.register_pg_cancel(connection_id, None);
+        let entry = tokio::select! {
+            biased;
+            _ = active.notify.notified() => {
+                if slot.is_disconnected() {
+                    return Err(CommandError::not_connected());
+                }
+                if active.cancelled.load(Ordering::Acquire) {
+                    return Err(CommandError::sql(
+                        Some("57014".to_owned()),
+                        "사용자 요청에 의해 쿼리 실행이 취소되었습니다.",
+                    ));
+                }
+                slot.entry.write().await
+            }
+            guard = slot.entry.write() => guard,
+        };
+        if slot.is_disconnected() {
+            return Err(CommandError::not_connected());
+        }
+        if active.cancelled.load(Ordering::Acquire) {
+            return Err(CommandError::sql(
+                Some("57014".to_owned()),
+                "사용자 요청에 의해 쿼리 실행이 취소되었습니다.",
+            ));
+        }
+
         let (result, is_closed) = {
-            let entry = entry_arc.write().await;
             let res = match &entry.kind {
                 SessionKind::Postgres(db) => {
                     match validate_expected_pg_database(&db.info().database, expected_database) {
-                        Ok(()) => db.execute(sql).await,
+                        Ok(()) => {
+                            active.set_running_handle(db.cancel_handle());
+                            let exec_res = if slot.is_disconnected() {
+                                Err(CommandError::not_connected())
+                            } else if active.cancelled.load(Ordering::Acquire) {
+                                Err(CommandError::sql(
+                                    Some("57014".to_owned()),
+                                    "사용자 요청에 의해 쿼리 실행이 취소되었습니다.",
+                                ))
+                            } else {
+                                db.execute(sql).await
+                            };
+                            let cancel_dispatched = active.finish_running_and_drain().await;
+                            let observed_57014 = exec_res
+                                .as_ref()
+                                .is_err_and(|err| err.code.as_deref() == Some("57014"));
+                            if cancel_dispatched && !observed_57014 {
+                                db.abort_connection();
+                            }
+                            exec_res
+                        }
                         Err(err) => Err(err),
                     }
                 }
                 SessionKind::Redis(_) => Err(CommandError::validation(
                     "SQL 실행은 PostgreSQL 연결에서만 지원됩니다.",
+                    false,
+                )),
+            };
+            (res, entry.is_closed())
+        };
+        drop(entry);
+        if should_drop_session(&result, is_closed) {
+            self.sessions.remove(connection_id).await;
+        }
+        result
+    }
+
+    pub async fn execute_script(
+        &self,
+        connection_id: &str,
+        sql: &str,
+    ) -> Result<ScriptExecutionResult, CommandError> {
+        self.execute_script_in_database(connection_id, None, sql)
+            .await
+    }
+
+    pub async fn execute_script_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+    ) -> Result<ScriptExecutionResult, CommandError> {
+        self.execute_script_in_database_with_request(connection_id, expected_database, sql, None)
+            .await
+    }
+
+    pub async fn execute_script_in_database_with_request(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        request_id: Option<&str>,
+    ) -> Result<ScriptExecutionResult, CommandError> {
+        let slot = self.sessions.get(connection_id).await?;
+        let (active, _guard) = self.sessions.register_pg_cancel(connection_id, request_id);
+
+        let build_cancelled_script = || -> Result<ScriptExecutionResult, CommandError> {
+            let parsed = crate::pg_sql::split_sql_statements(sql);
+            if parsed.is_empty() {
+                return Err(CommandError::validation(
+                    "실행할 SQL 문을 입력하세요.",
+                    false,
+                ));
+            }
+            let statements = parsed
+                .into_iter()
+                .map(|stmt| crate::postgres::StatementExecutionOutcome {
+                    index: stmt.index,
+                    sql: stmt.text,
+                    preview: stmt.preview,
+                    start_line: stmt.start_line,
+                    end_line: stmt.end_line,
+                    byte_start: stmt.range.start,
+                    byte_end: stmt.range.end,
+                    status: crate::postgres::StatementExecutionStatus::Skipped,
+                    result: None,
+                    error: None,
+                    error_position: None,
+                    elapsed_ms: 0,
+                })
+                .collect();
+            Ok(ScriptExecutionResult {
+                statements,
+                total_elapsed_ms: 0,
+                succeeded_count: 0,
+                failed_index: None,
+                cancelled: true,
+                disconnected: false,
+            })
+        };
+
+        let entry = tokio::select! {
+            biased;
+            _ = active.notify.notified() => {
+                if slot.is_disconnected() {
+                    return Err(CommandError::not_connected());
+                }
+                if active.cancelled.load(Ordering::Acquire) {
+                    return build_cancelled_script();
+                }
+                slot.entry.write().await
+            }
+            guard = slot.entry.write() => guard,
+        };
+        if slot.is_disconnected() {
+            return Err(CommandError::not_connected());
+        }
+        if active.cancelled.load(Ordering::Acquire) {
+            return build_cancelled_script();
+        }
+
+        let (result, is_closed) = {
+            let res = match &entry.kind {
+                SessionKind::Postgres(db) => {
+                    match validate_expected_pg_database(&db.info().database, expected_database) {
+                        Ok(()) => {
+                            active.set_running_handle(db.cancel_handle());
+                            let mut exec_res = if slot.is_disconnected() {
+                                Err(CommandError::not_connected())
+                            } else if active.cancelled.load(Ordering::Acquire) {
+                                build_cancelled_script()
+                            } else {
+                                db.execute_script(sql, Some(active.cancelled.as_ref()))
+                                    .await
+                            };
+                            let cancel_dispatched = active.finish_running_and_drain().await;
+                            let observed_server_57014 = exec_res.as_ref().is_ok_and(|script| {
+                                script.statements.iter().any(|s| {
+                                    s.error
+                                        .as_ref()
+                                        .and_then(|e| e.code.as_deref())
+                                        == Some("57014")
+                                })
+                            });
+                            if cancel_dispatched && !observed_server_57014 {
+                                db.abort_connection();
+                                if let Ok(ref mut script) = exec_res {
+                                    script.disconnected = true;
+                                }
+                            }
+                            exec_res
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                SessionKind::Redis(_) => Err(CommandError::validation(
+                    "SQL 실행은 PostgreSQL 연결에서만 지원됩니다.",
+                    false,
+                )),
+            };
+            (res, entry.is_closed())
+        };
+        drop(entry);
+        if result.as_ref().is_ok_and(|r| r.disconnected) || should_drop_session(&result, is_closed) {
+            self.sessions.remove(connection_id).await;
+        }
+        result
+    }
+
+    pub async fn cancel_pg_request(&self, request_id: &str) -> bool {
+        let Some(active) = self.sessions.get_pg_cancel_by_request(request_id) else {
+            return false;
+        };
+        if let Some((handle, _guard)) = active.take_cancel_action() {
+            handle.cancel().await;
+        }
+        true
+    }
+
+    pub async fn cancel_pg_query(&self, connection_id: &str) -> bool {
+        let actives = self.sessions.get_pg_cancels_for_connection(connection_id);
+        if actives.is_empty() {
+            return false;
+        }
+        for active in actives {
+            if let Some((handle, _guard)) = active.take_cancel_action() {
+                handle.cancel().await;
+            }
+        }
+        true
+    }
+
+    pub async fn explain_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        mode: crate::pg_explain::ExplainMode,
+    ) -> Result<crate::pg_explain::PgExplainPlan, CommandError> {
+        self.explain_in_database_with_request(connection_id, expected_database, sql, mode, None)
+            .await
+    }
+
+    pub async fn explain_in_database_with_request(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+        sql: &str,
+        mode: crate::pg_explain::ExplainMode,
+        request_id: Option<&str>,
+    ) -> Result<crate::pg_explain::PgExplainPlan, CommandError> {
+        let slot = self.sessions.get(connection_id).await?;
+        let (active, _guard) = self.sessions.register_pg_cancel(connection_id, request_id);
+
+        let cancelled_err = || {
+            CommandError::sql(
+                Some("57014".to_owned()),
+                "사용자 요청에 의해 실행 계획(EXPLAIN) 분석이 취소되었습니다.",
+            )
+        };
+
+        let entry = tokio::select! {
+            biased;
+            _ = active.notify.notified() => {
+                if slot.is_disconnected() {
+                    return Err(CommandError::not_connected());
+                }
+                if active.cancelled.load(Ordering::Acquire) {
+                    return Err(cancelled_err());
+                }
+                slot.entry.write().await
+            }
+            guard = slot.entry.write() => guard,
+        };
+        if slot.is_disconnected() {
+            return Err(CommandError::not_connected());
+        }
+        if active.cancelled.load(Ordering::Acquire) {
+            return Err(cancelled_err());
+        }
+
+        let (result, is_closed) = {
+            let res = match &entry.kind {
+                SessionKind::Postgres(db) => {
+                    match validate_expected_pg_database(&db.info().database, expected_database) {
+                        Ok(()) => {
+                            active.set_running_handle(db.cancel_handle());
+                            let exec_res = if slot.is_disconnected() {
+                                Err(CommandError::not_connected())
+                            } else if active.cancelled.load(Ordering::Acquire) {
+                                Err(cancelled_err())
+                            } else {
+                                db.explain(sql, mode).await
+                            };
+                            let cancel_dispatched = active.finish_running_and_drain().await;
+                            let observed_server_57014 = exec_res
+                                .as_ref()
+                                .is_err_and(|err| err.code.as_deref() == Some("57014"));
+                            if cancel_dispatched && !observed_server_57014 {
+                                db.abort_connection();
+                            }
+                            exec_res
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                SessionKind::Redis(_) => Err(CommandError::validation(
+                    "실행 계획(EXPLAIN)은 PostgreSQL 연결에서만 지원됩니다.",
+                    false,
+                )),
+            };
+            (res, entry.is_closed())
+        };
+        drop(entry);
+        if should_drop_session(&result, is_closed) {
+            self.sessions.remove(connection_id).await;
+        }
+        result
+    }
+
+    pub async fn pg_schema_catalog_in_database(
+        &self,
+        connection_id: &str,
+        expected_database: Option<&str>,
+    ) -> Result<PgSchemaCatalog, CommandError> {
+        let slot = self.sessions.get(connection_id).await?;
+        let (result, is_closed) = {
+            let entry = slot.entry.read().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
+            let res = match &entry.kind {
+                SessionKind::Postgres(db) => {
+                    match validate_expected_pg_database(&db.info().database, expected_database) {
+                        Ok(()) => db.pg_schema_catalog().await,
+                        Err(err) => Err(err),
+                    }
+                }
+                SessionKind::Redis(_) => Err(CommandError::validation(
+                    "스키마 메타데이터 조회는 PostgreSQL 연결에서만 지원됩니다.",
                     false,
                 )),
             };
@@ -674,9 +1219,12 @@ impl DbGateService {
         cursor: Option<u64>,
         count: Option<usize>,
     ) -> Result<RedisScanResponse, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let entry = entry_arc.read().await;
+            let entry = slot.entry.read().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let res = match &entry.kind {
                 SessionKind::Redis(r) => match validate_expected_redis_db(r.info().db, expected_db)
                 {
@@ -719,9 +1267,12 @@ impl DbGateService {
         expected_db: Option<i64>,
         key: &str,
     ) -> Result<RedisKeyPreview, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let entry = entry_arc.read().await;
+            let entry = slot.entry.read().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let res = match &entry.kind {
                 SessionKind::Redis(r) => match validate_expected_redis_db(r.info().db, expected_db)
                 {
@@ -765,9 +1316,12 @@ impl DbGateService {
         expected_db: Option<i64>,
         command: &str,
     ) -> Result<RedisCommandResult, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let mut entry = entry_arc.write().await;
+            let mut entry = slot.entry.write().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let mut db_changed = false;
             let res = match &mut entry.kind {
                 SessionKind::Redis(r) => {
@@ -816,9 +1370,12 @@ impl DbGateService {
         schema: &str,
         table: &str,
     ) -> Result<PgDdlResponse, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let entry = entry_arc.read().await;
+            let entry = slot.entry.read().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let res = match &entry.kind {
                 SessionKind::Postgres(db) => {
                     match validate_expected_pg_database(&db.info().database, expected_database) {
@@ -870,9 +1427,12 @@ impl DbGateService {
         name: &str,
         options: &PgTableDataQueryOptions,
     ) -> Result<PgTableDataResponse, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let entry = entry_arc.read().await;
+            let entry = slot.entry.read().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let res = match &entry.kind {
                 SessionKind::Postgres(db) => {
                     match validate_expected_pg_database(&db.info().database, expected_database) {
@@ -918,13 +1478,41 @@ impl DbGateService {
         expected_database: Option<&str>,
         input: &PgTableChangesInput,
     ) -> Result<PgApplyChangesResult, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
+        let (active, _guard) = self.sessions.register_pg_cancel(connection_id, None);
+        let entry = tokio::select! {
+            biased;
+            _ = active.notify.notified() => {
+                if slot.is_disconnected() {
+                    return Err(CommandError::not_connected());
+                }
+                slot.entry.write().await
+            }
+            guard = slot.entry.write() => guard,
+        };
+        if slot.is_disconnected() {
+            return Err(CommandError::not_connected());
+        }
         let (result, is_closed) = {
-            let entry = entry_arc.write().await;
             let res = match &entry.kind {
                 SessionKind::Postgres(db) => {
                     match validate_expected_pg_database(&db.info().database, expected_database) {
-                        Ok(()) => db.apply_table_changes(input).await,
+                        Ok(()) => {
+                            active.set_running_handle(db.cancel_handle());
+                            let apply_res = if slot.is_disconnected() {
+                                Err(CommandError::not_connected())
+                            } else {
+                                db.apply_table_changes(input).await
+                            };
+                            let cancel_dispatched = active.finish_running_and_drain().await;
+                            let observed_57014 = apply_res
+                                .as_ref()
+                                .is_err_and(|err| err.code.as_deref() == Some("57014"));
+                            if cancel_dispatched && !observed_57014 {
+                                db.abort_connection();
+                            }
+                            apply_res
+                        }
                         Err(err) => Err(err),
                     }
                 }
@@ -935,6 +1523,7 @@ impl DbGateService {
             };
             (res, entry.is_closed())
         };
+        drop(entry);
         if should_drop_session(&result, is_closed) {
             self.sessions.remove(connection_id).await;
         }
@@ -997,9 +1586,12 @@ impl DbGateService {
         expected_db: Option<i64>,
         input: &RedisKeyMutationInput,
     ) -> Result<RedisMutationOutcome, CommandError> {
-        let entry_arc = self.sessions.get(connection_id).await?;
+        let slot = self.sessions.get(connection_id).await?;
         let (result, is_closed) = {
-            let entry = entry_arc.read().await;
+            let entry = slot.entry.read().await;
+            if slot.is_disconnected() {
+                return Err(CommandError::not_connected());
+            }
             let res = match &entry.kind {
                 SessionKind::Redis(r) => match validate_expected_redis_db(r.info().db, expected_db)
                 {
@@ -1057,18 +1649,46 @@ pub fn resolve_save_dialog_title(title: Option<&str>) -> String {
 }
 
 pub async fn write_utf8_text_file(path: PathBuf, content: String) -> Result<String, CommandError> {
+    static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let path_string = path.to_string_lossy().into_owned();
-    tokio::task::spawn_blocking(move || std::fs::write(&path, content.as_bytes()))
-        .await
-        .map_err(|_| {
-            CommandError::validation(
-                "파일을 저장하는 동안 내부 작업이 중단되었습니다.",
-                false,
-            )
-        })?
-        .map_err(|err| {
-            CommandError::validation(format!("파일을 저장하지 못했습니다: {err}"), false)
-        })?;
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write as _;
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let base = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export");
+        let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".{base}.dbgate-tmp-{}-{seq}",
+            std::process::id()
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_res
+    })
+    .await
+    .map_err(|_| {
+        CommandError::validation(
+            "파일을 저장하는 동안 내부 작업이 중단되었습니다.",
+            false,
+        )
+    })?
+    .map_err(|err| {
+        CommandError::validation(format!("파일을 저장하지 못했습니다: {err}"), false)
+    })?;
     Ok(path_string)
 }
 
@@ -1317,6 +1937,7 @@ mod tests {
                 key: "app:greeting".into(),
                 key_type: "string".into(),
                 ttl_seconds: Some(3600),
+                is_binary: false,
             }],
             cursor: 0,
             has_more: false,
@@ -1478,6 +2099,7 @@ mod tests {
             editable: true,
             identity_mode: PgIdentityMode::PrimaryKey,
             primary_key_columns: vec!["id".into()],
+            serial_columns: vec![],
             read_only_reason: None,
             columns: vec![PgColumnMeta {
                 name: "id".into(),
@@ -1690,6 +2312,7 @@ mod tests {
                         schema: "public".into(),
                         name: "t".into(),
                         identity_mode: PgIdentityMode::PrimaryKey,
+                        primary_key_columns: vec![],
                         inserts: vec![],
                         updates: vec![],
                         deletes: vec![],
@@ -1980,7 +2603,9 @@ mod tests {
                     }
                     "SCAN" => {
                         if current_db == 1 {
-                            let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$2\r\n\xff\xfe\r\n");
+                            let _ = writer.write_all(
+                                b"-NOPERM User has no permissions to run the 'scan' command\r\n",
+                            );
                         } else {
                             let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
                         }

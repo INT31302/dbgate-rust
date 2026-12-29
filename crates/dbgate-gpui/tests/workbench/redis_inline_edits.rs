@@ -283,6 +283,7 @@ fn redis_list_and_hash_inline_edits_detach_on_concurrent_change_and_block_stale_
         truncated: false,
         truncation_reason: None,
         payload: RedisValuePayload::List(vec![item_a.clone(), item_b.clone()]),
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {
@@ -316,6 +317,7 @@ fn redis_list_and_hash_inline_edits_detach_on_concurrent_change_and_block_stale_
         truncated: false,
         truncation_reason: None,
         payload: RedisValuePayload::List(vec![item_b.clone()]),
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {
@@ -379,6 +381,7 @@ fn redis_list_and_hash_inline_edits_detach_on_concurrent_change_and_block_stale_
             value: "now-string!".into(),
             is_binary: false,
         },
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {
@@ -462,6 +465,7 @@ fn redis_list_and_hash_inline_edits_detach_on_concurrent_change_and_block_stale_
         truncated: false,
         truncation_reason: None,
         payload: RedisValuePayload::Hash(vec![(field_2.clone(), val_2.clone())]),
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {
@@ -1098,6 +1102,7 @@ fn redis_detached_banner_discard_only_clears_detached_edits_preserving_active_an
         truncated: false,
         truncation_reason: None,
         payload: RedisValuePayload::List(vec![item_b.clone()]),
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {
@@ -1161,6 +1166,7 @@ fn redis_detached_banner_discard_only_clears_detached_edits_preserving_active_an
             value: "server-string".into(),
             is_binary: false,
         },
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {
@@ -1219,6 +1225,7 @@ fn redis_detached_banner_discard_only_clears_detached_edits_preserving_active_an
             value: "server-string".into(),
             is_binary: false,
         },
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     mutate_gate.release();
@@ -1381,6 +1388,7 @@ fn redis_new_collection_draft_detaches_when_key_type_changes_to_string_or_zset(
             value: "now-string".into(),
             is_binary: false,
         },
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {
@@ -1449,6 +1457,7 @@ fn redis_new_collection_draft_detaches_when_key_type_changes_to_string_or_zset(
         truncated: false,
         truncation_reason: None,
         payload: RedisValuePayload::ZSet(vec![("alice".into(), "10".into())]),
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {
@@ -1500,6 +1509,7 @@ fn redis_new_collection_draft_detaches_when_key_type_changes_to_string_or_zset(
             value: String::new(),
             is_binary: false,
         },
+        row_is_binary: vec![],
         elapsed_ms: 1,
     });
     vcx.update(|window, cx| {

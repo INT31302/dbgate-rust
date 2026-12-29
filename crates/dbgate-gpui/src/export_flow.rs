@@ -128,6 +128,7 @@ mod tests {
             editable: true,
             identity_mode: PgIdentityMode::PrimaryKey,
             primary_key_columns: vec!["id".into()],
+            serial_columns: vec![],
             read_only_reason: None,
             columns: vec![
                 PgColumnMeta {

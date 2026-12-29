@@ -216,7 +216,11 @@ pub fn apply_dbgate_theme_with_font_size(
         c.muted_foreground = palette.text_muted;
         c.accent = palette.control_hover;
         c.accent_foreground = palette.text;
-        c.popover = palette.panel;
+        c.popover = if palette.is_dark {
+            rgb(0x1f2630).into()
+        } else {
+            palette.panel
+        };
         c.popover_foreground = palette.text;
         c.primary = palette.accent_blue;
         c.primary_hover = if palette.is_dark {
