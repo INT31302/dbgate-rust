@@ -533,6 +533,7 @@ async fn live_core_backend_postgres_end_to_end() {
         &schema,
         "orders live",
         full.identity_mode,
+        &full.primary_key_columns,
         &full.columns,
         &full.rows,
         &HashMap::new(),
@@ -642,6 +643,7 @@ async fn live_core_backend_postgres_end_to_end() {
         &schema,
         "orders live",
         desc_view.identity_mode,
+        &desc_view.primary_key_columns,
         &desc_view.columns,
         &desc_view.rows,
         &rev_snapshots,
@@ -724,6 +726,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 schema: schema.clone(),
                 name: "orders live".into(),
                 identity_mode: PgIdentityMode::PrimaryKey,
+                primary_key_columns: vec![],
                 inserts: vec![],
                 updates: vec![],
                 deletes: vec![PgDeleteRowInput {
@@ -785,6 +788,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 schema: schema.clone(),
                 name: "no_pk_events".into(),
                 identity_mode: PgIdentityMode::Ctid,
+                primary_key_columns: vec![],
                 inserts: vec![PgInsertRowInput {
                     values: sentinel_ins,
                 }],
@@ -839,6 +843,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 schema: schema.clone(),
                 name: "no_pk_events".into(),
                 identity_mode: PgIdentityMode::Ctid,
+                primary_key_columns: vec![],
                 inserts: vec![],
                 updates: vec![PgUpdateRowInput {
                     identity: after_conflict.rows[0].identity.clone(),
@@ -896,6 +901,7 @@ async fn live_core_backend_postgres_end_to_end() {
                 schema: schema.clone(),
                 name: "parent_no_pk".into(),
                 identity_mode: PgIdentityMode::None,
+                primary_key_columns: vec![],
                 inserts: vec![PgInsertRowInput {
                     values: blocked_ins,
                 }],
@@ -1043,6 +1049,7 @@ async fn live_core_backend_redis_end_to_end() {
                 key: k_str.clone(),
                 value: "한글 GPUI Redis".into(),
                 ttl_seconds: Some(120),
+                expected_value: None,
             },
         )
         .await
@@ -1083,6 +1090,7 @@ async fn live_core_backend_redis_end_to_end() {
                 field: "f1".into(),
                 value: "v1".into(),
                 original_field: None,
+                expected_original_value: None,
             },
         )
         .await
@@ -1095,6 +1103,7 @@ async fn live_core_backend_redis_end_to_end() {
                 field: "f2".into(),
                 value: "v2".into(),
                 original_field: Some("f1".into()),
+                expected_original_value: None,
             },
         )
         .await
@@ -1235,6 +1244,7 @@ async fn live_core_backend_redis_end_to_end() {
                 key: format!("{prefix}:stale_should_not_write"),
                 value: "blocked".into(),
                 ttl_seconds: None,
+                expected_value: None,
             },
         )
         .await

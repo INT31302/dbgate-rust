@@ -1,5 +1,7 @@
 pub mod error;
 pub mod export;
+pub mod pg_explain;
+pub mod pg_sql;
 pub mod pg_type_editor;
 pub mod postgres;
 pub mod profiles;
@@ -21,6 +23,16 @@ pub use export::{
     format_sql_insert_values, format_tsv, quote_sql_ident, ExportFormat, SqlExportCell,
     SqlInsertOptions,
 };
+pub use pg_explain::{
+    build_explain_sql, flatten_plan_nodes, is_potentially_mutating_sql, parse_explain_json,
+    strip_explain_prefix_offset, ExplainMode, PgExplainPlan, PgPlanBuffers, PgPlanNode,
+};
+pub use pg_sql::{
+    char_pos_to_byte_offset, diagnose_sql_syntax, format_sql, format_sql_selection,
+    is_offset_in_comment_or_string, offset_to_line_col, resolve_statement_at_cursor,
+    split_sql_statements, summarize_sql_preview, SqlDiagnosticKind, SqlStatement,
+    SqlSyntaxDiagnostic,
+};
 pub use pg_type_editor::{
     apply_picker_value_to_pg_string, classify_pg_type, detect_pg_editor_kind, format_byte_size,
     format_cell_display, format_pg_datetime_parts, format_tz_offset_minutes, generate_uuid_v7,
@@ -32,12 +44,14 @@ pub use pg_type_editor::{
     PgTypeClass, DEFAULT_CELL_DISPLAY_MAX_CHARS, DEFAULT_LONG_TEXT_THRESHOLD,
 };
 pub use postgres::{
-    normalize_custom_where_clause, ConnectionInfo, Database, PgApplyChangesResult, PgCellValue,
-    PgColumnMeta, PgDataRow, PgDdlResponse, PgDeleteRowInput, PgFilterOperator,
-    PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode, PgInsertRowInput, PgRowIdentity,
-    PgSortDirection, PgTableChangesInput, PgTableDataQueryOptions, PgTableDataResponse,
-    PgTableFilterInput, PgTableSortInput, PgUpdateRowInput, PostgresConnectInput, QueryResult,
-    Relation, TlsPolicy,
+    normalize_custom_where_clause, parse_pg_major_version, parse_pg_version_num, ConnectionInfo,
+    Database, PgApplyChangesResult, PgCatalogColumn, PgCatalogFunction, PgCatalogKeyword,
+    PgCatalogRelation, PgCellValue, PgColumnMeta, PgDataRow, PgDdlResponse, PgDeleteRowInput,
+    PgFilterOperator, PgForeignKeyDirection, PgForeignKeyLink, PgIdentityMode, PgInsertRowInput,
+    PgRowIdentity, PgSchemaCatalog, PgSortDirection, PgTableChangesInput, PgTableDataQueryOptions,
+    PgTableDataResponse, PgTableFilterInput, PgTableSortInput, PgUpdateRowInput,
+    PostgresConnectInput, QueryResult, Relation, ScriptExecutionResult, StatementExecutionOutcome,
+    StatementExecutionStatus, TlsPolicy,
 };
 pub use profiles::{
     default_app_data_dir, resolve_default_profiles_file_path,

@@ -721,6 +721,9 @@ fn mock_redis_mutate_key_with_outcome_distinguishes_write_success_from_reload_fa
                 "SET" => {
                     let _ = writer.write_all(b"+OK\r\n");
                 }
+                "EVAL" => {
+                    let _ = writer.write_all(b":1\r\n");
+                }
                 "LLEN" => {
                     let _ = writer.write_all(b":2\r\n");
                 }
@@ -803,6 +806,7 @@ fn mock_redis_mutate_key_with_outcome_distinguishes_write_success_from_reload_fa
                 key: "noperm_ttl_str".into(),
                 value: "updated".into(),
                 ttl_seconds: None,
+                expected_value: None,
             })
             .await
             .unwrap();
@@ -960,6 +964,9 @@ fn redis_ttl_minus_two_is_handled_consistently_across_string_set_get_key_and_sca
                 "SET" => {
                     let _ = writer.write_all(b"+OK\r\n");
                 }
+                "EVAL" => {
+                    let _ = writer.write_all(b":1\r\n");
+                }
                 "TTL" => {
                     if key == "expired" || key == "raced_string" {
                         let _ = writer.write_all(b":-2\r\n");
@@ -995,6 +1002,7 @@ fn redis_ttl_minus_two_is_handled_consistently_across_string_set_get_key_and_sca
                 key: "raced_string".into(),
                 value: "vanished".into(),
                 ttl_seconds: Some(1),
+                expected_value: None,
             })
             .await
             .unwrap();
@@ -1963,6 +1971,7 @@ fn live_redis_key_mutations() {
                 key: k_str.clone(),
                 value: "초기값".into(),
                 ttl_seconds: Some(120),
+                expected_value: None,
             })
             .await
             .unwrap();
@@ -1974,6 +1983,7 @@ fn live_redis_key_mutations() {
                 key: k_str.clone(),
                 value: "유지된TTL".into(),
                 ttl_seconds: None,
+                expected_value: None,
             })
             .await
             .unwrap();
@@ -1985,6 +1995,7 @@ fn live_redis_key_mutations() {
                 key: k_str.clone(),
                 value: "영구값".into(),
                 ttl_seconds: Some(-1),
+                expected_value: None,
             })
             .await
             .unwrap();
@@ -2025,6 +2036,7 @@ fn live_redis_key_mutations() {
                 field: "f1".into(),
                 value: "v1".into(),
                 original_field: None,
+                expected_original_value: None,
             })
             .await
             .unwrap();
@@ -2036,6 +2048,7 @@ fn live_redis_key_mutations() {
                 key: k_hash.clone(),
                 value: "clobber".into(),
                 ttl_seconds: None,
+                expected_value: None,
             })
             .await
             .unwrap_err();
@@ -2048,6 +2061,7 @@ fn live_redis_key_mutations() {
                 field: "f2".into(),
                 value: "v2".into(),
                 original_field: None,
+                expected_original_value: None,
             })
             .await
             .unwrap();
@@ -2057,6 +2071,7 @@ fn live_redis_key_mutations() {
                 field: "f2".into(),
                 value: "v1_renamed".into(),
                 original_field: Some("f1".into()),
+                expected_original_value: None,
             })
             .await
             .unwrap_err();
@@ -2068,6 +2083,7 @@ fn live_redis_key_mutations() {
                 field: "f1_new".into(),
                 value: "v1_updated".into(),
                 original_field: Some("f1".into()),
+                expected_original_value: None,
             })
             .await
             .unwrap();
@@ -2225,6 +2241,7 @@ fn live_redis_key_mutations() {
                 key: k_list_type.clone(),
                 value: "keep-string".into(),
                 ttl_seconds: None,
+                expected_value: None,
             })
             .await
             .unwrap();
@@ -2383,6 +2400,7 @@ fn redis_scan_response_serializes_db_size_known_and_defaults_true() {
             key: "k1".into(),
             key_type: "string".into(),
             ttl_seconds: Some(30),
+            is_binary: false,
         }],
         cursor: 0,
         has_more: false,
@@ -3807,4 +3825,466 @@ fn redis_list_set_cas_watch_cancel_after_multi_after_lset_and_discard_failure() 
     run_stage(CasStageScenario::PauseAtLset);
     run_stage(CasStageScenario::PauseAtExec);
     run_stage(CasStageScenario::LsetErrorAndDiscardFail);
+}
+
+#[test]
+fn redis_hash_rename_acl_denial_never_executes_hdel_and_select_cancel_closes_session() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+        let mut header = String::new();
+        if reader.read_line(&mut header).ok()? == 0 {
+            return None;
+        }
+        let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut len_line = String::new();
+            reader.read_line(&mut len_line).ok()?;
+            let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+            let mut buf = vec![0u8; len + 2];
+            reader.read_exact(&mut buf).ok()?;
+            args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+        }
+        Some(args)
+    }
+
+    // 1. R3-CR1: When EVAL and MULTI are denied by ACL, HashSet rename must NEVER send HDEL.
+    let saw_hdel = Arc::new(AtomicBool::new(false));
+    let saw_hdel_srv = Arc::clone(&saw_hdel);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        while let Some(args) = read_resp_command(&mut reader) {
+            let cmd = args[0].to_ascii_uppercase();
+            match cmd.as_str() {
+                "INFO" => {
+                    let body = "redis_version:7.4.0\r\n";
+                    let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                }
+                "CONFIG" => {
+                    let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                }
+                "SCAN" => {
+                    let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                }
+                "DBSIZE" => {
+                    let _ = writer.write_all(b":1\r\n");
+                }
+                "EVAL" => {
+                    let _ = writer.write_all(
+                        b"-NOPERM User has no permissions to run the 'eval' command\r\n",
+                    );
+                }
+                "WATCH" | "UNWATCH" => {
+                    let _ = writer.write_all(b"+OK\r\n");
+                }
+                "TYPE" => {
+                    let _ = writer.write_all(b"+hash\r\n");
+                }
+                "HEXISTS" => {
+                    let _ = writer.write_all(b":0\r\n");
+                }
+                "HGET" => {
+                    let _ = writer.write_all(b"$4\r\norig\r\n");
+                }
+                "MULTI" => {
+                    let _ = writer.write_all(
+                        b"-NOPERM User has no permissions to run the 'multi' command\r\n",
+                    );
+                }
+                "HDEL" => {
+                    saw_hdel_srv.store(true, Ordering::SeqCst);
+                    let _ = writer.write_all(b":1\r\n");
+                }
+                _ => {
+                    let _ = writer.write_all(b"+OK\r\n");
+                }
+            }
+            let _ = writer.flush();
+        }
+    });
+
+    crate::block_on(async {
+        let (session, _) = open(&RedisConnectInput::Params {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            db: Some(0),
+            username: None,
+            password: None,
+            tls: Some(false),
+            tls_verify: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        })
+        .await
+        .unwrap();
+
+        let err = session
+            .mutate_key(&RedisKeyMutationInput::HashSet {
+                key: "h".into(),
+                field: "f_new".into(),
+                value: "v_new".into(),
+                original_field: Some("f_old".into()),
+                expected_original_value: Some("orig".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("NOPERM"));
+        assert!(
+            !saw_hdel.load(Ordering::SeqCst),
+            "HDEL must NEVER be sent when MULTI is denied by ACL"
+        );
+    });
+    let _ = server.join();
+
+    // 2. R3-CR6: Cancelling future while SELECT is in flight marks session closed.
+    let (select_entered_tx, select_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (select_release_tx, select_release_rx) = std::sync::mpsc::channel::<()>();
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let server2 = std::thread::spawn(move || {
+        let mut entered = Some(select_entered_tx);
+        let Ok((stream, _)) = listener2.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        while let Some(args) = read_resp_command(&mut reader) {
+            let cmd = args[0].to_ascii_uppercase();
+            match cmd.as_str() {
+                "INFO" => {
+                    let body = "redis_version:7.4.0\r\n";
+                    let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                }
+                "CONFIG" => {
+                    let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                }
+                "SCAN" => {
+                    let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                }
+                "DBSIZE" => {
+                    let _ = writer.write_all(b":0\r\n");
+                }
+                "SELECT" => {
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = select_release_rx.recv();
+                    let _ = writer.write_all(b"+OK\r\n");
+                }
+                _ => {
+                    let _ = writer.write_all(b"+OK\r\n");
+                }
+            }
+            let _ = writer.flush();
+        }
+    });
+
+    crate::block_on(async {
+        let (session, _) = open(&RedisConnectInput::Params {
+            host: "127.0.0.1".into(),
+            port: Some(port2),
+            db: Some(0),
+            username: None,
+            password: None,
+            tls: Some(false),
+            tls_verify: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        })
+        .await
+        .unwrap();
+        let session = Arc::new(tokio::sync::Mutex::new(session));
+        let task_sess = Arc::clone(&session);
+        let handle = tokio::spawn(async move {
+            let mut guard = task_sess.lock().await;
+            guard.switch_database("1").await
+        });
+        select_entered_rx.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        let guard = session.lock().await;
+        assert!(
+            guard.is_closed(),
+            "session must be marked closed when SELECT future is cancelled in flight"
+        );
+        let _ = select_release_tx.send(());
+    });
+    let _ = server2.join();
+}
+
+#[test]
+fn redis_collection_preview_preserves_per_row_binary_flags() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    fn read_resp_command(reader: &mut BufReader<std::net::TcpStream>) -> Option<Vec<String>> {
+        let mut header = String::new();
+        if reader.read_line(&mut header).ok()? == 0 {
+            return None;
+        }
+        let count: usize = header.trim().strip_prefix('*')?.parse().ok()?;
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut len_line = String::new();
+            reader.read_line(&mut len_line).ok()?;
+            let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
+            let mut buf = vec![0u8; len + 2];
+            reader.read_exact(&mut buf).ok()?;
+            args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+        }
+        Some(args)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        while let Some(args) = read_resp_command(&mut reader) {
+            let cmd = args[0].to_ascii_uppercase();
+            match cmd.as_str() {
+                "INFO" => {
+                    let body = "redis_version:7.4.0\r\n";
+                    let _ = write!(writer, "${}\r\n{}\r\n", body.len(), body);
+                }
+                "CONFIG" => {
+                    let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                }
+                "SCAN" => {
+                    let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*0\r\n");
+                }
+                "DBSIZE" => {
+                    let _ = writer.write_all(b":1\r\n");
+                }
+                "TYPE" => {
+                    let _ = writer.write_all(b"+set\r\n");
+                }
+                "TTL" => {
+                    let _ = writer.write_all(b":-1\r\n");
+                }
+                "SCARD" => {
+                    let _ = writer.write_all(b":2\r\n");
+                }
+                "SSCAN" => {
+                    // Row 0: raw 0xff (binary); Row 1: literal UTF-8 "<binary 1 bytes> ff" (NOT binary!)
+                    let lit = b"<binary 1 bytes> ff";
+                    let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*2\r\n$1\r\n");
+                    let _ = writer.write_all(&[0xff]);
+                    let _ = writer.write_all(b"\r\n");
+                    let _ = write!(writer, "${}\r\n", lit.len());
+                    let _ = writer.write_all(lit);
+                    let _ = writer.write_all(b"\r\n");
+                }
+                _ => {
+                    let _ = writer.write_all(b"+OK\r\n");
+                }
+            }
+            let _ = writer.flush();
+        }
+    });
+
+    crate::block_on(async {
+        let (session, _) = open(&RedisConnectInput::Params {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            db: Some(0),
+            username: None,
+            password: None,
+            tls: Some(false),
+            tls_verify: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        })
+        .await
+        .unwrap();
+
+        let preview = session.get_key("mixed_set").await.unwrap();
+        assert_eq!(preview.rows.len(), 2);
+        assert_eq!(preview.rows[0], vec!["<binary 1 bytes> ff"]);
+        assert_eq!(preview.rows[1], vec!["<binary 1 bytes> ff"]);
+        assert_eq!(
+            preview.row_is_binary,
+            vec![true, false],
+            "row 0 (0xff) must be binary while row 1 (literal UTF-8) must remain non-binary"
+        );
+    });
+    let _ = server.join();
+}
+
+#[test]
+fn redis_parser_preserves_escaped_trailing_space_rejects_dangling_escape_and_redacts_secrets() {
+    let cmds = parse_redis_commands("DEL wrong\\ ").unwrap();
+    assert_eq!(cmds, vec![vec!["DEL".to_string(), "wrong ".to_string()]]);
+
+    let err = parse_redis_commands("DEL wrong\\").unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Validation);
+
+    let sanitized = sanitize_redis_script_for_history(
+        "ACL SETUSER alice on >TopSecret! #abcdef1234 ~*\nCONFIG SET requirepass s3cr3t masterauth m3cr3t\nMIGRATE 127.0.0.1 6379 k 0 5000 AUTH p1\nMIGRATE 127.0.0.1 6379 k 0 5000 AUTH2 u2 p2",
+    );
+    assert!(!sanitized.contains("TopSecret!"));
+    assert!(!sanitized.contains("abcdef1234"));
+    assert!(!sanitized.contains("s3cr3t"));
+    assert!(!sanitized.contains("m3cr3t"));
+    assert!(!sanitized.contains("p1"));
+    assert!(!sanitized.contains("p2"));
+    assert!(sanitized.contains(">***"));
+    assert!(sanitized.contains("#***"));
+    assert!(sanitized.contains("requirepass ***"));
+    assert!(sanitized.contains("masterauth ***"));
+    assert!(sanitized.contains("AUTH ***"));
+    assert!(sanitized.contains("AUTH2 *** ***"));
+}
+
+#[test]
+fn redis_format_bulk_string_marks_truncated_when_binary_exceeds_4096_bytes() {
+    let mut bin = vec![0xffu8; 5000];
+    bin[0] = 0xfe;
+    let res = format_redis_value(Value::BulkString(bin), 1, 0).unwrap();
+    assert!(res.truncated, "5000-byte binary bulk string must report truncated=true");
+    assert_eq!(res.truncation_reason, Some(TruncationReason::Bytes));
+    assert!(res.formatted.contains("<binary 5000 bytes>"));
+}
+
+#[test]
+fn redis_open_with_username_without_password_sends_explicit_auth_and_handles_binary_scan_and_set_ttl() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let saw_auth_srv = Arc::clone(&saw_auth);
+
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut persist_calls = 0usize;
+        while let Some(args) = read_mock_resp_command(&mut reader) {
+            let cmd = args[0].to_ascii_uppercase();
+            match cmd.as_str() {
+                "AUTH" => {
+                    if args.len() == 3 && args[1] == "reader" && args[2].is_empty() {
+                        saw_auth_srv.store(true, Ordering::SeqCst);
+                        let _ = writer.write_all(b"+OK\r\n");
+                    } else {
+                        let _ = writer.write_all(b"-WRONGPASS bad auth\r\n");
+                    }
+                }
+                "INFO" => {
+                    let body = "redis_version:7.4.12\r\n";
+                    let _ = write!(writer, "${}\r\n{body}\r\n", body.len());
+                }
+                "CONFIG" => {
+                    let _ = writer.write_all(b"*2\r\n$9\r\ndatabases\r\n$2\r\n16\r\n");
+                }
+                "SCAN" => {
+                    let _ = writer.write_all(b"*2\r\n$1\r\n0\r\n*2\r\n$2\r\n\xff\xfe\r\n$2\r\nok\r\n");
+                }
+                "TYPE" => {
+                    let _ = writer.write_all(b"+string\r\n");
+                }
+                "TTL" => {
+                    let _ = writer.write_all(b":-1\r\n");
+                }
+                "STRLEN" => {
+                    let _ = writer.write_all(b":2\r\n");
+                }
+                "GETRANGE" => {
+                    let _ = writer.write_all(b"$2\r\nok\r\n");
+                }
+                "DBSIZE" => {
+                    let _ = writer.write_all(b":2\r\n");
+                }
+                "EXPIRE" => {
+                    // Simulate missing/expired key
+                    let _ = writer.write_all(b":0\r\n");
+                }
+                "PERSIST" => {
+                    persist_calls += 1;
+                    let _ = writer.write_all(b":0\r\n");
+                }
+                "EXISTS" => {
+                    // First PERSIST checks a missing key (0), second checks an existing persistent key (1)
+                    if persist_calls == 1 {
+                        let _ = writer.write_all(b":0\r\n");
+                    } else {
+                        let _ = writer.write_all(b":1\r\n");
+                    }
+                }
+                _ => {
+                    let _ = writer.write_all(b"+OK\r\n");
+                }
+            }
+            let _ = writer.flush();
+        }
+    });
+
+    crate::block_on(async {
+        let (session, scan) = open(&RedisConnectInput::Params {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            db: Some(0),
+            username: Some("reader".into()),
+            password: None,
+            tls: Some(false),
+            tls_verify: None,
+            ssl_certs: None,
+            ssh_tunnel: None,
+        })
+        .await
+        .unwrap();
+
+        assert!(saw_auth.load(Ordering::SeqCst), "username without password must send explicit AUTH");
+        assert_eq!(scan.keys.len(), 2);
+        let bin_entry = scan.keys.iter().find(|k| k.is_binary).expect("binary key must be preserved");
+        assert_eq!(bin_entry.key, "<binary 2 bytes> ff fe");
+        let utf8_entry = scan.keys.iter().find(|k| !k.is_binary).expect("utf8 key must be preserved");
+        assert_eq!(utf8_entry.key, "ok");
+
+        // EXPIRE returning 0 must fail validation
+        let expire_err = session
+            .mutate_key(&RedisKeyMutationInput::SetTtl {
+                key: "gone".into(),
+                ttl_seconds: 60,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(expire_err.kind, ErrorKind::Validation);
+
+        // PERSIST returning 0 + EXISTS 0 must fail validation
+        let persist_missing_err = session
+            .mutate_key(&RedisKeyMutationInput::SetTtl {
+                key: "gone".into(),
+                ttl_seconds: -1,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(persist_missing_err.kind, ErrorKind::Validation);
+
+        // PERSIST returning 0 + EXISTS 1 (already persistent) must succeed
+        let persist_ok = session
+            .mutate_key_with_outcome(&RedisKeyMutationInput::SetTtl {
+                key: "ok".into(),
+                ttl_seconds: -1,
+            })
+            .await
+            .unwrap();
+        assert!(persist_ok.reload_error.is_none());
+    });
+    let _ = server.join();
 }

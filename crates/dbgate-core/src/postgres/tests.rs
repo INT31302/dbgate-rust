@@ -1932,3 +1932,48 @@ fn live_postgres() {
         }
     });
 }
+
+#[test]
+fn pg_version_parsing_and_catalog_badge_cover_all_postgresql_formats() {
+    assert_eq!(parse_pg_version_num("16.4"), Some(160_004));
+    assert_eq!(
+        parse_pg_version_num("16.4 (Debian 16.4-1.pgdg120+1)"),
+        Some(160_004)
+    );
+    assert_eq!(
+        parse_pg_version_num("PostgreSQL 16.4 (Mock)"),
+        Some(160_004)
+    );
+    assert_eq!(parse_pg_version_num("18beta1"), Some(180_000));
+    assert_eq!(parse_pg_version_num("15"), Some(150_000));
+    assert_eq!(parse_pg_version_num("9.6.24"), Some(90_624));
+    assert_eq!(parse_pg_version_num("unknown"), None);
+    assert_eq!(parse_pg_version_num("   "), None);
+
+    assert_eq!(parse_pg_major_version("14.12 (Ubuntu)"), Some(14));
+    assert_eq!(parse_pg_major_version("9.6.24"), Some(9));
+
+    let cat16 = PgSchemaCatalog {
+        server_version: Some("16.4 (Debian)".into()),
+        server_version_num: Some(160_004),
+        ..Default::default()
+    };
+    assert_eq!(cat16.pg_major_version(), Some(16));
+    assert_eq!(cat16.version_badge().as_deref(), Some("PG 16.4"));
+
+    let cat18 = PgSchemaCatalog {
+        server_version: Some("18beta1".into()),
+        server_version_num: None,
+        ..Default::default()
+    };
+    assert_eq!(cat18.pg_major_version(), Some(18));
+    assert_eq!(cat18.version_badge().as_deref(), Some("PG 18"));
+
+    let cat96 = PgSchemaCatalog {
+        server_version: None,
+        server_version_num: Some(90_624),
+        ..Default::default()
+    };
+    assert_eq!(cat96.pg_major_version(), Some(9));
+    assert_eq!(cat96.version_badge().as_deref(), Some("PG 9.6.24"));
+}

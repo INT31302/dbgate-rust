@@ -241,7 +241,7 @@ fn sql_editor_and_redis_console_execute_selected_text_first_with_korean_and_emoj
             s.set_value(ws_doc, window, cx);
             s.set_selected_range(0..4, cx);
         });
-        assert_eq!(sql_view.read(cx).active_sql_to_execute(cx), ws_doc);
+        assert_eq!(sql_view.read(cx).active_sql_to_execute(cx), "SELECT 1;");
     });
 
     let (rd_view, vcx_rd) = cx.add_window_view(|window, cx| {
@@ -2310,4 +2310,199 @@ fn pg_data_grid_escape_cancels_untouched_insert_and_confirms_when_modified(
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();
     assert_eq!(vcx.update(|_, cx| grid.read(cx).dirty_count(cx)), 0);
+}
+
+#[gpui::test]
+fn pg_data_grid_failed_filter_preserves_applied_state_and_syncs_tab_title_target_and_close_sidebar(
+    cx: &mut gpui::TestAppContext,
+) {
+    use dbgate_gpui::tokio_bridge::TokioBridge;
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        TokioBridge::init(cx);
+    });
+
+    let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+    let (wb, vcx) = cx.add_window_view(|window, cx| {
+        WorkbenchApp::new(backend, DemoScene::DefaultData, window, cx)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| {
+        wb.read(cx).pg_grids().is_empty()
+            || wb.read(cx).pg_grids()[0].read(cx).is_loading()
+            || wb.read(cx).pg_grids()[0].read(cx).settled_load_count() == 0
+    }) && Instant::now() < deadline
+    {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let grid = vcx.update(|_, cx| wb.read(cx).pg_grids()[0].clone());
+    let tab_id = vcx.update(|_, cx| wb.read(cx).active_tab_id().unwrap().to_owned());
+
+    // Apply a valid WHERE clause -> title & sidebar_target should reflect it (R2-CR8).
+    vcx.update(|window, cx| {
+        grid.update(cx, |g, cx| {
+            g.set_where_text_and_apply("status = 'paid'", window, cx);
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).applied_where_clause().to_owned()),
+        "status = 'paid'"
+    );
+    assert!(vcx.update(|_, cx| {
+        wb.read(cx)
+            .tab_title(&tab_id)
+            .is_some_and(|t| t.contains("status = 'paid'"))
+    }));
+    assert!(vcx.update(|_, cx| {
+        wb.read(cx)
+            .tab_sidebar_target(&tab_id)
+            .is_some_and(|t| t.contains(":where:status = 'paid'"))
+    }));
+
+    // Apply an invalid WHERE clause that the backend rejects -> previous applied_where_clause stays intact (R2-CR7).
+    vcx.update(|window, cx| {
+        grid.update(cx, |g, cx| {
+            g.set_where_text_and_apply("nonexistent_col_xyz = 1", window, cx);
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| grid.read(cx).error_message().is_some()));
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).applied_where_clause().to_owned()),
+        "status = 'paid'",
+        "failed filter reload must keep previous applied_where_clause matching displayed rows"
+    );
+
+    // Clear WHERE filter -> tab title & sidebar_target drop the `:where:...` suffix (R2-CR8).
+    vcx.update(|window, cx| {
+        grid.update(cx, |g, cx| {
+            g.clear_where_filter(window, cx);
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| grid.read(cx).is_loading()) && Instant::now() < deadline {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| grid.read(cx).applied_where_clause().to_owned()),
+        ""
+    );
+    assert!(vcx.update(|_, cx| {
+        wb.read(cx)
+            .tab_sidebar_target(&tab_id)
+            .is_some_and(|t| !t.contains(":where:"))
+    }));
+
+    // Open a second table tab, then close it -> sidebar active target syncs back to remaining tab (R2-CR11).
+    let second_tab = vcx.update(|window, cx| {
+        wb.update(cx, |app, cx| {
+            app.open_pg_table_tab_for_connection(
+                "conn-prof-shop-pg",
+                "public",
+                "customers",
+                "table",
+                window,
+                cx,
+            )
+        })
+    });
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| {
+        wb.read(cx)
+            .sidebar_active_target(cx)
+            .is_some_and(|t| t.contains("customers"))
+    }));
+    vcx.update(|_, cx| {
+        wb.update(cx, |app, cx| {
+            assert!(!app.request_close_tab(&second_tab, cx));
+            assert!(!app.open_tab_ids().contains(&second_tab));
+        });
+    });
+    vcx.run_until_parked();
+    let expected_target = vcx.update(|_, cx| {
+        let app = wb.read(cx);
+        app.active_tab_id()
+            .and_then(|id| app.tab_sidebar_target(id))
+            .map(str::to_owned)
+    });
+    assert!(
+        expected_target
+            .as_deref()
+            .is_none_or(|t| !t.contains("customers")),
+        "newly active tab after closing customers must not be customers"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| wb.read(cx).sidebar_active_target(cx)),
+        expected_target,
+        "closing active tab must sync sidebar selection to the newly active tab"
+    );
+}
+
+#[gpui::test]
+fn pg_data_grid_opened_during_db_switch_reloads_when_switch_ends(cx: &mut gpui::TestAppContext) {
+    use dbgate_gpui::tokio_bridge::TokioBridge;
+    use dbgate_gpui::ui::pg_data_grid::PgDataGridView;
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        TokioBridge::init(cx);
+    });
+
+    let backend: Arc<dyn DbGateBackend> = Arc::new(MockBackend::new());
+    let (grid, vcx) = cx.add_window_view(|window, cx| {
+        PgDataGridView::new_with_session_state(
+            backend,
+            "conn-prof-shop-pg".into(),
+            Some("commerce".into()),
+            false,
+            0x3b82f6,
+            "public".into(),
+            "orders".into(),
+            "table".into(),
+            false,
+            true,
+            1,
+            vec![],
+            None,
+            window,
+            cx,
+        )
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.update(|_, cx| grid.read(cx).settled_load_count()), 0);
+
+    // Simulate failed DB switch unlocking the grid without changing database (R2-CR10).
+    vcx.update(|window, cx| {
+        grid.update(cx, |g, cx| g.set_db_switching(false, 1, window, cx));
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.update(|_, cx| grid.read(cx).settled_load_count() == 0 || grid.read(cx).is_loading())
+        && Instant::now() < deadline
+    {
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        vcx.update(|_, cx| grid.read(cx).settled_load_count() >= 1),
+        "grid opened while DB switch was in progress must trigger initial load once switching ends"
+    );
 }

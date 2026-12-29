@@ -91,6 +91,8 @@ pub struct SavedConnectionProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssl_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pg_options: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel: Option<SavedSshTunnelProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db: Option<i64>,
@@ -279,6 +281,8 @@ struct ProfilesFile {
     profiles: Vec<SavedConnectionProfile>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     secret_states: BTreeMap<String, SecretStorageState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_legacy_deletes: Vec<String>,
 }
 
 pub trait SecretStore: Send + Sync {
@@ -358,6 +362,13 @@ impl ProfileStore {
             recover_pending_commit(dir, &file_name)?;
         }
         let mut data = read_profiles_file(file_path)?;
+        if let SecretBackendMode::Vault(vault) = &self.backend
+            && !data.pending_legacy_deletes.is_empty()
+        {
+            if let Ok(_flock) = ProcessFileLock::acquire(dir) {
+                drain_pending_legacy_deletes(file_path, &mut data, vault);
+            }
+        }
         sort_folders(&mut data.folders);
         sort_profiles(&mut data.profiles);
         Ok(SavedWorkspaceLayout {
@@ -503,6 +514,13 @@ impl ProfileStore {
         recover_pending_commit(dir, &file_name)?;
 
         let mut data = read_profiles_file(file_path)?;
+        if let SecretBackendMode::Vault(vault) = &self.backend
+            && !data.pending_legacy_deletes.is_empty()
+        {
+            if let Ok(_flock) = ProcessFileLock::acquire(dir) {
+                drain_pending_legacy_deletes(file_path, &mut data, vault);
+            }
+        }
         sort_folders(&mut data.folders);
         sort_profiles(&mut data.profiles);
 
@@ -677,6 +695,13 @@ impl ProfileStore {
             .as_ref()
             .is_some_and(|p| p.engine == extracted.draft.engine);
 
+        let preserved_pg_options = extracted.draft.pg_options.or_else(|| {
+            if same_engine {
+                existing_profile.as_ref().and_then(|p| p.pg_options.clone())
+            } else {
+                None
+            }
+        });
         let mut saved = SavedConnectionProfile {
             id: profile_id.clone(),
             name,
@@ -686,6 +711,7 @@ impl ProfileStore {
             database: extracted.draft.database,
             user: extracted.draft.user,
             ssl_mode: extracted.draft.ssl_mode,
+            pg_options: preserved_pg_options,
             ssh_tunnel: extracted.draft.ssh_tunnel,
             db: extracted.draft.db,
             username: extracted.draft.username,
@@ -722,6 +748,7 @@ impl ProfileStore {
 
                 let mut loaded_key: Option<zeroize::Zeroizing<[u8; 32]>> = None;
                 let mut loaded_vault: Option<DecryptedVault> = None;
+                let mut vault_bound_target: Option<SecretTargetBinding> = None;
 
                 let existing_bundle = if input.save_secrets
                     && input.keep_existing_secrets
@@ -742,12 +769,13 @@ impl ProfileStore {
                                     VaultError::MissingVaultFileForMigratedProfiles
                                         .into_command_error(false)
                                 })?;
-                            let found = dec
+                            let (found, found_target) = dec
                                 .payload
                                 .entries
                                 .get(&profile_id)
-                                .map(|e| e.secrets.clone())
-                                .unwrap_or_default();
+                                .map(|e| (e.secrets.clone(), e.target.clone()))
+                                .unwrap_or_else(|| (SecretBundle::default(), None));
+                            vault_bound_target = found_target;
                             loaded_key = Some(key);
                             loaded_vault = Some(dec);
                             found
@@ -768,11 +796,14 @@ impl ProfileStore {
                                     .payload
                                     .entries
                                     .get(&profile_id)
-                                    .map(|e| e.secrets.clone());
+                                    .map(|e| (e.secrets.clone(), e.target.clone()));
                                 loaded_key = Some(key);
                                 loaded_vault = Some(dec);
                                 match from_vault {
-                                    Some(b) => b,
+                                    Some((b, target)) => {
+                                        vault_bound_target = target;
+                                        b
+                                    }
                                     None => vault
                                         .read_legacy_secret(&profile_id)
                                         .map_err(|e| e.into_command_error(false))?
@@ -798,13 +829,23 @@ impl ProfileStore {
                     SecretBundle::default()
                 };
 
-                let compatible_existing = match old_binding.as_ref() {
-                    Some(ob) => filter_secrets_by_target_compatibility(
+                // If the encrypted vault recorded a bound target, verify it against the existing
+                // on-disk profile before reusing secrets: if profiles.json was tampered to point
+                // elsewhere, refuse to carry over vaulted credentials into the edited profile.
+                let compatible_existing = match (vault_bound_target.as_ref(), old_binding.as_ref())
+                {
+                    (Some(bound), Some(ob)) if bound != ob => SecretBundle::default(),
+                    (Some(bound), _) => filter_secrets_by_target_compatibility(
+                        existing_bundle,
+                        bound,
+                        &new_binding,
+                    ),
+                    (None, Some(ob)) => filter_secrets_by_target_compatibility(
                         existing_bundle,
                         ob,
                         &new_binding,
                     ),
-                    None => SecretBundle::default(),
+                    (None, None) => SecretBundle::default(),
                 };
 
                 let final_bundle = if input.save_secrets {
@@ -899,6 +940,9 @@ impl ProfileStore {
                 } else {
                     data.secret_states
                         .insert(profile_id.clone(), SecretStorageState::Deleted);
+                    if had_legacy_entry && !data.pending_legacy_deletes.contains(&profile_id) {
+                        data.pending_legacy_deletes.push(profile_id.clone());
+                    }
                     let profiles_bytes = serialize_profiles_file(&data)?;
 
                     let need_vault_removal = vault_exists_on_disk
@@ -951,9 +995,12 @@ impl ProfileStore {
                         vault
                             .delete_legacy_secret(&profile_id)
                             .map_err(|e| e.into_command_error(false))?;
+                        data.pending_legacy_deletes.retain(|id| id != &profile_id);
+                        let _ = write_profiles_file_atomic(file_path, &data);
                     }
                 }
 
+                drain_pending_legacy_deletes(file_path, &mut data, vault);
                 Ok(saved)
             }
             SecretBackendMode::Direct(secrets) => {
@@ -1054,7 +1101,15 @@ impl ProfileStore {
                 let before_len = data.profiles.len();
                 data.profiles.retain(|p| p.id != trimmed);
                 let state_removed = data.secret_states.remove(trimmed).is_some();
-                let profiles_changed = data.profiles.len() != before_len || state_removed;
+                let track_pending_legacy = had_legacy
+                    && !matches!(prev_state, Some(SecretStorageState::LegacyOnly));
+                let added_pending_delete = track_pending_legacy
+                    && !data.pending_legacy_deletes.iter().any(|id| id == trimmed);
+                if added_pending_delete {
+                    data.pending_legacy_deletes.push(trimmed.to_owned());
+                }
+                let profiles_changed =
+                    data.profiles.len() != before_len || state_removed || added_pending_delete;
                 if profiles_changed {
                     sort_folders(&mut data.folders);
                     sort_profiles(&mut data.profiles);
@@ -1107,11 +1162,14 @@ impl ProfileStore {
                     write_profiles_file_atomic(file_path, &data)?;
                 }
 
-                if had_legacy && !matches!(prev_state, Some(SecretStorageState::LegacyOnly)) {
+                if track_pending_legacy {
                     vault
                         .delete_legacy_secret(trimmed)
                         .map_err(|e| e.into_command_error(false))?;
+                    data.pending_legacy_deletes.retain(|id| id != trimmed);
+                    let _ = write_profiles_file_atomic(file_path, &data);
                 }
+                drain_pending_legacy_deletes(file_path, &mut data, vault);
                 Ok(())
             }
             SecretBackendMode::Direct(secrets) => {
@@ -1568,6 +1626,10 @@ fn binding_from_draft(draft: &ProfileDraft) -> SecretTargetBinding {
         ssh_user: ssh.map(|t| t.user.clone()),
         ssh_auth_mode: ssh.map(|t| t.auth_mode),
         ssh_strict_host_key_check: ssh.map(|t| t.strict_host_key_check),
+        ca_cert_path: draft
+            .ssl_certs
+            .as_ref()
+            .and_then(|c| c.ca_cert_path.clone()),
         client_key_path: draft
             .ssl_certs
             .as_ref()
@@ -1709,12 +1771,29 @@ struct ProfileDraft {
     database: Option<String>,
     user: Option<String>,
     ssl_mode: Option<String>,
+    pg_options: Option<BTreeMap<String, String>>,
     ssh_tunnel: Option<SavedSshTunnelProfile>,
     db: Option<i64>,
     username: Option<String>,
     tls: Option<bool>,
     tls_verify: Option<bool>,
     ssl_certs: Option<SslCertSummary>,
+}
+
+fn drain_pending_legacy_deletes(
+    file_path: &Path,
+    data: &mut ProfilesFile,
+    vault: &VaultManager,
+) {
+    if data.pending_legacy_deletes.is_empty() {
+        return;
+    }
+    let before = data.pending_legacy_deletes.len();
+    data.pending_legacy_deletes
+        .retain(|id| vault.delete_legacy_secret(id).is_err());
+    if data.pending_legacy_deletes.len() != before {
+        let _ = write_profiles_file_atomic(file_path, data);
+    }
 }
 
 struct ExtractedProfileData {
@@ -1793,6 +1872,7 @@ fn extract_profile_and_secrets(
                 database: parts.database,
                 user: Some(parts.user),
                 ssl_mode: Some(parts.ssl_mode),
+                pg_options: parts.pg_options,
                 ssh_tunnel: None,
                 db: None,
                 username: None,
@@ -1816,6 +1896,7 @@ fn extract_profile_and_secrets(
                 database: None,
                 user: None,
                 ssl_mode: None,
+                pg_options: None,
                 ssh_tunnel: None,
                 db: Some(parts.db),
                 username: parts.username,
@@ -1961,6 +2042,45 @@ fn build_connect_input_from_profile(
                     },
                 })
             };
+
+            if let Some(pg_opts) = profile.pg_options.as_ref().filter(|m| !m.is_empty())
+                && let Ok(mut url) = url::Url::parse("postgresql://localhost")
+            {
+                let host_ok = if profile.host.contains(':') && !profile.host.starts_with('[') {
+                    url.set_host(Some(&format!("[{}]", profile.host))).is_ok()
+                } else {
+                    url.set_host(Some(&profile.host)).is_ok()
+                };
+                if host_ok
+                    && url.set_port(Some(profile.port)).is_ok()
+                    && url
+                        .set_username(profile.user.as_deref().unwrap_or_default())
+                        .is_ok()
+                    && url.set_password(secrets.password.as_deref()).is_ok()
+                {
+                    if let Some(ref db) = profile.database {
+                        if let Ok(mut segs) = url.path_segments_mut() {
+                            segs.clear().push(db);
+                        }
+                    }
+                    {
+                        let mut qp = url.query_pairs_mut();
+                        if let Some(ref ssl) = profile.ssl_mode {
+                            qp.append_pair("sslmode", ssl);
+                        }
+                        for (k, v) in pg_opts {
+                            if k != "sslmode" {
+                                qp.append_pair(k, v);
+                            }
+                        }
+                    }
+                    return ConnectInput::Postgres(PostgresConnectInput::Uri {
+                        uri: url.into(),
+                        ssh_tunnel,
+                        ssl_certs,
+                    });
+                }
+            }
 
             ConnectInput::Postgres(PostgresConnectInput::Params {
                 host: profile.host.clone(),
@@ -2136,6 +2256,7 @@ fn read_profiles_file(file_path: &Path) -> Result<ProfilesFile, CommandError> {
                 folders: Vec::new(),
                 profiles: Vec::new(),
                 secret_states: BTreeMap::new(),
+                pending_legacy_deletes: Vec::new(),
             });
         }
         Err(_) => {
@@ -2169,6 +2290,7 @@ fn read_profiles_file(file_path: &Path) -> Result<ProfilesFile, CommandError> {
             folders: Vec::new(),
             profiles: Vec::new(),
             secret_states: BTreeMap::new(),
+            pending_legacy_deletes: Vec::new(),
         });
     }
     if let Ok(mut file) = serde_json::from_slice::<ProfilesFile>(&bytes) {
@@ -2196,6 +2318,7 @@ fn read_profiles_file(file_path: &Path) -> Result<ProfilesFile, CommandError> {
             folders: Vec::new(),
             profiles: list,
             secret_states: BTreeMap::new(),
+            pending_legacy_deletes: Vec::new(),
         });
     }
     Err(CommandError::validation(
@@ -2210,6 +2333,7 @@ fn serialize_profiles_file(data: &ProfilesFile) -> Result<Vec<u8>, CommandError>
         folders: data.folders.clone(),
         profiles: data.profiles.clone(),
         secret_states: data.secret_states.clone(),
+        pending_legacy_deletes: data.pending_legacy_deletes.clone(),
     };
     serde_json::to_vec_pretty(&payload).map_err(|_| {
         CommandError::validation("연결 목록을 직렬화하지 못했습니다.", false)

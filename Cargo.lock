@@ -1318,10 +1318,13 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "lsp-types",
  "rfd",
  "serde",
  "serde_json",
  "tokio",
+ "tree-sitter",
+ "tree-sitter-sequel",
  "url",
 ]
 

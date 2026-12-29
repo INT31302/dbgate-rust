@@ -53,6 +53,7 @@ pub struct SshTunnelInfo {
 #[derive(Debug, Clone)]
 enum HostKeyRejection {
     Mismatch { line: usize },
+    Revoked { line: usize },
     UnknownStrict,
 }
 
@@ -94,6 +95,12 @@ impl client::Handler for SshClientHandler {
                 }
                 Ok(false)
             }
+            HostKeyVerdict::Revoked { line } => {
+                if let Ok(mut guard) = self.rejection.lock() {
+                    *guard = Some(HostKeyRejection::Revoked { line });
+                }
+                Ok(false)
+            }
             HostKeyVerdict::UnknownStrict => {
                 if let Ok(mut guard) = self.rejection.lock() {
                     *guard = Some(HostKeyRejection::UnknownStrict);
@@ -108,6 +115,7 @@ impl client::Handler for SshClientHandler {
 enum HostKeyVerdict {
     Accept,
     Mismatch { line: usize },
+    Revoked { line: usize },
     UnknownStrict,
 }
 
@@ -181,6 +189,7 @@ fn verify_host_key(
         format!("[{host}]:{port}")
     };
 
+    let mut matched_accept = false;
     let mut first_mismatch_line: Option<usize> = None;
     let reader = BufReader::new(file);
     for (idx, line_res) in reader.lines().enumerate() {
@@ -189,13 +198,27 @@ fn verify_host_key(
             continue;
         };
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let mut parts = line.split_whitespace();
-        let (Some(hosts_field), Some(_key_type), Some(key_b64)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let (is_revoked, hosts_field) = if first.starts_with('@') {
+            if first == "@revoked" {
+                let Some(hosts) = parts.next() else {
+                    continue;
+                };
+                (true, hosts)
+            } else {
+                // Unsupported markers such as @cert-authority are skipped.
+                continue;
+            }
+        } else {
+            (false, first)
+        };
+        let (Some(_key_type), Some(key_b64)) = (parts.next(), parts.next()) else {
             continue;
         };
 
@@ -204,14 +227,21 @@ fn verify_host_key(
         }
 
         if let Ok(recorded) = keys::parse_public_key_base64(key_b64) {
-            if recorded == *presented {
-                return HostKeyVerdict::Accept;
+            if is_revoked {
+                if recorded == *presented {
+                    return HostKeyVerdict::Revoked { line: line_no };
+                }
+            } else if recorded == *presented {
+                matched_accept = true;
+            } else {
+                first_mismatch_line.get_or_insert(line_no);
             }
-            first_mismatch_line.get_or_insert(line_no);
         }
     }
 
-    if let Some(first_line) = first_mismatch_line {
+    if matched_accept {
+        HostKeyVerdict::Accept
+    } else if let Some(first_line) = first_mismatch_line {
         HostKeyVerdict::Mismatch { line: first_line }
     } else if strict {
         HostKeyVerdict::UnknownStrict
@@ -221,20 +251,59 @@ fn verify_host_key(
 }
 
 fn known_hosts_entry_matches(host_port: &str, hosts_field: &str) -> bool {
-    for pattern in hosts_field.split(',') {
-        let pattern = pattern.trim();
-        if pattern.is_empty() || pattern.starts_with('!') {
+    let mut positive_match = false;
+    for raw_pattern in hosts_field.split(',') {
+        let pattern = raw_pattern.trim();
+        if pattern.is_empty() {
             continue;
         }
-        if pattern.starts_with("|1|") {
-            if match_hashed_known_host(host_port, pattern) {
-                return true;
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if !negated.is_empty() && known_host_pattern_matches(host_port, negated) {
+                return false;
             }
-        } else if pattern == host_port {
-            return true;
+        } else if known_host_pattern_matches(host_port, pattern) {
+            positive_match = true;
         }
     }
-    false
+    positive_match
+}
+
+fn known_host_pattern_matches(host_port: &str, pattern: &str) -> bool {
+    if pattern.starts_with("|1|") {
+        match_hashed_known_host(host_port, pattern)
+    } else if pattern.contains('*') || pattern.contains('?') {
+        wildcard_match(pattern, host_port)
+    } else {
+        pattern == host_port
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn match_hashed_known_host(host_port: &str, pattern: &str) -> bool {
@@ -638,6 +707,11 @@ fn classify_ssh_connect_error(
             Some(HostKeyRejection::Mismatch { line }) => {
                 return CommandError::ssh_host_key(format!(
                     "SSH 호스트 키가 ~/.ssh/known_hosts({line}번째 줄)와 일치하지 않습니다. 보안을 위해 연결을 중단했습니다."
+                ));
+            }
+            Some(HostKeyRejection::Revoked { line }) => {
+                return CommandError::ssh_host_key(format!(
+                    "SSH 호스트 키가 ~/.ssh/known_hosts({line}번째 줄)에서 폐기(@revoked)된 키로 등록되어 있습니다. 보안을 위해 연결을 중단했습니다."
                 ));
             }
             Some(HostKeyRejection::UnknownStrict) => {
@@ -1141,6 +1215,55 @@ pub(crate) mod tests {
             HostKeyVerdict::UnknownStrict
         );
         assert!(!match_hashed_known_host(host_entry, "|1|only-salt"));
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn known_hosts_honors_revoked_marker_wildcards_and_negation() {
+        let key_revoked = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone();
+        let key_good = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone();
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dbgate-revoked-known-hosts-test-{}.txt",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&tmp_path).unwrap();
+            // Even when a normal entry appears BEFORE @revoked, @revoked MUST win.
+            writeln!(f, "bastion.example.com {}", key_revoked.to_openssh().unwrap()).unwrap();
+            writeln!(
+                f,
+                "@revoked *.example.com {}",
+                key_revoked.to_openssh().unwrap()
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "*.internal.test,!blocked.internal.test {}",
+                key_good.to_openssh().unwrap()
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            verify_host_key("bastion.example.com", 22, &key_revoked, Some(&tmp_path), false),
+            HostKeyVerdict::Revoked { line: 2 }
+        );
+        assert_eq!(
+            verify_host_key("app.internal.test", 22, &key_good, Some(&tmp_path), true),
+            HostKeyVerdict::Accept
+        );
+        assert_eq!(
+            verify_host_key("blocked.internal.test", 22, &key_good, Some(&tmp_path), true),
+            HostKeyVerdict::UnknownStrict
+        );
 
         let _ = std::fs::remove_file(&tmp_path);
     }

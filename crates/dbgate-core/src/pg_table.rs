@@ -158,6 +158,8 @@ pub struct PgTableDataResponse {
     pub editable: bool,
     pub identity_mode: PgIdentityMode,
     pub primary_key_columns: Vec<String>,
+    #[serde(default)]
+    pub serial_columns: Vec<String>,
     pub read_only_reason: Option<String>,
     pub columns: Vec<PgColumnMeta>,
     pub foreign_keys: Vec<PgForeignKeyLink>,
@@ -207,6 +209,8 @@ pub struct PgTableChangesInput {
     pub name: String,
     pub identity_mode: PgIdentityMode,
     #[serde(default)]
+    pub primary_key_columns: Vec<String>,
+    #[serde(default)]
     pub inserts: Vec<PgInsertRowInput>,
     #[serde(default)]
     pub updates: Vec<PgUpdateRowInput>,
@@ -231,6 +235,7 @@ pub(super) struct RelationMeta {
     editable: bool,
     identity_mode: PgIdentityMode,
     primary_key_columns: Vec<String>,
+    serial_columns: Vec<String>,
     read_only_reason: Option<String>,
     columns: Vec<PgColumnMeta>,
     foreign_keys: Vec<PgForeignKeyLink>,
@@ -281,10 +286,14 @@ fn lacks_equality_operator(type_name: &str) -> bool {
 }
 
 fn is_native_text_type(type_name: &str) -> bool {
-    let base = type_name
+    let trimmed = type_name.trim();
+    if trimmed.ends_with("[]") || trimmed.to_ascii_lowercase().contains("array") {
+        return false;
+    }
+    let base = trimmed
         .split('(')
         .next()
-        .unwrap_or(type_name)
+        .unwrap_or(trimmed)
         .trim()
         .to_ascii_lowercase();
     matches!(
@@ -324,13 +333,46 @@ fn text_match_expr(col: &PgColumnMeta) -> String {
 ///   rejecting multi-statement semicolons outside quotes and comments.
 /// - Rejects unquoted positional parameters (`$1`, `$2`, ...) so user expressions cannot collide
 ///   with internal bind parameters used by `quick_filter` / structured filters.
+fn is_bounded_char_type(type_name: &str) -> bool {
+    let trimmed = type_name.trim();
+    if trimmed.ends_with("[]") {
+        return false;
+    }
+    let Some((base, rest)) = trimmed.split_once('(') else {
+        return false;
+    };
+    let Some(len_str) = rest.strip_suffix(')') else {
+        return false;
+    };
+    if len_str.trim().parse::<usize>().is_err() {
+        return false;
+    }
+    matches!(
+        base.trim().to_ascii_lowercase().as_str(),
+        "character varying" | "varchar" | "character" | "char" | "bpchar"
+    )
+}
+
+fn format_typed_value_expr(idx: usize, type_name: &str) -> String {
+    if is_bounded_char_type(type_name) {
+        // Explicit `CAST($1::text AS varchar(N))` silently truncates in PostgreSQL;
+        // passing `$1::text` applies assignment-cast rules and raises SQLSTATE 22001 on overflow.
+        format!("${idx}::text")
+    } else {
+        format!("CAST(${idx}::text AS {type_name})")
+    }
+}
+
 pub fn normalize_custom_where_clause(raw: &str) -> Result<Option<String>, CommandError> {
     let mut s = raw.trim();
     if s.is_empty() {
         return Ok(None);
     }
 
-    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("where") {
+    if s.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"where"))
+    {
         let rest = &s[5..];
         let is_keyword_boundary = rest
             .chars()
@@ -776,7 +818,7 @@ fn build_update_statement_with_map(
             PgCellValue::Value { value } => {
                 params.push(Some(value.clone()));
                 let idx = params.len();
-                format!("CAST(${idx}::text AS {})", col.type_name)
+                format_typed_value_expr(idx, &col.type_name)
             }
         };
         set_parts.push(format!("{} = {rhs}", quote_pg_ident(&col.name)));
@@ -857,7 +899,7 @@ fn build_insert_statement_with_map(
             PgCellValue::Value { value } => {
                 params.push(Some(value.clone()));
                 let idx = params.len();
-                format!("CAST(${idx}::text AS {})", col.type_name)
+                format_typed_value_expr(idx, &col.type_name)
             }
         };
         val_exprs.push(expr);
@@ -910,7 +952,7 @@ fn build_where_clause(
                     false,
                 ));
             }
-            let mut predicates = Vec::with_capacity(values.len());
+            let mut predicates = Vec::with_capacity(values.len() + sorted_expected.len());
             for (pk_col_name, pk_val) in meta.primary_key_columns.iter().zip(values.iter()) {
                 let col = col_map.get(pk_col_name.as_str()).copied().ok_or_else(|| {
                     CommandError::validation(
@@ -924,6 +966,18 @@ fn build_where_clause(
                     "{} = CAST(${idx}::text AS {})",
                     quote_pg_ident(&col.name),
                     col.type_name
+                ));
+            }
+            for (col_name, expected_val) in sorted_expected {
+                if meta.primary_key_columns.iter().any(|pk| pk == col_name) {
+                    continue;
+                }
+                let col = col_map[col_name];
+                params.push(expected_val.clone());
+                let idx = params.len();
+                predicates.push(format!(
+                    "{}::text IS NOT DISTINCT FROM ${idx}::text",
+                    quote_pg_ident(&col.name)
                 ));
             }
             Ok(predicates.join(" AND "))
@@ -963,6 +1017,55 @@ fn build_where_clause(
             false,
         )),
     }
+}
+
+fn format_identity_sequence_options(
+    col_type: &str,
+    seq_start: Option<i64>,
+    seq_inc: Option<i64>,
+    seq_min: Option<i64>,
+    seq_max: Option<i64>,
+    seq_cache: Option<i64>,
+    seq_cycle: Option<bool>,
+) -> Option<String> {
+    let inc = seq_inc?;
+    let start = seq_start?;
+    let min = seq_min?;
+    let max = seq_max?;
+    let cache = seq_cache.unwrap_or(1);
+    let cycle = seq_cycle.unwrap_or(false);
+
+    let (type_min, type_max) = match col_type.trim().to_ascii_lowercase().as_str() {
+        "smallint" | "int2" => (i16::MIN as i64, i16::MAX as i64),
+        "integer" | "int4" | "int" => (i32::MIN as i64, i32::MAX as i64),
+        _ => (i64::MIN, i64::MAX),
+    };
+    let (default_min, default_max, default_start) = if inc > 0 {
+        (1i64, type_max, 1i64)
+    } else {
+        (type_min, -1i64, -1i64)
+    };
+
+    let mut parts = Vec::new();
+    if inc != 1 {
+        parts.push(format!("INCREMENT BY {inc}"));
+    }
+    if min != default_min {
+        parts.push(format!("MINVALUE {min}"));
+    }
+    if max != default_max {
+        parts.push(format!("MAXVALUE {max}"));
+    }
+    if start != default_start {
+        parts.push(format!("START WITH {start}"));
+    }
+    if cache != 1 {
+        parts.push(format!("CACHE {cache}"));
+    }
+    if cycle {
+        parts.push("CYCLE".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 fn format_foreign_options(options: Option<&[String]>) -> Option<String> {
@@ -1039,50 +1142,13 @@ fn resolve_relation_editability(
 }
 
 impl Database {
-    async fn introspect_relation_meta_cached(
-        &self,
-        schema: &str,
-        name: &str,
-    ) -> Result<(Arc<RelationMeta>, bool), CommandError> {
-        let schema_trimmed = schema.trim();
-        let name_trimmed = name.trim();
-        if schema_trimmed.is_empty() || name_trimmed.is_empty() {
-            return Err(CommandError::validation(
-                "스키마와 테이블/뷰 이름이 필요합니다.",
-                false,
-            ));
-        }
-
-        {
-            let cache = self.meta_cache.read().await;
-            if let Some(hit) = cache.get(&(schema_trimmed.to_owned(), name_trimmed.to_owned())) {
-                return Ok((Arc::clone(hit), true));
-            }
-        }
-
-        let meta = Arc::new(
-            self.introspect_relation_meta(schema_trimmed, name_trimmed, true)
-                .await?,
-        );
-        {
-            let mut cache = self.meta_cache.write().await;
-            cache.insert(
-                (schema_trimmed.to_owned(), name_trimmed.to_owned()),
-                Arc::clone(&meta),
-            );
-        }
-        Ok((meta, false))
-    }
-
     async fn introspect_relation_meta(
         &self,
         schema: &str,
         name: &str,
         include_fks: bool,
     ) -> Result<RelationMeta, CommandError> {
-        let schema = schema.trim();
-        let name = name.trim();
-        if schema.is_empty() || name.is_empty() {
+        if schema.trim().is_empty() || name.trim().is_empty() {
             return Err(CommandError::validation(
                 "스키마와 테이블/뷰 이름이 필요합니다.",
                 false,
@@ -1126,7 +1192,16 @@ impl Database {
                         NOT a.attnotnull,
                         a.atthasdef,
                         a.attgenerated::text,
-                        a.attidentity::text
+                        a.attidentity::text,
+                        EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_depend d
+                            JOIN pg_catalog.pg_class s ON s.oid = d.objid
+                            WHERE d.refobjid = a.attrelid
+                              AND d.refobjsubid = a.attnum
+                              AND d.deptype = 'a'
+                              AND s.relkind = 'S'
+                        )
                  FROM pg_catalog.pg_attribute a
                  WHERE a.attrelid = $1
                    AND a.attnum > 0
@@ -1270,6 +1345,7 @@ impl Database {
             has_children,
         );
 
+        let mut serial_columns: Vec<String> = Vec::new();
         let columns: Vec<PgColumnMeta> = col_rows
             .iter()
             .map(|r| {
@@ -1280,9 +1356,13 @@ impl Database {
                 let atthasdef: bool = r.get(4);
                 let attgenerated: String = r.get(5);
                 let attidentity: String = r.get(6);
+                let has_owned_sequence: bool = r.get(7);
 
                 let is_generated = !attgenerated.is_empty();
                 let is_identity = !attidentity.is_empty();
+                if !is_identity && has_owned_sequence {
+                    serial_columns.push(col_name.clone());
+                }
                 let is_primary_key = primary_key_columns.iter().any(|pk| pk == &col_name);
                 let is_foreign_key = outgoing_fk_cols.contains(&col_name);
                 let col_editable = editable && !is_generated && attidentity != "a";
@@ -1310,6 +1390,7 @@ impl Database {
             editable,
             identity_mode,
             primary_key_columns,
+            serial_columns,
             read_only_reason,
             columns,
             foreign_keys,
@@ -1324,9 +1405,7 @@ impl Database {
             ));
         }
 
-        let schema = schema.trim();
-        let name = name.trim();
-        if schema.is_empty() || name.is_empty() {
+        if schema.trim().is_empty() || name.trim().is_empty() {
             return Err(CommandError::validation(
                 "스키마와 개체 이름이 필요합니다.",
                 false,
@@ -1375,10 +1454,23 @@ impl Database {
                         a.attidentity::text,
                         a.attgenerated::text,
                         pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)::text,
-                        col_description(a.attrelid, a.attnum)::text
+                        col_description(a.attrelid, a.attnum)::text,
+                        seq.seqstart,
+                        seq.seqincrement,
+                        seq.seqmin,
+                        seq.seqmax,
+                        seq.seqcache,
+                        seq.seqcycle
                  FROM pg_catalog.pg_attribute a
                  LEFT JOIN pg_catalog.pg_attrdef ad
                    ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                 LEFT JOIN pg_catalog.pg_depend dep
+                   ON dep.refobjid = a.attrelid
+                  AND dep.refobjsubid = a.attnum
+                  AND dep.deptype = 'i'
+                  AND dep.classid = 'pg_catalog.pg_class'::regclass
+                 LEFT JOIN pg_catalog.pg_sequence seq
+                   ON seq.seqrelid = dep.objid
                  WHERE a.attrelid = $1
                    AND a.attnum > 0
                    AND NOT a.attisdropped
@@ -1491,10 +1583,24 @@ impl Database {
                             };
                             line.push_str(&format!(" GENERATED ALWAYS AS ({expr}) {storage}"));
                         }
-                    } else if attidentity == "a" {
-                        line.push_str(" GENERATED ALWAYS AS IDENTITY");
-                    } else if attidentity == "d" {
-                        line.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+                    } else if attidentity == "a" || attidentity == "d" {
+                        let mode = if attidentity == "a" {
+                            "ALWAYS"
+                        } else {
+                            "BY DEFAULT"
+                        };
+                        line.push_str(&format!(" GENERATED {mode} AS IDENTITY"));
+                        let seq_start: Option<i64> = r.get(7);
+                        let seq_inc: Option<i64> = r.get(8);
+                        let seq_min: Option<i64> = r.get(9);
+                        let seq_max: Option<i64> = r.get(10);
+                        let seq_cache: Option<i64> = r.get(11);
+                        let seq_cycle: Option<bool> = r.get(12);
+                        if let Some(opts) = format_identity_sequence_options(
+                            &col_type, seq_start, seq_inc, seq_min, seq_max, seq_cache, seq_cycle,
+                        ) {
+                            line.push_str(&format!(" ({opts})"));
+                        }
                     } else if let Some(expr) = default_expr {
                         line.push_str(&format!(" DEFAULT {expr}"));
                     }
@@ -1641,24 +1747,14 @@ impl Database {
             ));
         }
 
-        let (meta, from_cache) = self.introspect_relation_meta_cached(schema, name).await?;
-        match self.load_table_data_with_meta(&meta, options).await {
-            Ok(resp) => Ok(resp),
-            Err(err)
-                if from_cache
-                    && matches!(err.code.as_deref(), Some("42P01" | "42703" | "42883")) =>
-            {
-                let key = (schema.trim().to_owned(), name.trim().to_owned());
-                self.meta_cache.write().await.remove(&key);
-                let fresh = Arc::new(self.introspect_relation_meta(schema, name, true).await?);
-                self.meta_cache
-                    .write()
-                    .await
-                    .insert(key, Arc::clone(&fresh));
-                self.load_table_data_with_meta(&fresh, options).await
-            }
-            Err(err) => Err(err),
+        // Always re-introspect relation metadata on load/refresh so altered column types
+        // (e.g. integer -> text), primary keys, and serial sequences never go stale.
+        let fresh = Arc::new(self.introspect_relation_meta(schema, name, true).await?);
+        {
+            let mut cache = self.meta_cache.write().await;
+            cache.insert((schema.to_owned(), name.to_owned()), Arc::clone(&fresh));
         }
+        self.load_table_data_with_meta(&fresh, options).await
     }
 
     async fn load_table_data_with_meta(
@@ -1676,6 +1772,7 @@ impl Database {
                 editable: false,
                 identity_mode: PgIdentityMode::None,
                 primary_key_columns: Vec::new(),
+                serial_columns: Vec::new(),
                 read_only_reason: meta.read_only_reason.clone(),
                 columns: Vec::new(),
                 foreign_keys: meta.foreign_keys.clone(),
@@ -1799,6 +1896,7 @@ impl Database {
             editable: meta.editable,
             identity_mode: meta.identity_mode,
             primary_key_columns: meta.primary_key_columns.clone(),
+            serial_columns: meta.serial_columns.clone(),
             read_only_reason: meta.read_only_reason.clone(),
             columns: meta.columns.clone(),
             foreign_keys: meta.foreign_keys.clone(),
@@ -1838,6 +1936,52 @@ impl Database {
             return Err(CommandError::validation("저장할 변경 사항이 없습니다.", false));
         }
 
+        // Guard against committing/rolling back an explicit transaction opened in a SQL tab
+        // on this shared connection. `SAVEPOINT` fails with 25P01 when no transaction is open,
+        // succeeds inside an active transaction, and fails with 25P02 inside an aborted transaction.
+        match timeout(
+            self.query_timeout,
+            self.client.batch_execute("SAVEPOINT _dbgate_tx_probe"),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                let _ = timeout(
+                    Duration::from_secs(ROLLBACK_TIMEOUT_SECS),
+                    self.client
+                        .batch_execute("RELEASE SAVEPOINT _dbgate_tx_probe"),
+                )
+                .await;
+                return Err(CommandError::validation(
+                    "현재 연결에 SQL 편집기에서 시작한 미완료 트랜잭션이 열려 있습니다. 먼저 COMMIT 또는 ROLLBACK을 실행한 뒤 테이블 변경 사항을 저장하세요.",
+                    false,
+                ));
+            }
+            Ok(Err(err)) => match err.code().map(|c| c.code()) {
+                Some("25P01") => {}
+                Some("25P02") => {
+                    return Err(CommandError::validation(
+                        "현재 연결에 오류로 중단된 트랜잭션이 남아 있습니다. SQL 편집기에서 ROLLBACK을 실행한 뒤 다시 시도하세요.",
+                        false,
+                    ));
+                }
+                _ => {
+                    let cmd_err = classify_pg_error(&err, self.tls, false);
+                    if cmd_err.disconnected {
+                        self.driver.abort();
+                    }
+                    return Err(cmd_err);
+                }
+            },
+            Err(_) => {
+                self.driver.abort();
+                return Err(CommandError::timeout(format!(
+                    "쿼리가 {}초를 초과하여 연결을 종료했습니다. 다시 연결한 뒤 실행하세요.",
+                    self.query_timeout.as_secs()
+                )));
+            }
+        }
+
         let meta = self
             .introspect_relation_meta(&input.schema, &input.name, false)
             .await?;
@@ -1851,6 +1995,15 @@ impl Database {
         if input.identity_mode != meta.identity_mode {
             return Err(CommandError::validation(
                 "테이블의 행 식별 방식이 변경되었습니다. 데이터를 새로고침한 뒤 다시 시도하세요.",
+                false,
+            ));
+        }
+        if input.identity_mode == PgIdentityMode::PrimaryKey
+            && !input.primary_key_columns.is_empty()
+            && input.primary_key_columns != meta.primary_key_columns
+        {
+            return Err(CommandError::validation(
+                "테이블의 기본 키 정의가 변경되었습니다. 데이터를 새로고침한 뒤 다시 시도하세요.",
                 false,
             ));
         }
@@ -2006,6 +2159,7 @@ mod tests {
             editable: true,
             identity_mode: PgIdentityMode::PrimaryKey,
             primary_key_columns: vec!["id".into()],
+            serial_columns: Vec::new(),
             read_only_reason: None,
             columns: vec![
                 PgColumnMeta {
@@ -2058,6 +2212,7 @@ mod tests {
             editable: true,
             identity_mode: PgIdentityMode::Ctid,
             primary_key_columns: Vec::new(),
+            serial_columns: Vec::new(),
             read_only_reason: None,
             columns: vec![
                 PgColumnMeta {
@@ -2983,6 +3138,7 @@ mod tests {
                     schema: "dbgate_ddl_edit_test".into(),
                     name: "order items".into(),
                     identity_mode: PgIdentityMode::PrimaryKey,
+                    primary_key_columns: vec![],
                     inserts: vec![
                         PgInsertRowInput { values: ins1 },
                         PgInsertRowInput { values: ins2 },
@@ -3033,6 +3189,7 @@ mod tests {
                     schema: "dbgate_ddl_edit_test".into(),
                     name: "order items".into(),
                     identity_mode: PgIdentityMode::PrimaryKey,
+                    primary_key_columns: vec![],
                     inserts: vec![PgInsertRowInput { values: dup_ins }],
                     updates: vec![],
                     deletes: vec![PgDeleteRowInput {
@@ -3081,6 +3238,7 @@ mod tests {
                     schema: "dbgate_ddl_edit_test".into(),
                     name: "no_pk_log".into(),
                     identity_mode: PgIdentityMode::Ctid,
+                    primary_key_columns: vec![],
                     inserts: vec![PgInsertRowInput {
                         values: sentinel_ins,
                     }],
@@ -3119,6 +3277,7 @@ mod tests {
                     schema: "dbgate_ddl_edit_test".into(),
                     name: "no_pk_log".into(),
                     identity_mode: PgIdentityMode::Ctid,
+                    primary_key_columns: vec![],
                     inserts: vec![],
                     updates: vec![PgUpdateRowInput {
                         identity: row0_id,
@@ -3326,5 +3485,176 @@ mod tests {
                 .await
                 .unwrap();
         });
+    }
+
+    #[test]
+    fn normalize_custom_where_handles_multibyte_utf8_prefix_without_panic() {
+        assert_eq!(
+            normalize_custom_where_clause("\"이름\" = '홍길동'").unwrap(),
+            Some("\"이름\" = '홍길동'".into())
+        );
+        assert_eq!(
+            normalize_custom_where_clause("WHERE \"이름\" = '홍길동';").unwrap(),
+            Some("\"이름\" = '홍길동'".into())
+        );
+        assert_eq!(
+            normalize_custom_where_clause("한글열 = 1").unwrap(),
+            Some("한글열 = 1".into())
+        );
+    }
+
+    #[test]
+    fn pk_update_and_delete_include_expected_cells_and_avoid_silent_varchar_truncation() {
+        let meta = RelationMeta {
+            schema: "public".into(),
+            name: "items".into(),
+            kind: "table".into(),
+            is_partitioned: false,
+            editable: true,
+            identity_mode: PgIdentityMode::PrimaryKey,
+            primary_key_columns: vec!["id".into()],
+            serial_columns: Vec::new(),
+            read_only_reason: None,
+            columns: vec![
+                PgColumnMeta {
+                    name: "id".into(),
+                    type_name: "integer".into(),
+                    type_oid: 23,
+                    nullable: false,
+                    has_default: false,
+                    is_primary_key: true,
+                    is_foreign_key: false,
+                    is_generated: false,
+                    is_identity: false,
+                    editable: true,
+                },
+                PgColumnMeta {
+                    name: "code".into(),
+                    type_name: "character varying(3)".into(),
+                    type_oid: 1043,
+                    nullable: false,
+                    has_default: false,
+                    is_primary_key: false,
+                    is_foreign_key: false,
+                    is_generated: false,
+                    is_identity: false,
+                    editable: true,
+                },
+                PgColumnMeta {
+                    name: "tags".into(),
+                    type_name: "character varying(3)[]".into(),
+                    type_oid: 1015,
+                    nullable: true,
+                    has_default: false,
+                    is_primary_key: false,
+                    is_foreign_key: false,
+                    is_generated: false,
+                    is_identity: false,
+                    editable: true,
+                },
+            ],
+            foreign_keys: vec![],
+        };
+
+        let mut expected = HashMap::new();
+        expected.insert("id".into(), Some("1".into()));
+        expected.insert("code".into(), Some("abc".into()));
+        let mut changes = HashMap::new();
+        changes.insert("code".into(), PgCellValue::Value { value: "xyz".into() });
+        changes.insert("tags".into(), PgCellValue::Value { value: "{a,b}".into() });
+
+        let upd = build_update_statement(
+            &meta,
+            &PgUpdateRowInput {
+                identity: PgRowIdentity::PrimaryKey {
+                    values: vec!["1".into()],
+                },
+                expected_cells: expected.clone(),
+                changes,
+            },
+        )
+        .unwrap();
+        assert!(
+            upd.sql.contains("\"code\" = $1::text"),
+            "bounded varchar must use assignment cast ($N::text) to prevent silent truncation: {}",
+            upd.sql
+        );
+        assert!(
+            upd.sql.contains("CAST($2::text AS character varying(3)[])"),
+            "array type must keep explicit CAST: {}",
+            upd.sql
+        );
+        assert!(
+            upd.sql
+                .contains("\"code\"::text IS NOT DISTINCT FROM $4::text"),
+            "PK updates must verify expected_cells for optimistic concurrency: {}",
+            upd.sql
+        );
+
+        let del = build_delete_statement(
+            &meta,
+            &PgDeleteRowInput {
+                identity: PgRowIdentity::PrimaryKey {
+                    values: vec!["1".into()],
+                },
+                expected_cells: expected,
+            },
+        )
+        .unwrap();
+        assert!(
+            del.sql
+                .contains("\"code\"::text IS NOT DISTINCT FROM $2::text"),
+            "PK deletes must verify expected_cells: {}",
+            del.sql
+        );
+
+        let mut ins_vals = HashMap::new();
+        ins_vals.insert("id".into(), PgCellValue::Value { value: "2".into() });
+        ins_vals.insert("code".into(), PgCellValue::Value { value: "abcd".into() });
+        let ins = build_insert_statement(&meta, &PgInsertRowInput { values: ins_vals }).unwrap();
+        assert!(
+            ins.sql.contains("$1::text"),
+            "bounded varchar insert must use assignment cast: {}",
+            ins.sql
+        );
+        assert!(
+            !ins.sql.contains("CAST($1::text AS character varying(3))"),
+            "bounded varchar insert must not use truncating CAST: {}",
+            ins.sql
+        );
+    }
+
+    #[test]
+    fn native_text_type_excludes_arrays_and_identity_options_format_non_defaults() {
+        assert!(is_native_text_type("text"));
+        assert!(is_native_text_type("character varying(10)"));
+        assert!(!is_native_text_type("text[]"));
+        assert!(!is_native_text_type("character varying(3)[]"));
+        assert!(!is_native_text_type("varchar[]"));
+
+        assert_eq!(
+            format_identity_sequence_options(
+                "integer",
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(i32::MAX as i64),
+                Some(1),
+                Some(false),
+            ),
+            None
+        );
+        assert_eq!(
+            format_identity_sequence_options(
+                "integer",
+                Some(20),
+                Some(5),
+                Some(10),
+                Some(1000),
+                Some(4),
+                Some(true),
+            ),
+            Some("INCREMENT BY 5 MINVALUE 10 MAXVALUE 1000 START WITH 20 CACHE 4 CYCLE".into())
+        );
     }
 }
